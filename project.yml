@@ -21,8 +21,6 @@ targets:
     sources:
       - path: SafariCast/Sources
       - path: SafariCast/Resources/Assets.xcassets
-    info:
-      path: SafariCast/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ankur.safaricast
@@ -50,8 +48,6 @@ targets:
       - path: SafariCastExtension/Resources/rules
         buildPhase: resources
         type: folder
-    info:
-      path: SafariCastExtension/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ankur.safaricast.extension
