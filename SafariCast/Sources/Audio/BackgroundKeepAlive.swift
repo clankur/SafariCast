@@ -1,11 +1,13 @@
 import AVFoundation
 import MediaPlayer
+import UIKit
 
 /// Keeps the app alive in the background while proxying video to Chromecast,
-/// and surfaces native Play/Pause/Seek controls on the iOS Lock Screen & Control Center.
+/// and surfaces native Play/Pause/Scrub/±15s controls on the iOS Lock Screen & Control Center.
 final class BackgroundKeepAlive {
     private var audioPlayer: AVAudioPlayer?
     private var isActive = false
+    private var interruptionObserver: NSObjectProtocol?
 
     var onPlay: (() -> Void)?
     var onPause: (() -> Void)?
@@ -16,53 +18,102 @@ final class BackgroundKeepAlive {
 
     private var commandsConfigured = false
 
+    deinit {
+        if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
     func start(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool) {
         configureRemoteCommandsIfNeeded()
+        observeInterruptionsIfNeeded()
         if !isActive {
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                // Do NOT set .mixWithOthers — iOS disables Lock Screen & Control Center Now Playing controls when .mixWithOthers is active!
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
                 try session.setActive(true)
                 let wav = Self.makeSilentWAV(seconds: 2)
                 let player = try AVAudioPlayer(data: wav)
                 player.numberOfLoops = -1
-                player.volume = 0.0
+                // Non-zero gain on all-zero PCM samples stays 100% digitally silent while ensuring iOS treats the session as active Now Playing
+                player.volume = 0.01
                 player.prepareToPlay()
                 player.play()
                 self.audioPlayer = player
                 self.isActive = true
+                DispatchQueue.main.async {
+                    UIApplication.shared.beginReceivingRemoteControlEvents()
+                }
             } catch {
                 // Non-fatal: casting still works in foreground
             }
+        } else if audioPlayer?.isPlaying == false {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            audioPlayer?.play()
         }
         updateNowPlaying(title: title, subtitle: subtitle, duration: duration, currentTime: currentTime, isPlaying: isPlaying)
     }
 
     func updateNowPlaying(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool) {
+        let clampedTime = duration > 0 ? min(duration, max(0, currentTime)) : max(0, currentTime)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: subtitle,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: clampedTime,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyIsLiveStream: duration <= 0
         ]
         if duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
     }
 
     func stop() {
         audioPlayer?.stop()
         audioPlayer = nil
         isActive = false
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = nil
+        center.playbackState = .stopped
+        DispatchQueue.main.async {
+            UIApplication.shared.endReceivingRemoteControlEvents()
+        }
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    private func observeInterruptionsIfNeeded() {
+        guard interruptionObserver == nil else { return }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.isActive else { return }
+            guard let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            if type == .ended {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                self.audioPlayer?.play()
+            }
+        }
     }
 
     private func configureRemoteCommandsIfNeeded() {
         guard !commandsConfigured else { return }
         commandsConfigured = true
         let cc = MPRemoteCommandCenter.shared()
+
+        // Disable next/previous track so iOS displays the ±15s skip buttons on Lock Screen & Control Center
+        cc.nextTrackCommand.isEnabled = false
+        cc.previousTrackCommand.isEnabled = false
+        cc.seekForwardCommand.isEnabled = false
+        cc.seekBackwardCommand.isEnabled = false
 
         cc.playCommand.isEnabled = true
         cc.playCommand.addTarget { [weak self] _ in

@@ -358,8 +358,31 @@ final class CastController: ObservableObject {
         )
     }
 
-    func play() { client.play() }
-    func pause() { client.pause() }
+    private func syncNowPlaying(timeOverride: Double? = nil, isPlayingOverride: Bool? = nil) {
+        guard let payload = currentPayload else { return }
+        let dur = mediaStatus.duration > 0 ? mediaStatus.duration : (payload.duration ?? 0)
+        let cur = timeOverride ?? mediaStatus.currentTime
+        let playing = isPlayingOverride ?? (mediaStatus.playerState == .playing)
+        keepAlive.updateNowPlaying(
+            title: payload.displayTitle,
+            subtitle: selectedDevice?.name ?? "Chromecast",
+            duration: dur,
+            currentTime: cur,
+            isPlaying: playing
+        )
+    }
+
+    func play() {
+        mediaStatus.playerState = .playing
+        syncNowPlaying(isPlayingOverride: true)
+        client.play()
+    }
+
+    func pause() {
+        mediaStatus.playerState = .paused
+        syncNowPlaying(isPlayingOverride: false)
+        client.pause()
+    }
 
     func togglePlayPause() {
         if mediaStatus.playerState == .playing {
@@ -375,6 +398,7 @@ final class CastController: ObservableObject {
         seekHoldTarget = clamped
         seekHoldUntil = Date().addingTimeInterval(3.0)
         mediaStatus.currentTime = clamped
+        syncNowPlaying(timeOverride: clamped)
         if !isConnected, selectedDevice != nil {
             pendingSeekAfterReconnect = clamped
             reconnectIfNeeded()
