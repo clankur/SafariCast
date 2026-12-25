@@ -127,15 +127,10 @@
     } else if (msg.type === "RESCAN") {
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "RESCAN" } }));
     } else if (msg.type === "OPEN_SAFARICAST" && isTopFrame && typeof msg.url === "string" && msg.url.startsWith("safaricast://")) {
-      // Wait briefly so the Safari extension sheet dismisses before triggering the iOS "Open in SafariCast?" dialog
+      // Wait briefly so the Safari extension sheet dismisses, then use location.href (works reliably in iOS Safari without popup-blocker interference)
       const delay = typeof msg.delayMs === "number" ? msg.delayMs : 0;
       const triggerOpen = () => {
-        const a = document.createElement("a");
-        a.href = msg.url;
-        a.style.display = "none";
-        (document.body || document.documentElement).appendChild(a);
-        a.click();
-        setTimeout(() => a.remove(), 500);
+        window.location.href = msg.url;
       };
       if (delay > 0) {
         setTimeout(triggerOpen, delay);

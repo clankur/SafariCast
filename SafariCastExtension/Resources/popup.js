@@ -37,11 +37,12 @@ async function encodePayloadParam(obj) {
     try {
       const inputBytes = new TextEncoder().encode(jsonStr);
       const cs = new CompressionStream("deflate-raw");
+      // Attach reader BEFORE writing so large manifests never deadlock on stream backpressure
+      const bufPromise = new Response(cs.readable).arrayBuffer();
       const writer = cs.writable.getWriter();
-      writer.write(inputBytes);
-      writer.close();
-      const resp = new Response(cs.readable);
-      const buf = await resp.arrayBuffer();
+      await writer.write(inputBytes);
+      await writer.close();
+      const buf = await bufPromise;
       return `z=${bytesToBase64URL(new Uint8Array(buf))}`;
     } catch (_) {}
   }
@@ -172,20 +173,29 @@ async function openInCompanionApp(stream, forcedRouting) {
 
   try {
     if (activeTabId != null) {
-      await browser.tabs.sendMessage(activeTabId, {
-        type: "OPEN_SAFARICAST",
-        url: deepLink,
-        delayMs: 300
-      });
-      window.close();
-      return;
+      const resp = await browser.tabs.sendMessage(
+        activeTabId,
+        {
+          type: "OPEN_SAFARICAST",
+          url: deepLink,
+          delayMs: 120
+        },
+        { frameId: 0 }
+      );
+      if (resp && resp.opened) {
+        window.close();
+        return;
+      }
     }
-  } catch (_) {}
+  } catch (err) {
+    showToast("Reload this Safari tab once so the extension reconnects, then tap Cast.", 4000);
+    return;
+  }
 
   try {
     window.open(deepLink, "_blank");
   } catch (_) {
-    showToast("Copy URL and paste inside SafariCast.");
+    showToast("Tap Copy and paste inside SafariCast.", 3500);
   }
 }
 
@@ -323,8 +333,29 @@ function renderStreams(data) {
   document.getElementById("heroCastBtn").onclick = () => castStream(top);
   document.getElementById("heroCopyBtn").onclick = async () => {
     try {
-      await navigator.clipboard.writeText(top.url);
-      showToast("Video URL copied");
+      if (top.inlineManifest) {
+        const payload = {
+          url: top.url,
+          title: top.title,
+          contentType: top.contentType,
+          referer: top.referer,
+          userAgent: top.userAgent,
+          cookies: top.cookies,
+          subtitles: currentSubtitles.slice(0, 12),
+          routing: "proxy",
+          duration: top.duration || null,
+          resolution: top.resolution || null,
+          deviceId: selectedDeviceId || null,
+          deviceName: selectedDeviceName || null,
+          inlineManifest: top.inlineManifest
+        };
+        const param = await encodePayloadParam(payload);
+        await navigator.clipboard.writeText(`safaricast://cast?${param}`);
+        showToast("Copied SafariCast link (with decrypted M3U8)");
+      } else {
+        await navigator.clipboard.writeText(top.url);
+        showToast("Video URL copied");
+      }
     } catch (_) {
       showToast("Could not copy URL");
     }

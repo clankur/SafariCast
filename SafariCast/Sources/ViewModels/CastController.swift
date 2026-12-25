@@ -138,10 +138,12 @@ final class CastController: ObservableObject {
         }
 
         guard let payload else {
+            appendLog("[App] Failed to decode incoming safaricast:// URL (\(url.absoluteString.count) chars)")
             errorMessage = "Could not decode cast link from Safari."
             return
         }
 
+        appendLog("[App] Deep link received (inline=\(payload.inlineManifest?.count ?? 0)B, subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
         startCasting(payload: payload)
     }
 

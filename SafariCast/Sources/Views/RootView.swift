@@ -423,6 +423,10 @@ struct RootView: View {
                 Button("Cast") {
                     let trimmed = manualURLText.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
+                    if trimmed.lowercased().hasPrefix("safaricast://"), let deep = URL(string: trimmed) {
+                        controller.handleIncomingURL(deep)
+                        return
+                    }
                     let payload = CastPayload(
                         url: trimmed,
                         title: URL(string: trimmed)?.lastPathComponent,
