@@ -8,6 +8,8 @@ final class BackgroundKeepAlive {
     private var audioPlayer: AVAudioPlayer?
     private var isActive = false
     private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
 
     var onPlay: (() -> Void)?
     var onPause: (() -> Void)?
@@ -15,13 +17,14 @@ final class BackgroundKeepAlive {
     var onSkipForward: ((Double) -> Void)?
     var onSkipBackward: ((Double) -> Void)?
     var onSeek: ((Double) -> Void)?
+    var onLog: ((String) -> Void)?
 
     private var commandsConfigured = false
 
     deinit {
-        if let obs = interruptionObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
+        if let obs = interruptionObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = routeChangeObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = mediaResetObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
     func start(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool) {
@@ -87,6 +90,29 @@ final class BackgroundKeepAlive {
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
+    func ensureRunning() {
+        guard isActive else { return }
+        if audioPlayer == nil || audioPlayer?.isPlaying == false {
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                try session.setActive(true)
+                if audioPlayer == nil {
+                    let wav = Self.makeSilentWAV(seconds: 2)
+                    let player = try AVAudioPlayer(data: wav)
+                    player.numberOfLoops = -1
+                    player.volume = 0.01
+                    player.prepareToPlay()
+                    self.audioPlayer = player
+                }
+                audioPlayer?.play()
+                onLog?("[KeepAlive] Resumed silent background audio")
+            } catch {
+                // Another app may temporarily hold exclusive audio; we'll retry on next tick
+            }
+        }
+    }
+
     private func observeInterruptionsIfNeeded() {
         guard interruptionObserver == nil else { return }
         interruptionObserver = NotificationCenter.default.addObserver(
@@ -97,10 +123,32 @@ final class BackgroundKeepAlive {
             guard let self, self.isActive else { return }
             guard let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-            if type == .ended {
-                try? AVAudioSession.sharedInstance().setActive(true)
-                self.audioPlayer?.play()
+            if type == .began {
+                self.onLog?("[KeepAlive] Audio interrupted")
+            } else if type == .ended {
+                self.ensureRunning()
             }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isActive else { return }
+            // AirPods/Bluetooth disconnect pauses AVAudioPlayer automatically on iOS; resume immediately so proxy stays awake!
+            self.ensureRunning()
+        }
+
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isActive else { return }
+            self.audioPlayer = nil
+            self.onLog?("[KeepAlive] Media services reset -> restarting")
+            self.ensureRunning()
         }
     }
 

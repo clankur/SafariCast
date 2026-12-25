@@ -68,6 +68,10 @@ final class CastController: ObservableObject {
             Task { @MainActor in self?.appendLog(msg) }
         }
 
+        keepAlive.onLog = { [weak self] msg in
+            Task { @MainActor in self?.appendLog(msg) }
+        }
+
         client.onConnectionStateChange = { [weak self] connected, error in
             Task { @MainActor in
                 guard let self else { return }
@@ -109,6 +113,7 @@ final class CastController: ObservableObject {
                         merged.currentTime = holdTarget
                     }
                 }
+                let prevState = self.mediaStatus.playerState
                 self.mediaStatus = merged
                 if let firstTrack = status.activeTrackIds.first {
                     self.activeSubtitleTrackId = firstTrack
@@ -116,7 +121,12 @@ final class CastController: ObservableObject {
                     self.activeSubtitleTrackId = nil
                 }
 
+                if status.playerState == .idle && prevState != .idle && prevState != .unknown {
+                    self.appendLog("[Cast] Playback became IDLE (reason=\(status.idleReason ?? "none"), at=\(Int(prevState == .playing ? status.currentTime : self.mediaStatus.currentTime))s)")
+                }
+
                 if status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering {
+                    self.keepAlive.ensureRunning()
                     let title = self.currentPayload?.displayTitle ?? "SafariCast"
                     let devName = self.selectedDevice?.name ?? "Chromecast"
                     let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)

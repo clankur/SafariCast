@@ -108,7 +108,16 @@ final class LocalMediaProxy {
                 case .ready:
                     startedPort = listener.port?.rawValue ?? 0
                     sem.signal()
-                case .failed, .cancelled:
+                case .failed(let err):
+                    self?.log("Listener failed: \(err.localizedDescription)")
+                    self?.stateLock.lock()
+                    if self?.listener === listener {
+                        self?.listener = nil
+                        self?.port = 0
+                    }
+                    self?.stateLock.unlock()
+                    sem.signal()
+                case .cancelled:
                     self?.stateLock.lock()
                     if self?.listener === listener {
                         self?.listener = nil
@@ -1355,26 +1364,27 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         lock.lock()
         if isComplete, let hdr = headerData {
             let body = bodyData
-            lock.unlock()
             var full = Data(capacity: hdr.count + body.count)
             full.append(hdr)
             full.append(body)
             finishConnection(conn, with: full)
+            lock.unlock()
             return
         }
         if failed {
-            lock.unlock()
             send502AndClose(conn)
+            lock.unlock()
             return
         }
         if let hdr = headerData {
-            let existing = bodyData
+            // Enqueue initial headers + buffered bytes BEFORE releasing lock so subsequent handleData/handleCompletion
+            // sends on this NWConnection are strictly FIFO ordered (no out-of-order bytes or FIN before headers!)
+            var initial = Data(capacity: hdr.count + bodyData.count)
+            initial.append(hdr)
+            initial.append(bodyData)
+            conn.send(content: initial, completion: .contentProcessed { _ in })
             waiters.append(conn)
             lock.unlock()
-            var initial = Data(capacity: hdr.count + existing.count)
-            initial.append(hdr)
-            initial.append(existing)
-            conn.send(content: initial, completion: .contentProcessed { _ in })
             return
         }
         waiters.append(conn)
@@ -1464,29 +1474,25 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             if bodyData.count + cleanChunk.count <= maxBufferedBytes {
                 bodyData.append(cleanChunk)
             }
-            let currentWaiters = waiters
-            lock.unlock()
-
-            if !currentWaiters.isEmpty {
+            if !waiters.isEmpty {
                 var initial = Data(capacity: hdr.count + cleanChunk.count)
                 initial.append(hdr)
                 initial.append(cleanChunk)
-                for conn in currentWaiters {
+                for conn in waiters {
                     conn.send(content: initial, completion: .contentProcessed { _ in })
                 }
             }
+            lock.unlock()
             return
         }
 
         if bodyData.count + data.count <= maxBufferedBytes {
             bodyData.append(data)
         }
-        let currentWaiters = waiters
-        lock.unlock()
-
-        for conn in currentWaiters {
+        for conn in waiters {
             conn.send(content: data, completion: .contentProcessed { _ in })
         }
+        lock.unlock()
     }
 
     func handleCompletion(error: Error?, task: URLSessionTask) {
@@ -1522,14 +1528,13 @@ private final class CachedSegmentRelay: PooledTaskHandler {
                 isComplete = canCache
                 failed = !canCache
                 activeTask = nil
-                lock.unlock()
-
                 var full = Data(capacity: hdr.count + buffered.count)
                 full.append(hdr)
                 full.append(buffered)
                 for conn in currentWaiters {
                     finishConnection(conn, with: full)
                 }
+                lock.unlock()
                 if canCache { onCacheCompleted() } else { onCacheFailed(self) }
                 return
             }
@@ -1540,11 +1545,10 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             isComplete = canCache
             failed = !canCache
             activeTask = nil
-            lock.unlock()
-
             for conn in currentWaiters {
                 finishConnection(conn, with: nil)
             }
+            lock.unlock()
             if canCache { onCacheCompleted() } else { onCacheFailed(self) }
         } else {
             let hadHeaders = (headerData != nil)
@@ -1552,8 +1556,6 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             waiters.removeAll()
             failed = true
             activeTask = nil
-            lock.unlock()
-
             for conn in currentWaiters {
                 if hadHeaders {
                     finishConnection(conn, with: nil)
@@ -1561,6 +1563,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
                     send502AndClose(conn)
                 }
             }
+            lock.unlock()
             onCacheFailed(self)
         }
     }
