@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Compression
 
 enum RoutingMode: String, Codable, CaseIterable, Identifiable {
     case auto
@@ -81,6 +82,34 @@ struct CastPayload: Codable, Hashable {
     }
 
     static func decodeBase64URL(_ encoded: String) -> CastPayload? {
+        guard let data = decodeRawBase64URL(encoded) else { return nil }
+        return try? JSONDecoder().decode(CastPayload.self, from: data)
+    }
+
+    static func decodeDeflateBase64URL(_ encoded: String) -> CastPayload? {
+        guard let compressed = decodeRawBase64URL(encoded), !compressed.isEmpty else { return nil }
+        let maxOutputSize = 1024 * 1024 // 1 MB max safety cap
+        var dst = Data(count: maxOutputSize)
+        let decodedSize = compressed.withUnsafeBytes { srcPtr -> Int in
+            guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return dst.withUnsafeMutableBytes { dstPtr -> Int in
+                guard let dstBase = dstPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    dstBase,
+                    maxOutputSize,
+                    srcBase,
+                    compressed.count,
+                    nil,
+                    COMPRESSION_ZLIB
+                )
+            }
+        }
+        guard decodedSize > 0 else { return nil }
+        dst.count = decodedSize
+        return try? JSONDecoder().decode(CastPayload.self, from: dst)
+    }
+
+    private static func decodeRawBase64URL(_ encoded: String) -> Data? {
         var b64 = encoded
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
@@ -88,8 +117,7 @@ struct CastPayload: Codable, Hashable {
         if rem > 0 {
             b64 += String(repeating: "=", count: 4 - rem)
         }
-        guard let data = Data(base64Encoded: b64) else { return nil }
-        return try? JSONDecoder().decode(CastPayload.self, from: data)
+        return Data(base64Encoded: b64)
     }
 }
 

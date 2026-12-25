@@ -115,7 +115,9 @@ final class CastController: ObservableObject {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
 
         var payload: CastPayload?
-        if let p = comps.queryItems?.first(where: { $0.name == "p" })?.value {
+        if let z = comps.queryItems?.first(where: { $0.name == "z" })?.value {
+            payload = CastPayload.decodeDeflateBase64URL(z)
+        } else if let p = comps.queryItems?.first(where: { $0.name == "p" })?.value {
             payload = CastPayload.decodeBase64URL(p)
         } else if let rawURL = comps.queryItems?.first(where: { $0.name == "url" })?.value {
             payload = CastPayload(
@@ -259,7 +261,7 @@ final class CastController: ObservableObject {
                 return
             }
             proxyAddressLabel = base.replacingOccurrences(of: "http://", with: "")
-            let cleanBaseURL = payload.url.replacingOccurrences(of: "#decrypted", with: "")
+            let cleanBaseURL = payload.url.components(separatedBy: "#").first ?? payload.url
             let sid = proxy.registerSession(
                 referer: payload.referer,
                 userAgent: payload.userAgent,

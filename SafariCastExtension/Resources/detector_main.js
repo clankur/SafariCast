@@ -14,6 +14,7 @@
   const origDecodeURIComponent = window.decodeURIComponent;
 
   let lastEncryptedManifestUrl = "";
+  let lastMediaRequestUrl = "";
   const seenDecryptedHashes = new Set();
 
   // Communication channel between MAIN world and isolated bridge.js
@@ -344,14 +345,13 @@
     if (seenDecryptedHashes.has(hash)) return;
     seenDecryptedHashes.add(hash);
 
-    const baseUrl = lastEncryptedManifestUrl || location.href;
+    const baseUrl = lastEncryptedManifestUrl || lastMediaRequestUrl || location.href;
     const parsed = parseM3U8(text, baseUrl);
     if (!parsed) return;
 
-    // Create a stable synthetic key tied to the base URL so background.js tracks it cleanly
-    const syntheticUrl = lastEncryptedManifestUrl
-      ? `${lastEncryptedManifestUrl}${lastEncryptedManifestUrl.includes("#") ? "" : "#decrypted"}`
-      : `${location.href.split("#")[0]}#safaricast-decrypted-${seenDecryptedHashes.size}.m3u8`;
+    // Create a stable synthetic key tied to the real CDN URL (so relative segment URIs resolve cleanly)
+    const anchorBase = lastEncryptedManifestUrl || lastMediaRequestUrl || location.href.split("#")[0];
+    const syntheticUrl = `${anchorBase.split("#")[0]}#safaricast-decrypted-${seenDecryptedHashes.size}.m3u8`;
 
     reportCandidate(syntheticUrl, {
       contentType: "application/x-mpegurl",
@@ -425,6 +425,10 @@
   if (origFetch) {
     window.fetch = function (input, init) {
       const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+      if (reqUrl && /\.m3u8(\?|$)/i.test(reqUrl)) {
+        const abs = toAbsURL(reqUrl);
+        if (abs) lastMediaRequestUrl = abs;
+      }
       const p = origFetch(input, init);
       p.then((resp) => {
         try {
@@ -489,6 +493,10 @@
 
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__scUrl = typeof url === "string" ? url : "";
+    if (this.__scUrl && /\.m3u8(\?|$)/i.test(this.__scUrl)) {
+      const abs = toAbsURL(this.__scUrl);
+      if (abs) lastMediaRequestUrl = abs;
+    }
     return origXHROpen.apply(this, arguments);
   };
 

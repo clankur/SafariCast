@@ -21,11 +21,31 @@ function formatDuration(sec) {
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
 }
 
-function base64URLEncodeUTF8(str) {
-  const bytes = new TextEncoder().encode(str);
+function bytesToBase64URL(bytes) {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64URLEncodeUTF8(str) {
+  return bytesToBase64URL(new TextEncoder().encode(str));
+}
+
+async function encodePayloadParam(obj) {
+  const jsonStr = JSON.stringify(obj);
+  if (typeof CompressionStream !== "undefined") {
+    try {
+      const inputBytes = new TextEncoder().encode(jsonStr);
+      const cs = new CompressionStream("deflate-raw");
+      const writer = cs.writable.getWriter();
+      writer.write(inputBytes);
+      writer.close();
+      const resp = new Response(cs.readable);
+      const buf = await resp.arrayBuffer();
+      return `z=${bytesToBase64URL(new Uint8Array(buf))}`;
+    } catch (_) {}
+  }
+  return `p=${base64URLEncodeUTF8(jsonStr)}`;
 }
 
 function showToast(msg, durationMs = 2600) {
@@ -147,8 +167,8 @@ async function openInCompanionApp(stream, forcedRouting) {
     inlineManifest: stream.inlineManifest || null
   };
 
-  const encoded = base64URLEncodeUTF8(JSON.stringify(payload));
-  const deepLink = `safaricast://cast?p=${encoded}`;
+  const param = await encodePayloadParam(payload);
+  const deepLink = `safaricast://cast?${param}`;
 
   try {
     if (activeTabId != null) {
@@ -286,6 +306,7 @@ function renderStreams(data) {
   const metaEl = document.getElementById("heroMeta");
   metaEl.innerHTML = "";
   const pills = [top.format];
+  if (top.inlineManifest) pills.push("Decrypted");
   if (top.resolution) pills.push(top.resolution);
   const dur = formatDuration(top.duration);
   if (dur) pills.push(dur);
