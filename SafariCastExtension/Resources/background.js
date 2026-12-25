@@ -140,7 +140,10 @@ function scoreAndRankTab(bucket) {
     if (c.isAudioOnly) score -= 45;
     if (c.isMuted && c.isLoop) score -= 40;
     if (c.isEncryptedManifest && !c.inlineManifest) score -= 120;
-    if (c.inlineManifest) score += 35;
+    // For client-side decrypted HLS, prefer the decrypted MEDIA playlist (#EXTINF segments)
+    // over the decrypted MASTER playlist (whose child playlist URLs are still server-encrypted!)
+    if (c.inlineManifest && c.isMedia) score += 65;
+    else if (c.inlineManifest) score += 20;
     if (adFlag) score -= 85;
 
     let host = "";

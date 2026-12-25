@@ -337,7 +337,7 @@
   }
 
   function handleDecryptedManifest(text) {
-    if (!text || text.length < 20 || text.length > 90000) return;
+    if (!text || text.length < 20 || text.length > 250000) return;
     if (text.indexOf("#EXTM3U") === -1) return;
     if (text.indexOf("#EXT-X-STREAM-INF") === -1 && text.indexOf("#EXTINF:") === -1) return;
 
@@ -366,7 +366,7 @@
     try {
       TextDecoder.prototype.decode = function () {
         const out = origTextDecode.apply(this, arguments);
-        if (typeof out === "string" && out.length >= 20 && out.length <= 90000 && out.indexOf("#EXTM3U") !== -1) {
+        if (typeof out === "string" && out.length >= 20 && out.length <= 250000 && out.indexOf("#EXTM3U") !== -1) {
           handleDecryptedManifest(out);
         }
         return out;
@@ -378,7 +378,7 @@
     try {
       window.atob = function (s) {
         const out = origAtob(s);
-        if (typeof out === "string" && out.length >= 20 && out.length <= 90000 && out.indexOf("#EXTM3U") !== -1) {
+        if (typeof out === "string" && out.length >= 20 && out.length <= 250000 && out.indexOf("#EXTM3U") !== -1) {
           handleDecryptedManifest(out);
         }
         return out;
@@ -390,7 +390,7 @@
     try {
       window.decodeURIComponent = function (s) {
         const out = origDecodeURIComponent(s);
-        if (typeof out === "string" && out.length >= 20 && out.length <= 90000 && out.indexOf("#EXTM3U") !== -1) {
+        if (typeof out === "string" && out.length >= 20 && out.length <= 250000 && out.indexOf("#EXTM3U") !== -1) {
           handleDecryptedManifest(out);
         }
         return out;
@@ -403,7 +403,7 @@
       URL.createObjectURL = function (obj) {
         const res = origCreateObjectURL(obj);
         try {
-          if (obj && typeof obj.text === "function" && obj.size >= 20 && obj.size <= 90000) {
+          if (obj && typeof obj.text === "function" && obj.size >= 20 && obj.size <= 250000) {
             const t = (obj.type || "").toLowerCase();
             if (!t || t.includes("mpegurl") || t.includes("text") || t.includes("octet-stream")) {
               obj.text().then((txt) => {
