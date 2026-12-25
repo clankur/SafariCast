@@ -176,12 +176,16 @@ function scoreAndRankTab(bucket) {
     }
   }
 
-  // Propagate duration from child media playlists back up to their master playlist
+  // Propagate duration, resolution, and token-captured inline media manifests from child playlists up to their master
   for (const c of rawList) {
     const master = childToMaster.get(c.url);
     if (master) {
       if (c.duration > master.duration) master.duration = c.duration;
       if (c.height > master.height) master.height = c.height;
+      if (c.inlineManifest && c.isMedia && (!master.inlineManifest || master.isMaster)) {
+        master.inlineManifest = c.inlineManifest;
+        master.isMedia = true;
+      }
     }
   }
 
@@ -212,11 +216,22 @@ function scoreAndRankTab(bucket) {
   let hiddenAdCount = 0;
   const scored = [];
 
+  const hasNonAudioCandidate = enriched.some((c) => {
+    if (childToMaster.has(c.url) || inferredAudioVideoUrls.has(c.url)) return false;
+    const clean = (c.url || "").split("?")[0].toLowerCase();
+    const urlAudio = /(?:^|[\/_-])audio(?:[\/_.-]|$)/.test(clean) && !/(video|1080|720|480)/.test(clean);
+    return !c.isAudioOnly && !urlAudio;
+  });
+
   for (const c of enriched) {
     // Collapse redundant HLS variant child playlists underneath their master
     if (childToMaster.has(c.url)) continue;
     // Skip media playlists that were paired as separate audio tracks
     if (inferredAudioVideoUrls.has(c.url)) continue;
+
+    const cleanUrl = (c.url || "").split("?")[0].toLowerCase();
+    const urlLooksAudio = /(?:^|[\/_-])audio(?:[\/_.-]|$)/.test(cleanUrl) && !/(video|1080|720|480)/.test(cleanUrl);
+    if ((c.isAudioOnly || urlLooksAudio) && hasNonAudioCandidate) continue;
 
     // Hard-drop tiny background muted loops
     if (c.isLoop && c.isMuted && c.visibleArea > 0 && c.visibleArea < 24000) {
@@ -245,7 +260,7 @@ function scoreAndRankTab(bucket) {
     else if (c.height >= 720) score += 14;
     else if (c.height >= 480) score += 6;
 
-    if (c.isAudioOnly) score -= 45;
+    if (c.isAudioOnly || urlLooksAudio) score -= 200;
     if (c.isMuted && c.isLoop) score -= 40;
     if (c.isEncryptedManifest && !c.inlineManifest) score -= 120;
     // For client-side decrypted HLS, prefer the decrypted MEDIA playlist (#EXTINF segments)
@@ -296,6 +311,7 @@ function scoreAndRankTab(bucket) {
       url: c.url,
       title: bucket.pageTitle || c.pageTitle || "Web Video",
       contentType: format === "HLS" ? "application/x-mpegurl" : (c.contentType || "video/mp4"),
+      source: c.source || "",
       format,
       resolution,
       duration: c.duration || 0,

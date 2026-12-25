@@ -354,6 +354,18 @@
     return false;
   }
 
+  function looksAudioOnlyURL(url) {
+    if (!url || typeof url !== "string") return false;
+    if (matchesUrlSet(masterAudioUrls, url)) return true;
+    const clean = urlNoQuery(url).toLowerCase();
+    return /(?:^|[\/_-])audio(?:[\/_.-]|$)/.test(clean) && !/(video|1080|720|480)/.test(clean);
+  }
+
+  function hasEphemeralTokenURL(url) {
+    if (!url || typeof url !== "string") return false;
+    return /[?&](?:token|sig|signature|expires|exp|auth|key)=|eyJ[A-Za-z0-9_-]{10,}/i.test(url);
+  }
+
   function reportCandidate(rawUrl, meta = {}) {
     if (maybeDecodeDataURI(rawUrl)) return;
     const url = toAbsURL(rawUrl);
@@ -363,6 +375,17 @@
     const isSub = SUB_EXT_RE.test(url) || (meta.contentType && SUB_CT_RE.test(meta.contentType));
     if (isSub) {
       reportSubtitle(url, meta.label || "", meta.language || "");
+      return;
+    }
+
+    // Never let audio-only playlists (e.g. /audio/native.m3u8 from PerformanceObserver/fetch) pollute the video picker!
+    if (!meta.isMaster && (meta.isAudioOnly || looksAudioOnlyURL(url))) {
+      emit({
+        kind: "audio_track_ref",
+        url,
+        label: "Audio",
+        language: ""
+      });
       return;
     }
 
@@ -591,7 +614,7 @@
             resp.clone().text().then((text) => {
               const parsed = parseM3U8(text, finalUrl);
               if (parsed) {
-                if (parsed.isMedia && parsed.isAudioOnly) {
+                if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                   emit({
                     kind: "decrypted_audio",
                     url: finalUrl,
@@ -600,9 +623,11 @@
                     duration: parsed.duration || 0
                   });
                 } else {
+                  const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
                   reportCandidate(finalUrl, {
                     contentType: "application/x-mpegurl",
                     source: "fetch",
+                    inlineManifest: shouldInline ? text : "",
                     ...parsed
                   });
                 }
@@ -635,11 +660,23 @@
                 if (trimmed.startsWith("#EXTM3U")) {
                   const parsed = parseM3U8(text, finalUrl);
                   if (parsed) {
-                    reportCandidate(finalUrl, {
-                      contentType: "application/x-mpegurl",
-                      source: "fetch_sniff",
-                      ...parsed
-                    });
+                    if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
+                      emit({
+                        kind: "decrypted_audio",
+                        url: finalUrl,
+                        baseUrl: finalUrl.split("#")[0],
+                        audioManifest: text,
+                        duration: parsed.duration || 0
+                      });
+                    } else {
+                      const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
+                      reportCandidate(finalUrl, {
+                        contentType: "application/x-mpegurl",
+                        source: "fetch_sniff",
+                        inlineManifest: shouldInline ? text : "",
+                        ...parsed
+                      });
+                    }
                   }
                 } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
                   reportSubtitle(finalUrl, "", "");
@@ -677,7 +714,7 @@
         if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist) {
           const parsed = respText ? parseM3U8(respText, finalUrl) : null;
           if (parsed) {
-            if (parsed.isMedia && parsed.isAudioOnly) {
+            if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
               emit({
                 kind: "decrypted_audio",
                 url: finalUrl,
@@ -686,9 +723,11 @@
                 duration: parsed.duration || 0
               });
             } else {
+              const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && respText.length <= 160000;
               reportCandidate(finalUrl, {
                 contentType: "application/x-mpegurl",
                 source: "xhr",
+                inlineManifest: shouldInline ? respText : "",
                 ...parsed
               });
             }
@@ -709,7 +748,7 @@
           if (trimmed.startsWith("#EXTM3U")) {
             const parsed = parseM3U8(respText, finalUrl);
             if (parsed) {
-              if (parsed.isMedia && parsed.isAudioOnly) {
+              if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                 emit({
                   kind: "decrypted_audio",
                   url: finalUrl,
@@ -718,9 +757,11 @@
                   duration: parsed.duration || 0
                 });
               } else {
+                const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && respText.length <= 160000;
                 reportCandidate(finalUrl, {
                   contentType: "application/x-mpegurl",
                   source: "xhr_sniff",
+                  inlineManifest: shouldInline ? respText : "",
                   ...parsed
                 });
               }

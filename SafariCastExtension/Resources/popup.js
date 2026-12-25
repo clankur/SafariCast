@@ -373,9 +373,10 @@ function renderStreams(data) {
   metaEl.innerHTML = "";
   const pills = [top.format];
   if (top.inlineManifest) {
-    if (top.inlineAudioManifest || top.audioPlaylistUrl) pills.push("Decrypted A+V");
-    else if (top.needsAudioPlayHint) pills.push("Decrypted (Play for Audio)");
-    else pills.push("Decrypted");
+    const tag = top.source === "decrypted_m3u8" ? "Decrypted" : "Cached";
+    if (top.inlineAudioManifest || top.audioPlaylistUrl) pills.push(`${tag} A+V`);
+    else if (top.needsAudioPlayHint) pills.push(`${tag} (Play for Audio)`);
+    else pills.push(tag);
   }
   if (top.resolution) pills.push(top.resolution);
   const dur = formatDuration(top.duration);
