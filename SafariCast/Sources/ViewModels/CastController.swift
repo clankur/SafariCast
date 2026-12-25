@@ -481,8 +481,18 @@ final class CastController: ObservableObject {
     }
 
     func setVolume(_ level: Double) {
-        mediaStatus.volumeLevel = level
-        client.setVolume(level)
+        let clamped = min(1.0, max(0.0, level))
+        mediaStatus.volumeLevel = clamped
+        client.setVolume(clamped)
+    }
+
+    func stepVolume(_ delta: Double) {
+        let next = ((min(1.0, max(0.0, mediaStatus.volumeLevel + delta))) * 100).rounded() / 100
+        if delta > 0 && mediaStatus.isMuted {
+            mediaStatus.isMuted = false
+            client.setMuted(false)
+        }
+        setVolume(next)
     }
 
     func toggleMute() {

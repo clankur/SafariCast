@@ -411,20 +411,53 @@ struct RootView: View {
             HStack(spacing: 10) {
                 Button { controller.toggleMute() } label: {
                     Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                        .frame(width: 44, height: 40)
+                        .background(
+                            (controller.mediaStatus.isMuted ? Color.orange.opacity(0.18) : Color(.tertiarySystemGroupedBackground)),
+                            in: RoundedRectangle(cornerRadius: 12)
+                        )
                 }
-                Slider(
-                    value: Binding(
-                        get: { controller.mediaStatus.volumeLevel },
-                        set: { controller.setVolume($0) }
-                    ),
-                    in: 0...1
-                )
-                Text("\(Int(controller.mediaStatus.volumeLevel * 100))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 36, alignment: .trailing)
+                .accessibilityLabel(controller.mediaStatus.isMuted ? "Unmute" : "Mute")
+
+                Button { controller.stepVolume(-0.05) } label: {
+                    Image(systemName: "speaker.minus.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .accessibilityLabel("Volume Down")
+
+                VStack(spacing: 4) {
+                    Text(controller.mediaStatus.isMuted ? "Muted" : "\(Int((controller.mediaStatus.volumeLevel * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .secondary)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.2))
+                            Capsule()
+                                .fill(controller.mediaStatus.isMuted ? Color.orange.opacity(0.4) : Color.accentColor)
+                                .frame(width: geo.size.width * min(1, max(0, controller.mediaStatus.volumeLevel)))
+                        }
+                    }
+                    .frame(height: 4)
+                }
+                .frame(width: 68)
+                .allowsHitTesting(false)
+
+                Button { controller.stepVolume(0.05) } label: {
+                    Image(systemName: "speaker.plus.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .accessibilityLabel("Volume Up")
             }
+            .buttonStyle(.plain)
 
             HStack(spacing: 10) {
                 Button {
