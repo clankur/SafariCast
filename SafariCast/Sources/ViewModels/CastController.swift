@@ -32,6 +32,9 @@ final class CastController: ObservableObject {
     private var seekHoldTarget: Double?
     private var seekHoldUntil: Date = .distantPast
     private var pendingSeekAfterReconnect: Double?
+    private var lastKnownPlaybackTime: Double = 0
+    private var autoRecoveryCount: Int = 0
+    private var lastPlayHealthyAt: Date = .distantPast
 
     init() {
         loadHistory()
@@ -114,6 +117,7 @@ final class CastController: ObservableObject {
                     }
                 }
                 let prevState = self.mediaStatus.playerState
+                let prevTime = self.mediaStatus.currentTime
                 self.mediaStatus = merged
                 if let firstTrack = status.activeTrackIds.first {
                     self.activeSubtitleTrackId = firstTrack
@@ -121,11 +125,17 @@ final class CastController: ObservableObject {
                     self.activeSubtitleTrackId = nil
                 }
 
-                if status.playerState == .idle && prevState != .idle && prevState != .unknown {
-                    self.appendLog("[Cast] Playback became IDLE (reason=\(status.idleReason ?? "none"), at=\(Int(prevState == .playing ? status.currentTime : self.mediaStatus.currentTime))s)")
-                }
-
                 if status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering {
+                    if merged.currentTime > 1 {
+                        self.lastKnownPlaybackTime = merged.currentTime
+                    }
+                    if status.playerState == .playing {
+                        if self.lastPlayHealthyAt == .distantPast {
+                            self.lastPlayHealthyAt = Date()
+                        } else if Date().timeIntervalSince(self.lastPlayHealthyAt) > 30 {
+                            self.autoRecoveryCount = 0
+                        }
+                    }
                     self.keepAlive.ensureRunning()
                     let title = self.currentPayload?.displayTitle ?? "SafariCast"
                     let devName = self.selectedDevice?.name ?? "Chromecast"
@@ -134,11 +144,27 @@ final class CastController: ObservableObject {
                         title: title,
                         subtitle: devName,
                         duration: dur,
-                        currentTime: status.currentTime,
+                        currentTime: merged.currentTime,
                         isPlaying: status.playerState == .playing
                     )
-                } else if status.playerState == .idle && status.idleReason == "FINISHED" {
-                    self.keepAlive.stop()
+                } else if status.playerState == .idle && prevState != .idle && prevState != .unknown {
+                    let resumeAt = max(prevTime, self.lastKnownPlaybackTime)
+                    self.appendLog("[Cast] Playback became IDLE (reason=\(status.idleReason ?? "none"), at=\(Int(resumeAt))s)")
+                    if status.idleReason == "ERROR",
+                       resumeAt > 10,
+                       self.autoRecoveryCount < 2,
+                       let payload = self.currentPayload,
+                       self.isConnected {
+                        self.autoRecoveryCount += 1
+                        self.lastPlayHealthyAt = .distantPast
+                        // On 2nd consecutive error at the same spot, nudge +6s past a potentially corrupt upstream segment
+                        let targetTime = self.autoRecoveryCount == 1 ? resumeAt : (resumeAt + 6.0)
+                        self.appendLog("[Cast] Auto-resuming from \(Int(targetTime))s (attempt \(self.autoRecoveryCount)/2)")
+                        self.castCurrentPayload(payload, startTime: targetTime)
+                    } else if status.idleReason == "FINISHED" {
+                        self.lastKnownPlaybackTime = 0
+                        self.keepAlive.stop()
+                    }
                 }
             }
         }
@@ -261,6 +287,9 @@ final class CastController: ObservableObject {
         currentPayload = payload
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
+        lastKnownPlaybackTime = startTime
+        autoRecoveryCount = 0
+        lastPlayHealthyAt = .distantPast
         errorMessage = nil
         saveToHistory(payload)
 

@@ -517,13 +517,17 @@ final class CastClient {
                 DispatchQueue.main.async {
                     self.onMediaStatus?(snapshot)
                 }
-            } else if type == "LOAD_FAILED" || type == "INVALID_REQUEST" {
+            } else if type == "LOAD_FAILED" || type == "INVALID_REQUEST" || type == "ERROR" {
                 let reason = (json["reason"] as? String) ?? type
-                let code = json["detailedErrorCode"] as? Int
-                let rawSnippet = String(utf8.prefix(180))
-                let fullReason = code != nil ? "\(reason) (code \(code!)) — \(rawSnippet)" : "\(reason) — \(rawSnippet)"
+                let code = (json["detailedErrorCode"] as? NSNumber)?.intValue
+                let rawSnippet = String(utf8.prefix(200))
+                let fullReason = code != nil ? "\(type): \(reason) (code \(code!)) — \(rawSnippet)" : "\(type): \(reason) — \(rawSnippet)"
                 DispatchQueue.main.async {
-                    self.onLoadError?(fullReason)
+                    if type == "ERROR" {
+                        self.onLog?("[Cast] \(fullReason)")
+                    } else {
+                        self.onLoadError?(fullReason)
+                    }
                 }
             }
 

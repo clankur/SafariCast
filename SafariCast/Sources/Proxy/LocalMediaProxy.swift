@@ -1168,7 +1168,7 @@ private final class PooledRelayRouter: NSObject, URLSessionDataDelegate {
 }
 
 private enum ProxyHeaderHelper {
-    static func buildHTTPHeaders(http: HTTPURLResponse, kind: String, firstChunk: Data?, trimmedBytes: Int) -> Data {
+    static func buildHTTPHeaders(http: HTTPURLResponse, kind: String, firstChunk: Data?, trimmedBytes: Int, exactBodyLength: Int? = nil) -> Data {
         let reason: String
         switch http.statusCode {
         case 200: reason = "OK"
@@ -1214,9 +1214,13 @@ private enum ProxyHeaderHelper {
             "Accept-Ranges: bytes",
             "Connection: close"
         ]
-        let hasContentEncoding = http.value(forHTTPHeaderField: "Content-Encoding") != nil
-        if !hasContentEncoding, let clStr = http.value(forHTTPHeaderField: "Content-Length"), let cl = Int(clStr) {
-            lines.append("Content-Length: \(max(0, cl - trimmedBytes))")
+        if let exactBodyLength {
+            lines.append("Content-Length: \(exactBodyLength)")
+        } else {
+            let hasContentEncoding = http.value(forHTTPHeaderField: "Content-Encoding") != nil
+            if !hasContentEncoding, let clStr = http.value(forHTTPHeaderField: "Content-Length"), let cl = Int(clStr) {
+                lines.append("Content-Length: \(max(0, cl - trimmedBytes))")
+            }
         }
         if let cr = http.value(forHTTPHeaderField: "Content-Range") {
             lines.append("Content-Range: \(cr)")
@@ -1253,6 +1257,15 @@ private enum ProxyHeaderHelper {
 
     static func stripDisguisedTSPrefix(chunk: Data, kind: String, log: (String) -> Void) -> (Data, Int) {
         guard kind == "seg_ts", chunk.count >= 400, chunk[0] != 0x47 else { return (chunk, 0) }
+        // Only strip when the prefix matches a known fake image/HTML header (never risk stripping AES-128 ciphertext!)
+        let isPNG = chunk[0] == 0x89 && chunk[1] == 0x50 && chunk[2] == 0x4E && chunk[3] == 0x47
+        let isJPG = chunk[0] == 0xFF && chunk[1] == 0xD8 && chunk[2] == 0xFF
+        let isGIF = chunk[0] == 0x47 && chunk[1] == 0x49 && chunk[2] == 0x46 && chunk[3] == 0x38
+        let isRIFF = chunk[0] == 0x52 && chunk[1] == 0x49 && chunk[2] == 0x46 && chunk[3] == 0x46
+        let isBMP = chunk[0] == 0x42 && chunk[1] == 0x4D
+        let isHTML = chunk[0] == 0x3C
+        guard isPNG || isJPG || isGIF || isRIFF || isBMP || isHTML else { return (chunk, 0) }
+
         let searchLimit = min(64, chunk.count - 377)
         if searchLimit > 0 {
             for offset in 1..<searchLimit {
@@ -1363,10 +1376,9 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     func attach(connection conn: NWConnection) {
         lock.lock()
         if isComplete, let hdr = headerData {
-            let body = bodyData
-            var full = Data(capacity: hdr.count + body.count)
+            var full = Data(capacity: hdr.count + bodyData.count)
             full.append(hdr)
-            full.append(body)
+            full.append(bodyData)
             finishConnection(conn, with: full)
             lock.unlock()
             return
@@ -1376,17 +1388,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             lock.unlock()
             return
         }
-        if let hdr = headerData {
-            // Enqueue initial headers + buffered bytes BEFORE releasing lock so subsequent handleData/handleCompletion
-            // sends on this NWConnection are strictly FIFO ordered (no out-of-order bytes or FIN before headers!)
-            var initial = Data(capacity: hdr.count + bodyData.count)
-            initial.append(hdr)
-            initial.append(bodyData)
-            conn.send(content: initial, completion: .contentProcessed { _ in })
-            waiters.append(conn)
-            lock.unlock()
-            return
-        }
+        // Wait for the atomic segment download to finish & pass Content-Length verification before sending to TV
+        // (eliminates truncated AES-128 segments on mid-body HTTP/2 drops; 5-seg prefetch makes hits ~3ms!)
         waiters.append(conn)
         lock.unlock()
     }
@@ -1457,40 +1460,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             lock.unlock()
             return
         }
-
-        if headerData == nil, let http = pendingResponse {
-            if kind == "seg_ts" && sniffBuffer.count + data.count < 512 {
-                sniffBuffer.append(data)
-                lock.unlock()
-                return
-            }
-            var chunk = sniffBuffer
-            chunk.append(data)
-            sniffBuffer.removeAll(keepingCapacity: false)
-
-            let (cleanChunk, trimmed) = ProxyHeaderHelper.stripDisguisedTSPrefix(chunk: chunk, kind: kind, log: log)
-            let hdr = ProxyHeaderHelper.buildHTTPHeaders(http: http, kind: kind, firstChunk: cleanChunk, trimmedBytes: trimmed)
-            headerData = hdr
-            if bodyData.count + cleanChunk.count <= maxBufferedBytes {
-                bodyData.append(cleanChunk)
-            }
-            if !waiters.isEmpty {
-                var initial = Data(capacity: hdr.count + cleanChunk.count)
-                initial.append(hdr)
-                initial.append(cleanChunk)
-                for conn in waiters {
-                    conn.send(content: initial, completion: .contentProcessed { _ in })
-                }
-            }
-            lock.unlock()
-            return
-        }
-
         if bodyData.count + data.count <= maxBufferedBytes {
             bodyData.append(data)
-        }
-        for conn in waiters {
-            conn.send(content: data, completion: .contentProcessed { _ in })
         }
         lock.unlock()
     }
@@ -1502,70 +1473,96 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             return
         }
 
-        // Automatic 1-time retry on transient upstream network error if no bytes were sent to TV yet
-        if let err = error, headerData == nil, currentNetRetryCount < 1, (err as NSError).code != NSURLErrorCancelled {
-            let nextRetry = currentNetRetryCount + 1
-            let attempt = currentAttemptIdx
-            didRetry = true
-            lock.unlock()
-            log("\(kind) transient error (\(err.localizedDescription)) -> retrying")
-            start(attemptIdx: attempt, netRetryCount: nextRetry)
-            return
-        }
-
-        if error == nil, let http = pendingResponse {
-            if headerData == nil {
-                let buffered = sniffBuffer
-                sniffBuffer.removeAll(keepingCapacity: false)
-                let hdr = ProxyHeaderHelper.buildHTTPHeaders(http: http, kind: kind, firstChunk: buffered.isEmpty ? nil : buffered, trimmedBytes: 0)
-                headerData = hdr
-                if !buffered.isEmpty && buffered.count <= maxBufferedBytes {
-                    bodyData = buffered
-                }
-                let currentWaiters = waiters
-                waiters.removeAll()
-                let canCache = http.statusCode >= 200 && http.statusCode < 300 && bodyData.count <= maxBufferedBytes
-                isComplete = canCache
-                failed = !canCache
-                activeTask = nil
-                var full = Data(capacity: hdr.count + buffered.count)
-                full.append(hdr)
-                full.append(buffered)
-                for conn in currentWaiters {
-                    finishConnection(conn, with: full)
-                }
+        // Full atomic retry (up to 3x) on ANY upstream network drop (even mid-body HTTP/2 GOAWAY or timeout!)
+        if let err = error {
+            let nsErr = err as NSError
+            if currentNetRetryCount < 3 && nsErr.code != NSURLErrorCancelled {
+                let nextRetry = currentNetRetryCount + 1
+                let attempt = currentAttemptIdx
+                didRetry = true
                 lock.unlock()
-                if canCache { onCacheCompleted() } else { onCacheFailed(self) }
+                log("\(kind) network error (\(err.localizedDescription)) -> retrying (\(nextRetry)/3)")
+                queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.start(attemptIdx: attempt, netRetryCount: nextRetry)
+                }
                 return
             }
-
-            let currentWaiters = waiters
-            waiters.removeAll()
-            let canCache = http.statusCode >= 200 && http.statusCode < 300 && bodyData.count <= maxBufferedBytes
-            isComplete = canCache
-            failed = !canCache
-            activeTask = nil
-            for conn in currentWaiters {
-                finishConnection(conn, with: nil)
-            }
-            lock.unlock()
-            if canCache { onCacheCompleted() } else { onCacheFailed(self) }
-        } else {
-            let hadHeaders = (headerData != nil)
             let currentWaiters = waiters
             waiters.removeAll()
             failed = true
             activeTask = nil
             for conn in currentWaiters {
-                if hadHeaders {
-                    finishConnection(conn, with: nil)
-                } else {
-                    send502AndClose(conn)
-                }
+                send502AndClose(conn)
             }
             lock.unlock()
+            if nsErr.code != NSURLErrorCancelled {
+                log("\(kind) failed after retries: \(err.localizedDescription)")
+            }
             onCacheFailed(self)
+            return
         }
+
+        guard let http = pendingResponse else {
+            let currentWaiters = waiters
+            waiters.removeAll()
+            failed = true
+            activeTask = nil
+            for conn in currentWaiters { send502AndClose(conn) }
+            lock.unlock()
+            onCacheFailed(self)
+            return
+        }
+
+        // Detect silent upstream truncation when Content-Length is provided and no Content-Encoding is active
+        let hasEncoding = http.value(forHTTPHeaderField: "Content-Encoding") != nil
+        if !hasEncoding,
+           http.statusCode >= 200 && http.statusCode < 300,
+           let clStr = http.value(forHTTPHeaderField: "Content-Length"),
+           let expectedLen = Int(clStr),
+           expectedLen > 0,
+           bodyData.count < expectedLen,
+           currentNetRetryCount < 3 {
+            let nextRetry = currentNetRetryCount + 1
+            let attempt = currentAttemptIdx
+            let gotLen = bodyData.count
+            didRetry = true
+            lock.unlock()
+            log("\(kind) truncated (\(gotLen)/\(expectedLen)B) -> retrying (\(nextRetry)/3)")
+            queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.start(attemptIdx: attempt, netRetryCount: nextRetry)
+            }
+            return
+        }
+
+        let (cleanBody, trimmed) = ProxyHeaderHelper.stripDisguisedTSPrefix(chunk: bodyData, kind: kind, log: log)
+        let hdr = ProxyHeaderHelper.buildHTTPHeaders(
+            http: http,
+            kind: kind,
+            firstChunk: cleanBody.isEmpty ? nil : cleanBody,
+            trimmedBytes: trimmed,
+            exactBodyLength: cleanBody.count
+        )
+        bodyData = cleanBody
+        headerData = hdr
+
+        let currentWaiters = waiters
+        waiters.removeAll()
+        let canCache = http.statusCode >= 200 && http.statusCode < 300 && cleanBody.count <= maxBufferedBytes
+        isComplete = canCache
+        failed = !canCache
+        activeTask = nil
+
+        if !currentWaiters.isEmpty {
+            var full = Data(capacity: hdr.count + cleanBody.count)
+            full.append(hdr)
+            full.append(cleanBody)
+            for conn in currentWaiters {
+                finishConnection(conn, with: full)
+            }
+        }
+        lock.unlock()
+
+        if canCache { onCacheCompleted() } else { onCacheFailed(self) }
     }
 
     private func failAllWaiters() {
