@@ -207,7 +207,7 @@ async function prebuildHeroDeepLink() {
     return;
   }
   const forced = (routingMode === "proxy" || (top.inlineManifest && top.inlineManifest.length > 0)) ? "proxy" : routingMode;
-  const key = `${top.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(top.inlineManifest || "").length}`;
+  const key = `${top.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(top.inlineManifest || "").length}|${(top.inlineAudioManifest || "").length}`;
   if (key === preparedHeroKey && preparedHeroDeepLink) return;
   try {
     preparedHeroDeepLink = await buildDeepLink(top, forced);
@@ -221,7 +221,7 @@ async function prebuildHeroDeepLink() {
 async function openInCompanionApp(stream, forcedRouting) {
   const isHero = currentStreams.length > 0 && currentStreams[0].url === stream.url;
   const forced = forcedRouting || routingMode;
-  const key = `${stream.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}`;
+  const key = `${stream.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}`;
 
   let deepLink = (isHero && key === preparedHeroKey && preparedHeroDeepLink)
     ? preparedHeroDeepLink
@@ -372,7 +372,11 @@ function renderStreams(data) {
   const metaEl = document.getElementById("heroMeta");
   metaEl.innerHTML = "";
   const pills = [top.format];
-  if (top.inlineManifest) pills.push(top.inlineAudioManifest ? "Decrypted A+V" : "Decrypted");
+  if (top.inlineManifest) {
+    if (top.inlineAudioManifest || top.audioPlaylistUrl) pills.push("Decrypted A+V");
+    else if (top.needsAudioPlayHint) pills.push("Decrypted (Play for Audio)");
+    else pills.push("Decrypted");
+  }
   if (top.resolution) pills.push(top.resolution);
   const dur = formatDuration(top.duration);
   if (dur) pills.push(dur);
@@ -484,7 +488,14 @@ async function loadPopup() {
     tabId: activeTabId,
     host: activeHost
   });
-  if (data) renderStreams(data);
+  if (data) {
+    renderStreams(data);
+    // If audio track hasn't finished decrypting yet, quietly re-check once after 1.5s
+    if (data.streams && data.streams[0] && data.streams[0].needsAudioPlayHint && !loadPopup.__rechecked) {
+      loadPopup.__rechecked = true;
+      setTimeout(loadPopup, 1500);
+    }
+  }
 }
 
 async function triggerRescan() {

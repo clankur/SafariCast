@@ -15,6 +15,8 @@
 
   let lastEncryptedManifestUrl = "";
   let lastMediaRequestUrl = "";
+  let activeDecryptSourceUrl = "";
+  let activeDecryptSourceAt = 0;
   const seenDecryptedHashes = new Set();
   const masterAudioUrls = new Set();
   const masterVideoUrls = new Set();
@@ -58,6 +60,8 @@
       pendingEncryptedQueue.length = 0;
       lastEncryptedManifestUrl = "";
       lastMediaRequestUrl = "";
+      activeDecryptSourceUrl = "";
+      activeDecryptSourceAt = 0;
     }
   });
 
@@ -408,8 +412,13 @@
     if (seenDecryptedHashes.has(hash)) return;
     seenDecryptedHashes.add(hash);
 
-    const queuedUrl = pendingEncryptedQueue.length > 0 ? pendingEncryptedQueue.shift() : "";
-    const baseUrl = queuedUrl || lastEncryptedManifestUrl || lastMediaRequestUrl || location.href;
+    const freshActive = (activeDecryptSourceUrl && Date.now() - activeDecryptSourceAt < 2500) ? activeDecryptSourceUrl : "";
+    if (freshActive) {
+      activeDecryptSourceUrl = "";
+      activeDecryptSourceAt = 0;
+    }
+    const queuedUrl = !freshActive && pendingEncryptedQueue.length > 0 ? pendingEncryptedQueue.shift() : "";
+    const baseUrl = freshActive || queuedUrl || lastEncryptedManifestUrl || lastMediaRequestUrl || location.href;
     const parsed = parseM3U8(text, baseUrl);
     if (!parsed) return;
 
@@ -497,20 +506,84 @@
     } catch (_) {}
   }
 
+  function notePlaylistResponseRead(rawUrl) {
+    const abs = toAbsURL(rawUrl);
+    if (!abs) return;
+    if (SEGMENT_EXT_RE.test(abs)) return;
+    if (
+      /\.m3u8(\?|$)/i.test(abs) ||
+      matchesUrlSet(masterAudioUrls, abs) ||
+      matchesUrlSet(masterVideoUrls, abs)
+    ) {
+      activeDecryptSourceUrl = abs;
+      activeDecryptSourceAt = Date.now();
+    }
+  }
+
+  // Hook XHR response/responseText getters so we know the EXACT URL being read right before client-side decryption
+  try {
+    const respDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "response");
+    if (respDesc && respDesc.get) {
+      Object.defineProperty(XMLHttpRequest.prototype, "response", {
+        configurable: true,
+        enumerable: respDesc.enumerable,
+        get: function () {
+          try { notePlaylistResponseRead(this.responseURL || this.__scUrl || ""); } catch (_) {}
+          return respDesc.get.call(this);
+        }
+      });
+    }
+    const respTextDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "responseText");
+    if (respTextDesc && respTextDesc.get) {
+      Object.defineProperty(XMLHttpRequest.prototype, "responseText", {
+        configurable: true,
+        enumerable: respTextDesc.enumerable,
+        get: function () {
+          try { notePlaylistResponseRead(this.responseURL || this.__scUrl || ""); } catch (_) {}
+          return respTextDesc.get.call(this);
+        }
+      });
+    }
+  } catch (_) {}
+
   // -------------------------------------------------------
   // Network Hooks: fetch + XHR + PerformanceObserver
   // -------------------------------------------------------
   if (origFetch) {
     window.fetch = function (input, init) {
       const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
-      if (reqUrl && /\.m3u8(\?|$)/i.test(reqUrl)) {
-        const abs = toAbsURL(reqUrl);
-        if (abs) lastMediaRequestUrl = abs;
+      const absReq = toAbsURL(reqUrl);
+      if (absReq && (/\.m3u8(\?|$)/i.test(absReq) || matchesUrlSet(masterAudioUrls, absReq) || matchesUrlSet(masterVideoUrls, absReq))) {
+        lastMediaRequestUrl = absReq;
       }
-      const p = origFetch(input, init);
-      p.then((resp) => {
+      const p = origFetch(input, init).then((resp) => {
         try {
           const finalUrl = resp.url || reqUrl;
+          // Wrap resp.text() and resp.arrayBuffer() so activeDecryptSourceUrl is set right before page JS decrypts
+          if (finalUrl && !SEGMENT_EXT_RE.test(finalUrl)) {
+            try {
+              const origText = resp.text ? resp.text.bind(resp) : null;
+              if (origText) {
+                resp.text = function () {
+                  return origText().then((val) => {
+                    notePlaylistResponseRead(finalUrl);
+                    return val;
+                  });
+                };
+              }
+            } catch (_) {}
+            try {
+              const origBuf = resp.arrayBuffer ? resp.arrayBuffer.bind(resp) : null;
+              if (origBuf) {
+                resp.arrayBuffer = function () {
+                  return origBuf().then((val) => {
+                    notePlaylistResponseRead(finalUrl);
+                    return val;
+                  });
+                };
+              }
+            } catch (_) {}
+          }
           const ct = (resp.headers && resp.headers.get("content-type")) || "";
           const lower = (finalUrl || "").toLowerCase();
           const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
@@ -577,16 +650,17 @@
             }
           }
         } catch (_) {}
-      }).catch(() => {});
+        return resp;
+      });
       return p;
     };
   }
 
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__scUrl = typeof url === "string" ? url : "";
-    if (this.__scUrl && /\.m3u8(\?|$)/i.test(this.__scUrl)) {
-      const abs = toAbsURL(this.__scUrl);
-      if (abs) lastMediaRequestUrl = abs;
+    const abs = toAbsURL(this.__scUrl);
+    if (abs && (/\.m3u8(\?|$)/i.test(abs) || matchesUrlSet(masterAudioUrls, abs) || matchesUrlSet(masterVideoUrls, abs))) {
+      lastMediaRequestUrl = abs;
     }
     return origXHROpen.apply(this, arguments);
   };

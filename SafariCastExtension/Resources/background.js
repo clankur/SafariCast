@@ -57,10 +57,113 @@ function isLikelyAd(c, longestDuration) {
   return false;
 }
 
+function analyzeMediaManifest(text) {
+  if (!text || typeof text !== "string") return { segCount: 0, extinfStdDev: 0, hasVideoToken: false, hasAudioToken: false };
+  const lines = text.split(/\r?\n/);
+  const durs = [];
+  let firstSeg = "";
+  let mapUri = "";
+  for (const raw of lines) {
+    const l = raw.trim();
+    if (!l) continue;
+    if (l.startsWith("#EXT-X-MAP:")) {
+      const m = l.match(/URI="([^"]+)"/i);
+      if (m) mapUri = m[1];
+    } else if (l.startsWith("#EXTINF:")) {
+      const n = parseFloat(l.slice(8).split(",")[0]);
+      if (Number.isFinite(n) && n > 0) durs.push(n);
+    } else if (!l.startsWith("#") && !firstSeg) {
+      firstSeg = l;
+    }
+  }
+  let stdDev = 0;
+  if (durs.length > 2) {
+    // Ignore the final segment which is almost always a short tail
+    const body = durs.slice(0, -1);
+    const mean = body.reduce((a, b) => a + b, 0) / body.length;
+    const variance = body.reduce((a, b) => a + (b - mean) * (b - mean), 0) / body.length;
+    stdDev = Math.sqrt(variance);
+  }
+  const sample = `${mapUri} ${firstSeg}`.toLowerCase();
+  const hasVideoToken = /[-_/]v[1-9](?:[-_/.]|$)/.test(sample);
+  const hasAudioToken =
+    /[-_/]v0[-_/.]/.test(sample) ||
+    (/[-_/]a\d+(?:[-_/.]|$)/.test(sample) && !hasVideoToken) ||
+    (/\b(audio|aac|m4a|opus|mp4a)\b/.test(sample) && !/\b(video|avc|h264|hevc|1080|720|480)\b/.test(sample));
+  return { segCount: durs.length, extinfStdDev: stdDev, hasVideoToken, hasAudioToken };
+}
+
 function scoreAndRankTab(bucket) {
   const rawList = Array.from(bucket.videos.values());
   if (!rawList.length) {
     return { streams: [], hiddenAdCount: 0, subtitles: Array.from(bucket.subtitles.values()) };
+  }
+
+  // Track hosts that serve client-side encrypted manifests so we never hand an encrypted audioPlaylistUrl to the proxy
+  const encryptedHosts = new Set();
+  for (const c of rawList) {
+    if (c.isEncryptedManifest || c.inlineManifest) {
+      try { encryptedHosts.add(new URL(c.url).hostname.toLowerCase()); } catch (_) {}
+    }
+  }
+
+  // Generic sibling A+V pairing: if a frame has #EXT-X-MEDIA:TYPE=AUDIO declared in its master
+  // and multiple decrypted #EXTINF: media playlists with different segment counts (e.g. variable-GOP video vs fixed-frame AAC audio),
+  // automatically pair the audio playlist onto the video playlist even when URLs/filenames are completely opaque!
+  const inferredAudioByFrame = new Map();
+  const inferredAudioVideoUrls = new Set();
+  const mediaByFrame = new Map();
+  for (const c of rawList) {
+    if (c.inlineManifest && c.isMedia && !c.isMaster) {
+      const fKey = c.frameUrl || "default";
+      if (!mediaByFrame.has(fKey)) mediaByFrame.set(fKey, []);
+      mediaByFrame.get(fKey).push(c);
+    }
+  }
+  for (const [fKey, list] of mediaByFrame.entries()) {
+    const hasExplicitAudio = bucket.audioManifests.has(fKey) || bucket.audioManifests.size > 0;
+    const hasAudioRef = bucket.audioTrackRefs.has(fKey) || bucket.audioTrackRefs.size > 0;
+    if (hasExplicitAudio || !hasAudioRef || list.length < 2) continue;
+
+    const analyzed = list.map((c) => ({ c, stats: analyzeMediaManifest(c.inlineManifest) }));
+    // Look for a pair with similar total duration (within max(20s, 10%)) and DIFFERENT segment counts
+    let chosenVideo = null;
+    let chosenAudio = null;
+    for (let i = 0; i < analyzed.length && !chosenAudio; i++) {
+      for (let j = i + 1; j < analyzed.length && !chosenAudio; j++) {
+        const a = analyzed[i];
+        const b = analyzed[j];
+        if (!a.stats.segCount || !b.stats.segCount) continue;
+        if (a.stats.segCount === b.stats.segCount) continue;
+        const maxDur = Math.max(a.c.duration || 0, b.c.duration || 0);
+        const durDiff = Math.abs((a.c.duration || 0) - (b.c.duration || 0));
+        if (maxDur > 0 && durDiff > Math.max(20, maxDur * 0.1)) continue;
+
+        // Decide which is Audio vs Video using naming tokens first, then GOP duration variance
+        if (a.stats.hasAudioToken && !b.stats.hasAudioToken) {
+          chosenAudio = a.c; chosenVideo = b.c;
+        } else if (b.stats.hasAudioToken && !a.stats.hasAudioToken) {
+          chosenAudio = b.c; chosenVideo = a.c;
+        } else if (a.stats.hasVideoToken && !b.stats.hasVideoToken) {
+          chosenVideo = a.c; chosenAudio = b.c;
+        } else if (b.stats.hasVideoToken && !a.stats.hasVideoToken) {
+          chosenVideo = b.c; chosenAudio = a.c;
+        } else if (a.stats.extinfStdDev < b.stats.extinfStdDev) {
+          // Fixed-frame AAC audio has lower #EXTINF variance than variable-GOP H.264 video
+          chosenAudio = a.c; chosenVideo = b.c;
+        } else {
+          chosenAudio = b.c; chosenVideo = a.c;
+        }
+      }
+    }
+    if (chosenAudio && chosenVideo) {
+      inferredAudioByFrame.set(fKey, {
+        audioManifest: chosenAudio.inlineManifest,
+        baseUrl: chosenAudio.url.split("#")[0],
+        duration: chosenAudio.duration || 0
+      });
+      inferredAudioVideoUrls.add(chosenAudio.url);
+    }
   }
 
   // Build map of child variant URLs belonging to HLS master playlists
@@ -112,6 +215,8 @@ function scoreAndRankTab(bucket) {
   for (const c of enriched) {
     // Collapse redundant HLS variant child playlists underneath their master
     if (childToMaster.has(c.url)) continue;
+    // Skip media playlists that were paired as separate audio tracks
+    if (inferredAudioVideoUrls.has(c.url)) continue;
 
     // Hard-drop tiny background muted loops
     if (c.isLoop && c.isMuted && c.visibleArea > 0 && c.visibleArea < 24000) {
@@ -163,8 +268,29 @@ function scoreAndRankTab(bucket) {
     const resolution = c.height >= 2160 ? "4K" : c.height >= 1080 ? "1080p" : c.height >= 720 ? "720p" : c.height >= 480 ? "480p" : "";
 
     // Attach matching separate HLS audio track (decrypted inline audio OR unencrypted audio playlist URL)
-    const frameAudio = bucket.audioManifests.get(c.frameUrl) || Array.from(bucket.audioManifests.values())[0] || null;
+    const frameAudio =
+      bucket.audioManifests.get(c.frameUrl) ||
+      inferredAudioByFrame.get(c.frameUrl || "default") ||
+      Array.from(bucket.audioManifests.values())[0] ||
+      Array.from(inferredAudioByFrame.values())[0] ||
+      null;
     const frameAudioRef = bucket.audioTrackRefs.get(c.frameUrl) || Array.from(bucket.audioTrackRefs.values())[0] || null;
+
+    // Never pass an encrypted external audioPlaylistUrl to LocalMediaProxy (it would return ciphertext -> LOAD_FAILED)
+    let safeAudioPlaylistUrl = "";
+    if (!frameAudio && frameAudioRef && frameAudioRef.url) {
+      let refHost = "";
+      try { refHost = new URL(frameAudioRef.url).hostname.toLowerCase(); } catch (_) {}
+      const refLooksEncrypted =
+        (c.inlineManifest && encryptedHosts.has(refHost)) ||
+        (bucket.videos.get(frameAudioRef.url)?.isEncryptedManifest === true);
+      if (!refLooksEncrypted) {
+        safeAudioPlaylistUrl = frameAudioRef.url;
+      }
+    }
+
+    const inlineAudioManifest = (c.inlineManifest && frameAudio && frameAudio.audioManifest) ? frameAudio.audioManifest : "";
+    const needsAudioPlayHint = Boolean(c.inlineManifest && !inlineAudioManifest && !safeAudioPlaylistUrl && frameAudioRef);
 
     scored.push({
       url: c.url,
@@ -181,9 +307,10 @@ function scoreAndRankTab(bucket) {
       isMaster: !!c.isMaster,
       isEncryptedManifest: !!c.isEncryptedManifest,
       inlineManifest: c.inlineManifest || "",
-      inlineAudioManifest: (c.inlineManifest && frameAudio && frameAudio.audioManifest) ? frameAudio.audioManifest : "",
+      inlineAudioManifest,
       audioBaseUrl: (frameAudio && frameAudio.baseUrl) ? frameAudio.baseUrl : "",
-      audioPlaylistUrl: (!frameAudio && frameAudioRef && frameAudioRef.url) ? frameAudioRef.url : "",
+      audioPlaylistUrl: safeAudioPlaylistUrl,
+      needsAudioPlayHint,
       likelyAd: adFlag,
       score
     });
