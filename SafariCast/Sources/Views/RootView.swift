@@ -63,7 +63,7 @@ struct RootView: View {
                                         if let p = controller.currentPayload {
                                             lines.append("URL: \(p.url)")
                                             if let r = p.referer, !r.isEmpty { lines.append("Referer: \(r)") }
-                                            lines.append("InlineM3U8: \(p.inlineManifest?.count ?? 0)B, Subs: \(p.subtitles?.count ?? 0)")
+                                            lines.append("InlineV: \(p.inlineManifest?.count ?? 0)B, InlineA: \(p.inlineAudioManifest?.count ?? 0)B, Subs: \(p.subtitles?.count ?? 0)")
                                         }
                                         lines.append(contentsOf: controller.debugLogs)
                                         UIPasteboard.general.string = lines.joined(separator: "\n")
@@ -440,7 +440,10 @@ struct RootView: View {
                         resolution: nil,
                         deviceId: nil,
                         deviceName: nil,
-                        inlineManifest: nil
+                        inlineManifest: nil,
+                        inlineAudioManifest: nil,
+                        audioBaseURL: nil,
+                        audioPlaylistURL: nil
                     )
                     controller.startCasting(payload: payload)
                 }

@@ -9,9 +9,12 @@ function getTabBucket(tabId) {
     b = {
       videos: new Map(),      // url -> candidate
       subtitles: new Map(),   // url -> subtitle
+      audioManifests: new Map(), // frameUrl -> { audioManifest, baseUrl, duration }
+      audioTrackRefs: new Map(), // frameUrl -> { url, label, language }
       framePlayback: new Map(), // frameUrl -> telemetry
       pageTitle: "",
       pageHost: "",
+      pageUrlNoHash: "",
       shieldBlocked: 0
     };
     tabState.set(tabId, b);
@@ -159,6 +162,10 @@ function scoreAndRankTab(bucket) {
 
     const resolution = c.height >= 2160 ? "4K" : c.height >= 1080 ? "1080p" : c.height >= 720 ? "720p" : c.height >= 480 ? "480p" : "";
 
+    // Attach matching separate HLS audio track (decrypted inline audio OR unencrypted audio playlist URL)
+    const frameAudio = bucket.audioManifests.get(c.frameUrl) || Array.from(bucket.audioManifests.values())[0] || null;
+    const frameAudioRef = bucket.audioTrackRefs.get(c.frameUrl) || Array.from(bucket.audioTrackRefs.values())[0] || null;
+
     scored.push({
       url: c.url,
       title: bucket.pageTitle || c.pageTitle || "Web Video",
@@ -174,6 +181,9 @@ function scoreAndRankTab(bucket) {
       isMaster: !!c.isMaster,
       isEncryptedManifest: !!c.isEncryptedManifest,
       inlineManifest: c.inlineManifest || "",
+      inlineAudioManifest: (c.inlineManifest && frameAudio && frameAudio.audioManifest) ? frameAudio.audioManifest : "",
+      audioBaseUrl: (frameAudio && frameAudio.baseUrl) ? frameAudio.baseUrl : "",
+      audioPlaylistUrl: (!frameAudio && frameAudioRef && frameAudioRef.url) ? frameAudioRef.url : "",
       likelyAd: adFlag,
       score
     });
@@ -188,9 +198,18 @@ function scoreAndRankTab(bucket) {
       language: s.language || "en"
     }))
     .sort((a, b) => {
-      const aEn = (a.language || "").toLowerCase().startsWith("en") || /english/i.test(a.label || "") ? 0 : 1;
-      const bEn = (b.language || "").toLowerCase().startsWith("en") || /english/i.test(b.label || "") ? 0 : 1;
-      if (aEn !== bEn) return aEn - bEn;
+      const rank = (s) => {
+        const lbl = (s.label || "").toLowerCase();
+        const lang = (s.language || "").toLowerCase();
+        const isEn = lang.startsWith("en") || lbl.includes("english") || lbl.includes("full subtitle");
+        const isSecondary = lbl.includes("dubtitle") || lbl.includes("signs") || lbl.includes("songs") || lbl.includes("forced");
+        if (isEn && !isSecondary) return 0;
+        if (isEn) return 1;
+        return 2;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
       return (a.label || "").localeCompare(b.label || "");
     });
 
@@ -216,9 +235,24 @@ browser.tabs.onRemoved.addListener((tabId) => {
 });
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === "loading" && changeInfo.url) {
-    tabState.delete(tabId);
-    try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
+  if (changeInfo.url) {
+    const cleanNew = changeInfo.url.split("#")[0];
+    const existing = tabState.get(tabId);
+    if (!existing || (existing.pageUrlNoHash && existing.pageUrlNoHash !== cleanNew)) {
+      tabState.delete(tabId);
+      try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
+      browser.tabs.sendMessage(tabId, { type: "SPA_RESET" }).catch(() => {});
+    }
+    const fresh = getTabBucket(tabId);
+    fresh.pageUrlNoHash = cleanNew;
+    try { fresh.pageHost = new URL(changeInfo.url).hostname.toLowerCase(); } catch (_) {}
+  } else if (changeInfo.status === "loading" && tab && tab.url) {
+    const cleanNew = tab.url.split("#")[0];
+    const existing = tabState.get(tabId);
+    if (existing && existing.pageUrlNoHash === cleanNew) {
+      tabState.delete(tabId);
+      try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
+    }
   }
   if (tab && tab.title) {
     const b = getTabBucket(tabId);
@@ -228,6 +262,7 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     try {
       const b = getTabBucket(tabId);
       b.pageHost = new URL(tab.url).hostname.toLowerCase();
+      if (!b.pageUrlNoHash) b.pageUrlNoHash = tab.url.split("#")[0];
     } catch (_) {}
   }
 });
@@ -285,6 +320,19 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       lastInteractionAt: Math.max(prev.lastInteractionAt || 0, c.lastInteractionAt || 0)
     });
     updateBadge(tabId);
+    return;
+  }
+
+  if (msg.type === "AUDIO_MANIFEST" && msg.audio && msg.audio.audioManifest) {
+    bucket.audioManifests.set(msg.audio.frameUrl || "default", msg.audio);
+    return;
+  }
+
+  if (msg.type === "AUDIO_TRACK_REF" && msg.audioRef && msg.audioRef.url) {
+    const key = msg.audioRef.frameUrl || "default";
+    if (!bucket.audioTrackRefs.has(key)) {
+      bucket.audioTrackRefs.set(key, msg.audioRef);
+    }
     return;
   }
 

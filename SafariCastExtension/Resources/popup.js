@@ -190,7 +190,10 @@ async function buildDeepLink(stream, forcedRouting) {
     resolution: stream.resolution || null,
     deviceId: selectedDeviceId || null,
     deviceName: selectedDeviceName || null,
-    inlineManifest: stream.inlineManifest || null
+    inlineManifest: stream.inlineManifest || null,
+    inlineAudioManifest: stream.inlineAudioManifest || null,
+    audioBaseURL: stream.audioBaseUrl || null,
+    audioPlaylistURL: stream.audioPlaylistUrl || null
   };
   const param = await encodePayloadParam(payload);
   return `safaricast://cast?${param}`;
@@ -369,7 +372,7 @@ function renderStreams(data) {
   const metaEl = document.getElementById("heroMeta");
   metaEl.innerHTML = "";
   const pills = [top.format];
-  if (top.inlineManifest) pills.push("Decrypted");
+  if (top.inlineManifest) pills.push(top.inlineAudioManifest ? "Decrypted A+V" : "Decrypted");
   if (top.resolution) pills.push(top.resolution);
   const dur = formatDuration(top.duration);
   if (dur) pills.push(dur);
@@ -401,7 +404,10 @@ function renderStreams(data) {
           resolution: top.resolution || null,
           deviceId: selectedDeviceId || null,
           deviceName: selectedDeviceName || null,
-          inlineManifest: top.inlineManifest
+          inlineManifest: top.inlineManifest,
+          inlineAudioManifest: top.inlineAudioManifest || null,
+          audioBaseURL: top.audioBaseUrl || null,
+          audioPlaylistURL: top.audioPlaylistUrl || null
         };
         const param = await encodePayloadParam(payload);
         await navigator.clipboard.writeText(`safaricast://cast?${param}`);

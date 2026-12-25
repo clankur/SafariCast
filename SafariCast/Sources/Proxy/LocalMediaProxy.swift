@@ -23,6 +23,9 @@ final class LocalMediaProxy {
         let cookies: String?
         let inlineManifest: String?
         let inlineBaseURL: URL?
+        let inlineAudioManifest: String?
+        let inlineAudioBaseURL: URL?
+        let audioPlaylistURL: String?
         var winningStrategy: HeaderStrategy = .full
     }
 
@@ -125,7 +128,10 @@ final class LocalMediaProxy {
         userAgent: String?,
         cookies: String?,
         inlineManifest: String? = nil,
-        inlineBaseURL: String? = nil
+        inlineBaseURL: String? = nil,
+        inlineAudioManifest: String? = nil,
+        inlineAudioBaseURL: String? = nil,
+        audioPlaylistURL: String? = nil
     ) -> String {
         let sid = UUID().uuidString.prefix(8).lowercased()
         var origin: String?
@@ -137,6 +143,7 @@ final class LocalMediaProxy {
             }
         }
         let baseURL = inlineBaseURL.flatMap { URL(string: $0) }
+        let audioBase = inlineAudioBaseURL.flatMap { URL(string: $0) } ?? baseURL
         stateLock.lock()
         sessions[sid] = SessionConfig(
             referer: referer,
@@ -144,7 +151,10 @@ final class LocalMediaProxy {
             userAgent: userAgent,
             cookies: cookies,
             inlineManifest: inlineManifest,
-            inlineBaseURL: baseURL
+            inlineBaseURL: baseURL,
+            inlineAudioManifest: inlineAudioManifest,
+            inlineAudioBaseURL: audioBase,
+            audioPlaylistURL: audioPlaylistURL
         )
         stateLock.unlock()
         return sid
@@ -262,13 +272,14 @@ final class LocalMediaProxy {
             return
         }
 
-        // Serve client-side decrypted inline M3U8 playlist captured from Safari
-        if comps.path.lowercased() == "/inline.m3u8" {
+        // Serve client-side decrypted inline M3U8 playlists captured from Safari
+        let lowerPath = comps.path.lowercased()
+        if lowerPath == "/inline.m3u8" || lowerPath == "/inline_video.m3u8" || lowerPath == "/inline_audio.m3u8" {
             stateLock.lock()
             let session = sessions[sid]
             stateLock.unlock()
-            guard let manifest = session?.inlineManifest, !manifest.isEmpty else {
-                sendSimple(conn: conn, status: "404 Not Found", body: "Inline playlist not found")
+            guard let session else {
+                sendSimple(conn: conn, status: "404 Not Found", body: "Session not found")
                 return
             }
             if method == "HEAD" {
@@ -282,11 +293,69 @@ final class LocalMediaProxy {
                 sendAndClose(conn: conn, data: Data(resp.utf8))
                 return
             }
-            let base = session?.inlineBaseURL ?? URL(string: "https://localhost/")!
-            let rewritten = rewriteM3U8(manifest, baseURL: base, sessionId: sid)
-            let isMaster = manifest.contains("#EXT-X-STREAM-INF")
-            let segCount = manifest.components(separatedBy: "#EXTINF:").count - 1
-            log("Served inline decrypted \(isMaster ? "master" : "media") m3u8 (\(rewritten.count)B, segs=\(segCount))")
+
+            let rewritten: String
+            let label: String
+            if lowerPath == "/inline_audio.m3u8" {
+                guard let aud = session.inlineAudioManifest, !aud.isEmpty else {
+                    sendSimple(conn: conn, status: "404 Not Found", body: "Inline audio playlist not found")
+                    return
+                }
+                let base = session.inlineAudioBaseURL ?? session.inlineBaseURL ?? URL(string: "https://localhost/")!
+                rewritten = rewriteM3U8(aud, baseURL: base, sessionId: sid)
+                let segCount = aud.components(separatedBy: "#EXTINF:").count - 1
+                label = "inline audio m3u8 (\(rewritten.count)B, segs=\(segCount))"
+            } else if lowerPath == "/inline_video.m3u8" {
+                guard let vid = session.inlineManifest, !vid.isEmpty else {
+                    sendSimple(conn: conn, status: "404 Not Found", body: "Inline video playlist not found")
+                    return
+                }
+                let base = session.inlineBaseURL ?? URL(string: "https://localhost/")!
+                rewritten = rewriteM3U8(vid, baseURL: base, sessionId: sid)
+                let segCount = vid.components(separatedBy: "#EXTINF:").count - 1
+                label = "inline video m3u8 (\(rewritten.count)B, segs=\(segCount))"
+            } else {
+                guard let manifest = session.inlineManifest, !manifest.isEmpty else {
+                    sendSimple(conn: conn, status: "404 Not Found", body: "Inline playlist not found")
+                    return
+                }
+                let hasSeparateAudio = (session.inlineAudioManifest?.isEmpty == false) || (session.audioPlaylistURL?.isEmpty == false)
+                if hasSeparateAudio, !manifest.contains("#EXT-X-STREAM-INF"), let proxyBase = baseURLString {
+                    let audioURI: String
+                    if session.inlineAudioManifest?.isEmpty == false {
+                        audioURI = "\(proxyBase)/inline_audio.m3u8?s=\(sid)"
+                    } else if let extAudio = session.audioPlaylistURL,
+                              let proxiedAudio = proxiedURL(for: extAudio, sessionId: sid, kind: "m3u8") {
+                        audioURI = proxiedAudio
+                    } else {
+                        audioURI = ""
+                    }
+                    let videoURI = "\(proxyBase)/inline_video.m3u8?s=\(sid)"
+                    if !audioURI.isEmpty {
+                        rewritten = [
+                            "#EXTM3U",
+                            "#EXT-X-VERSION:6",
+                            "#EXT-X-INDEPENDENT-SEGMENTS",
+                            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"Audio\",LANGUAGE=\"und\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioURI)\"",
+                            "#EXT-X-STREAM-INF:BANDWIDTH=4500000,AUDIO=\"sc-audio\"",
+                            videoURI
+                        ].joined(separator: "\n")
+                        label = "synthesized A+V master m3u8 (\(rewritten.count)B)"
+                    } else {
+                        let base = session.inlineBaseURL ?? URL(string: "https://localhost/")!
+                        rewritten = rewriteM3U8(manifest, baseURL: base, sessionId: sid)
+                        label = "inline decrypted m3u8 (\(rewritten.count)B)"
+                    }
+                } else {
+                    let base = session.inlineBaseURL ?? URL(string: "https://localhost/")!
+                    rewritten = rewriteM3U8(manifest, baseURL: base, sessionId: sid)
+                    let isMaster = manifest.contains("#EXT-X-STREAM-INF")
+                    let segCount = manifest.components(separatedBy: "#EXTINF:").count - 1
+                    label = "inline decrypted \(isMaster ? "master" : "media") m3u8 (\(rewritten.count)B, segs=\(segCount))"
+                }
+            }
+
+            log("Served \(label)")
             let bodyData = Data(rewritten.utf8)
             let headers = [
                 "HTTP/1.1 200 OK",
@@ -352,8 +421,15 @@ final class LocalMediaProxy {
                 proxySubtitleWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
             }
         } else {
-            let req = makeRequest(url: upstreamURL, method: method == "HEAD" ? "HEAD" : "GET", sessionId: sid, strategy: currentStrategy(for: sid), range: rangeHeader)
-            streamBinary(request: req, kind: kind, conn: conn)
+            streamBinaryWithFallback(
+                url: upstreamURL,
+                method: method == "HEAD" ? "HEAD" : "GET",
+                sessionId: sid,
+                kind: kind,
+                range: rangeHeader,
+                attemptIdx: 0,
+                conn: conn
+            )
         }
     }
 
@@ -615,10 +691,54 @@ final class LocalMediaProxy {
         task.resume()
     }
 
-    private func streamBinary(request: URLRequest, kind: String, conn: NWConnection) {
-        let delegate = StreamingRelayDelegate(connection: conn, kind: kind) { [weak self] msg in
-            self?.log(msg)
+    private func streamBinaryWithFallback(
+        url: URL,
+        method: String,
+        sessionId: String,
+        kind: String,
+        range: String?,
+        attemptIdx: Int,
+        conn: NWConnection
+    ) {
+        let baseStrategy = currentStrategy(for: sessionId)
+        var order: [HeaderStrategy] = [baseStrategy]
+        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+
+        guard attemptIdx < order.count else {
+            sendSimple(conn: conn, status: "502 Bad Gateway", body: "All upstream segment header strategies failed")
+            return
         }
+
+        let strategy = order[attemptIdx]
+        let request = makeRequest(url: url, method: method, sessionId: sessionId, strategy: strategy, range: range)
+        let canRetry = attemptIdx + 1 < order.count
+
+        let delegate = StreamingRelayDelegate(
+            connection: conn,
+            kind: kind,
+            canRetryFallback: canRetry,
+            queue: queue,
+            onSuccessStrategy: { [weak self] in
+                self?.setWinningStrategy(strategy, for: sessionId)
+            },
+            onRetryFallback: { [weak self] statusCode in
+                guard let self else { return }
+                self.log("\(kind) HTTP \(statusCode) with \(strategy) -> retrying \(order[attemptIdx + 1])")
+                self.streamBinaryWithFallback(
+                    url: url,
+                    method: method,
+                    sessionId: sessionId,
+                    kind: kind,
+                    range: range,
+                    attemptIdx: attemptIdx + 1,
+                    conn: conn
+                )
+            },
+            log: { [weak self] msg in
+                self?.log(msg)
+            }
+        )
+
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
@@ -677,6 +797,7 @@ final class LocalMediaProxy {
             .replacingOccurrences(of: "\r", with: "\n")
         var cues: [(start: String, end: String, text: String)] = []
         let tagRegex = try? NSRegularExpression(pattern: #"\{[^}]*\}"#, options: [])
+        let drawingTagRegex = try? NSRegularExpression(pattern: #"\\p[1-9]"#, options: [])
 
         for line in normalized.components(separatedBy: "\n") {
             guard line.hasPrefix("Dialogue:") else { continue }
@@ -684,9 +805,14 @@ final class LocalMediaProxy {
             // ASS Dialogue has 9 commas before Text: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
             let parts = rest.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false)
             guard parts.count == 10 else { continue }
+            var text = String(parts[9])
+            // Skip ASS vector drawing commands (\p1...\p9) which bloat anime subtitles to 15+ MB!
+            if let drawingTagRegex,
+               drawingTagRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+                continue
+            }
             let start = formatASSTime(String(parts[1]).trimmingCharacters(in: .whitespaces))
             let end = formatASSTime(String(parts[2]).trimmingCharacters(in: .whitespaces))
-            var text = String(parts[9])
             if let tagRegex {
                 text = tagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
             }
@@ -695,7 +821,7 @@ final class LocalMediaProxy {
                 .replacingOccurrences(of: "\\n", with: "\n")
                 .replacingOccurrences(of: "\\h", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty {
+            if !text.isEmpty && text.count <= 400 {
                 cues.append((start, end, text))
             }
         }
@@ -762,14 +888,33 @@ final class LocalMediaProxy {
 private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
     let connection: NWConnection
     let kind: String
+    let canRetryFallback: Bool
+    let queue: DispatchQueue
+    let onSuccessStrategy: () -> Void
+    let onRetryFallback: (Int) -> Void
     let log: (String) -> Void
     var session: URLSession?
-    private var sentHeaders = false
-    private var pendingResponse: HTTPURLResponse?
 
-    init(connection: NWConnection, kind: String, log: @escaping (String) -> Void) {
+    private var sentHeaders = false
+    private var didRetry = false
+    private var pendingResponse: HTTPURLResponse?
+    private var sniffBuffer = Data()
+
+    init(
+        connection: NWConnection,
+        kind: String,
+        canRetryFallback: Bool,
+        queue: DispatchQueue,
+        onSuccessStrategy: @escaping () -> Void,
+        onRetryFallback: @escaping (Int) -> Void,
+        log: @escaping (String) -> Void
+    ) {
         self.connection = connection
         self.kind = kind
+        self.canRetryFallback = canRetryFallback
+        self.queue = queue
+        self.onSuccessStrategy = onSuccessStrategy
+        self.onRetryFallback = onRetryFallback
         self.log = log
     }
 
@@ -784,7 +929,16 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
             connection.cancel()
             return
         }
-        if http.statusCode >= 400 {
+        if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && canRetryFallback {
+            didRetry = true
+            completionHandler(.cancel)
+            session.invalidateAndCancel()
+            onRetryFallback(http.statusCode)
+            return
+        }
+        if http.statusCode >= 200 && http.statusCode < 300 {
+            onSuccessStrategy()
+        } else if http.statusCode >= 400 {
             log("\(kind) upstream HTTP \(http.statusCode)")
         }
         pendingResponse = http
@@ -795,11 +949,18 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        var chunk = data
+        guard !didRetry else { return }
         if !sentHeaders, let http = pendingResponse {
+            // Buffer up to 512 bytes for TS segments so disguised header detection works even on small initial TCP packets
+            if kind == "seg_ts" && sniffBuffer.count + data.count < 512 {
+                sniffBuffer.append(data)
+                return
+            }
+            var chunk = sniffBuffer
+            chunk.append(data)
+            sniffBuffer.removeAll(keepingCapacity: false)
+
             var trimPrefix = 0
-            // Some streaming CDNs prepend a fake PNG/GIF/text header before the MPEG-TS 0x47 sync byte.
-            // Only strip when 3 consecutive MPEG-TS sync bytes (0x47 every 188 bytes) prove a real TS stream starts at offset > 0.
             if kind == "seg_ts", chunk.count >= 400, chunk[0] != 0x47 {
                 let searchLimit = min(64, chunk.count - 377)
                 if searchLimit > 0 {
@@ -816,27 +977,47 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
                 chunk = chunk.subdata(in: trimPrefix..<chunk.count)
             }
             sendHeaders(http: http, firstChunk: chunk, trimmedBytes: trimPrefix)
+            connection.send(content: chunk, completion: .contentProcessed { _ in })
+            return
         }
-        connection.send(content: chunk, completion: .contentProcessed { _ in })
+        connection.send(content: data, completion: .contentProcessed { _ in })
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if didRetry {
+            session.finishTasksAndInvalidate()
+            return
+        }
+        let finishGracefully = { [weak self] in
+            guard let self else { return }
+            self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                guard let self else { return }
+                self.queue.asyncAfter(deadline: .now() + 0.15) {
+                    self.connection.cancel()
+                }
+            })
+        }
+
         if !sentHeaders {
             if let http = pendingResponse, error == nil {
-                sendHeaders(http: http, firstChunk: nil)
-                connection.send(content: nil, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                    self?.connection.cancel()
-                })
+                let buffered = sniffBuffer
+                sniffBuffer.removeAll(keepingCapacity: false)
+                sendHeaders(http: http, firstChunk: buffered.isEmpty ? nil : buffered)
+                if !buffered.isEmpty {
+                    connection.send(content: buffered, completion: .contentProcessed { _ in })
+                }
+                finishGracefully()
             } else {
                 let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(errResp.utf8), completion: .contentProcessed { [weak self] _ in
-                    self?.connection.cancel()
+                connection.send(content: Data(errResp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                    guard let self else { return }
+                    self.queue.asyncAfter(deadline: .now() + 0.15) {
+                        self.connection.cancel()
+                    }
                 })
             }
         } else {
-            connection.send(content: nil, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                self?.connection.cancel()
-            })
+            finishGracefully()
         }
         session.finishTasksAndInvalidate()
     }
@@ -861,7 +1042,11 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
         let isDisguised = ctLower.hasPrefix("image/") || ctLower.hasPrefix("text/") || ctLower.contains("octet-stream") || ctLower.isEmpty
 
         if kind == "seg_ts" && isDisguised {
-            contentType = "video/mp2t"
+            if let chunk = firstChunk, chunk.count >= 2, chunk[0] == 0xFF && (chunk[1] & 0xF6) == 0xF0 {
+                contentType = "audio/aac"
+            } else {
+                contentType = "video/mp2t"
+            }
         } else if kind == "seg_fmp4" && isDisguised {
             contentType = "video/iso.segment"
         } else if kind == "map" && isDisguised {

@@ -136,7 +136,10 @@ final class CastController: ObservableObject {
                 resolution: nil,
                 deviceId: comps.queryItems?.first(where: { $0.name == "deviceId" })?.value,
                 deviceName: comps.queryItems?.first(where: { $0.name == "deviceName" })?.value,
-                inlineManifest: nil
+                inlineManifest: nil,
+                inlineAudioManifest: nil,
+                audioBaseURL: nil,
+                audioPlaylistURL: nil
             )
         }
 
@@ -146,7 +149,7 @@ final class CastController: ObservableObject {
             return
         }
 
-        appendLog("[App] Deep link received (inline=\(payload.inlineManifest?.count ?? 0)B, subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
+        appendLog("[App] Deep link received (inlineV=\(payload.inlineManifest?.count ?? 0)B, inlineA=\(payload.inlineAudioManifest?.count ?? 0)B, subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
         startCasting(payload: payload)
     }
 
@@ -272,7 +275,10 @@ final class CastController: ObservableObject {
                 userAgent: payload.userAgent,
                 cookies: payload.cookies,
                 inlineManifest: payload.inlineManifest,
-                inlineBaseURL: cleanBaseURL
+                inlineBaseURL: cleanBaseURL,
+                inlineAudioManifest: payload.inlineAudioManifest,
+                inlineAudioBaseURL: payload.audioBaseURL,
+                audioPlaylistURL: payload.audioPlaylistURL
             )
             if let inline = payload.inlineManifest, !inline.isEmpty,
                let inlineURL = proxy.inlinePlaylistURL(sessionId: sid) {

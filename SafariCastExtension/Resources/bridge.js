@@ -94,6 +94,33 @@
       return;
     }
 
+    if (detail.kind === "decrypted_audio") {
+      browser.runtime.sendMessage({
+        type: "AUDIO_MANIFEST",
+        audio: {
+          url: detail.url,
+          baseUrl: detail.baseUrl || location.href,
+          audioManifest: detail.audioManifest || "",
+          duration: detail.duration || 0,
+          frameUrl: location.href
+        }
+      }).catch(() => {});
+      return;
+    }
+
+    if (detail.kind === "audio_track_ref") {
+      browser.runtime.sendMessage({
+        type: "AUDIO_TRACK_REF",
+        audioRef: {
+          url: detail.url,
+          label: detail.label || "Audio",
+          language: detail.language || "",
+          frameUrl: location.href
+        }
+      }).catch(() => {});
+      return;
+    }
+
     if (detail.kind === "subtitle") {
       if (typeof detail.url !== "string" || !/^https?:\/\//i.test(detail.url)) return;
       browser.runtime.sendMessage({
@@ -126,6 +153,8 @@
       applyShield(!!msg.enabled);
     } else if (msg.type === "RESCAN") {
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "RESCAN" } }));
+    } else if (msg.type === "SPA_RESET") {
+      window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "SPA_RESET" } }));
     } else if (msg.type === "OPEN_SAFARICAST" && isTopFrame && typeof msg.url === "string" && msg.url.startsWith("safaricast://")) {
       // Trigger synchronously (no setTimeout) so Safari preserves user activation for custom URL schemes
       try {

@@ -39,6 +39,9 @@ struct CastPayload: Codable, Hashable {
     let deviceId: String?
     let deviceName: String?
     let inlineManifest: String?
+    let inlineAudioManifest: String?
+    let audioBaseURL: String?
+    let audioPlaylistURL: String?
 
     var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {

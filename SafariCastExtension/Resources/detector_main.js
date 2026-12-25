@@ -16,6 +16,9 @@
   let lastEncryptedManifestUrl = "";
   let lastMediaRequestUrl = "";
   const seenDecryptedHashes = new Set();
+  const masterAudioUrls = new Set();
+  const masterVideoUrls = new Set();
+  const pendingEncryptedQueue = [];
 
   // Communication channel between MAIN world and isolated bridge.js
   const EVENT_OUT = "safaricast:candidate:v1";
@@ -47,6 +50,14 @@
     } else if (d.type === "RESCAN") {
       scanDOMVideos();
       scanPerformanceResources();
+    } else if (d.type === "SPA_RESET") {
+      seenUrls.clear();
+      seenDecryptedHashes.clear();
+      masterAudioUrls.clear();
+      masterVideoUrls.clear();
+      pendingEncryptedQueue.length = 0;
+      lastEncryptedManifestUrl = "";
+      lastMediaRequestUrl = "";
     }
   });
 
@@ -130,6 +141,22 @@
     }
   }
 
+  function urlNoQuery(u) {
+    if (!u || typeof u !== "string") return "";
+    return u.split("#")[0].split("?")[0];
+  }
+
+  function matchesUrlSet(set, url) {
+    if (!url || !set.size) return false;
+    if (set.has(url)) return true;
+    const stripped = urlNoQuery(url);
+    if (!stripped) return false;
+    for (const entry of set) {
+      if (urlNoQuery(entry) === stripped) return true;
+    }
+    return false;
+  }
+
   function parseM3U8(text, baseUrl) {
     if (!text || typeof text !== "string" || !text.includes("#EXTM3U")) return null;
     const isMaster = text.includes("#EXT-X-STREAM-INF");
@@ -138,13 +165,17 @@
     let duration = 0;
     const childUrls = [];
     let isAudioOnly = false;
+    let mapUri = "";
 
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
 
-      if (line.startsWith("#EXT-X-STREAM-INF:")) {
+      if (line.startsWith("#EXT-X-MAP:")) {
+        const m = line.match(/URI="([^"]+)"/i);
+        if (m) mapUri = m[1];
+      } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
         if (resMatch) {
           const h = parseInt(resMatch[2], 10);
@@ -164,6 +195,22 @@
       } else if (line.startsWith("#EXTINF:")) {
         const num = parseFloat(line.slice(8).split(",")[0]);
         if (Number.isFinite(num) && num > 0) duration += num;
+      } else if (line.startsWith("#EXT-X-MEDIA:") && /TYPE=AUDIO/i.test(line)) {
+        const uriMatch = line.match(/URI="([^"]+)"/i);
+        const nameMatch = line.match(/NAME="([^"]+)"/i);
+        const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
+        if (uriMatch) {
+          try {
+            const audUrl = new URL(uriMatch[1], baseUrl).href;
+            masterAudioUrls.add(audUrl);
+            emit({
+              kind: "audio_track_ref",
+              url: audUrl,
+              label: nameMatch ? nameMatch[1] : "Audio",
+              language: langMatch ? langMatch[1] : ""
+            });
+          } catch (_) {}
+        }
       } else if (line.startsWith("#EXT-X-MEDIA:") && /TYPE=SUBTITLES/i.test(line)) {
         const uriMatch = line.match(/URI="([^"]+)"/i);
         const nameMatch = line.match(/NAME="([^"]+)"/i);
@@ -177,8 +224,24 @@
       }
     }
 
-    if (!isMaster && isMedia && /audio/i.test(baseUrl) && !/video/i.test(baseUrl)) {
-      isAudioOnly = true;
+    if (!isMaster && isMedia) {
+      // Check URL, #EXT-X-MAP, and first segment for audio-only indicators (e.g. -v0-a1, -a0/-a1 without -v1, /audio/, .aac/.m4a)
+      const firstSeg = lines.find((l) => l.trim() && !l.trim().startsWith("#")) || "";
+      const segSample = `${mapUri} ${firstSeg}`.toLowerCase();
+      const fullSample = `${baseUrl} ${segSample}`.toLowerCase();
+      const segHasVideoToken = /[-_/]v[1-9](?:[-_/.]|$)/.test(segSample);
+      if (
+        (matchesUrlSet(masterAudioUrls, baseUrl) && !segHasVideoToken) ||
+        /[-_/]v0[-_/.]/.test(fullSample) ||
+        (/[-_/]a\d+(?:[-_/.]|$)/.test(fullSample) && !/[-_/]v[1-9](?:[-_/.]|$)/.test(fullSample)) ||
+        (/\b(audio|aac|m4a|opus|mp4a)\b/.test(fullSample) && !/\b(video|avc|h264|hevc|1080|720|480)\b/.test(fullSample))
+      ) {
+        isAudioOnly = true;
+      }
+    }
+
+    if (isMaster) {
+      for (const cu of childUrls) masterVideoUrls.add(cu);
     }
 
     return {
@@ -194,7 +257,7 @@
   function reportSubtitle(rawUrl, label, language) {
     const url = toAbsURL(rawUrl);
     if (!url) return;
-    if (/thumb|sprite|preview|bif/i.test(url) && !/sub|cap|eng|en\b/i.test(url)) return;
+    if (/thumb|sprite|preview|bif|storyboard|chapter|seek/i.test(url) && !/sub|cap|eng|en\b/i.test(url)) return;
     emit({
       kind: "subtitle",
       url,
@@ -345,13 +408,28 @@
     if (seenDecryptedHashes.has(hash)) return;
     seenDecryptedHashes.add(hash);
 
-    const baseUrl = lastEncryptedManifestUrl || lastMediaRequestUrl || location.href;
+    const queuedUrl = pendingEncryptedQueue.length > 0 ? pendingEncryptedQueue.shift() : "";
+    const baseUrl = queuedUrl || lastEncryptedManifestUrl || lastMediaRequestUrl || location.href;
     const parsed = parseM3U8(text, baseUrl);
     if (!parsed) return;
 
+    const anchorBase = baseUrl.split("#")[0];
+
+    // If this decrypted playlist is an audio-only HLS rendition (e.g. #EXT-X-MEDIA:TYPE=AUDIO or -v0-a1 segments),
+    // report it as a separate audio track so LocalMediaProxy can mux it with the video playlist via a synthesized master!
+    if (parsed.isMedia && parsed.isAudioOnly) {
+      emit({
+        kind: "decrypted_audio",
+        url: `${anchorBase}#safaricast-audio-${seenDecryptedHashes.size}.m3u8`,
+        baseUrl: anchorBase,
+        audioManifest: text,
+        duration: parsed.duration || 0
+      });
+      return;
+    }
+
     // Create a stable synthetic key tied to the real CDN URL (so relative segment URIs resolve cleanly)
-    const anchorBase = lastEncryptedManifestUrl || lastMediaRequestUrl || location.href.split("#")[0];
-    const syntheticUrl = `${anchorBase.split("#")[0]}#safaricast-decrypted-${seenDecryptedHashes.size}.m3u8`;
+    const syntheticUrl = `${anchorBase}#safaricast-decrypted-${seenDecryptedHashes.size}.m3u8`;
 
     reportCandidate(syntheticUrl, {
       contentType: "application/x-mpegurl",
@@ -435,18 +513,31 @@
           const finalUrl = resp.url || reqUrl;
           const ct = (resp.headers && resp.headers.get("content-type")) || "";
           const lower = (finalUrl || "").toLowerCase();
-          if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl")) {
+          const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
+          if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist) {
             resp.clone().text().then((text) => {
               const parsed = parseM3U8(text, finalUrl);
               if (parsed) {
-                reportCandidate(finalUrl, {
-                  contentType: "application/x-mpegurl",
-                  source: "fetch",
-                  ...parsed
-                });
+                if (parsed.isMedia && parsed.isAudioOnly) {
+                  emit({
+                    kind: "decrypted_audio",
+                    url: finalUrl,
+                    baseUrl: finalUrl.split("#")[0],
+                    audioManifest: text,
+                    duration: parsed.duration || 0
+                  });
+                } else {
+                  reportCandidate(finalUrl, {
+                    contentType: "application/x-mpegurl",
+                    source: "fetch",
+                    ...parsed
+                  });
+                }
               } else {
                 // Non-#EXTM3U body (often client-side encrypted manifest) -> remember base URL and demote raw URL
                 lastEncryptedManifestUrl = finalUrl;
+                pendingEncryptedQueue.push(finalUrl);
+                if (pendingEncryptedQueue.length > 12) pendingEncryptedQueue.shift();
                 reportCandidate(finalUrl, {
                   contentType: "application/x-mpegurl",
                   source: "fetch",
@@ -506,17 +597,31 @@
         const finalUrl = this.responseURL || this.__scUrl || "";
         const ct = this.getResponseHeader("content-type") || "";
         const lower = finalUrl.toLowerCase();
-        if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl")) {
-          const text = typeof this.responseText === "string" ? this.responseText : "";
-          const parsed = parseM3U8(text, finalUrl);
+        const canReadText = !this.responseType || this.responseType === "text";
+        const respText = canReadText && typeof this.responseText === "string" ? this.responseText : "";
+        const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
+        if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist) {
+          const parsed = respText ? parseM3U8(respText, finalUrl) : null;
           if (parsed) {
-            reportCandidate(finalUrl, {
-              contentType: "application/x-mpegurl",
-              source: "xhr",
-              ...parsed
-            });
+            if (parsed.isMedia && parsed.isAudioOnly) {
+              emit({
+                kind: "decrypted_audio",
+                url: finalUrl,
+                baseUrl: finalUrl.split("#")[0],
+                audioManifest: respText,
+                duration: parsed.duration || 0
+              });
+            } else {
+              reportCandidate(finalUrl, {
+                contentType: "application/x-mpegurl",
+                source: "xhr",
+                ...parsed
+              });
+            }
           } else {
             lastEncryptedManifestUrl = finalUrl;
+            pendingEncryptedQueue.push(finalUrl);
+            if (pendingEncryptedQueue.length > 12) pendingEncryptedQueue.shift();
             reportCandidate(finalUrl, {
               contentType: "application/x-mpegurl",
               source: "xhr",
@@ -525,21 +630,31 @@
           }
         } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
           reportCandidate(finalUrl, { contentType: ct, source: "xhr" });
-        } else if (typeof this.responseText === "string" && this.responseText.length > 0 && this.responseText.length < 300000) {
-          const trimmed = this.responseText.trimStart();
+        } else if (respText.length > 0 && respText.length < 300000) {
+          const trimmed = respText.trimStart();
           if (trimmed.startsWith("#EXTM3U")) {
-            const parsed = parseM3U8(this.responseText, finalUrl);
+            const parsed = parseM3U8(respText, finalUrl);
             if (parsed) {
-              reportCandidate(finalUrl, {
-                contentType: "application/x-mpegurl",
-                source: "xhr_sniff",
-                ...parsed
-              });
+              if (parsed.isMedia && parsed.isAudioOnly) {
+                emit({
+                  kind: "decrypted_audio",
+                  url: finalUrl,
+                  baseUrl: finalUrl.split("#")[0],
+                  audioManifest: respText,
+                  duration: parsed.duration || 0
+                });
+              } else {
+                reportCandidate(finalUrl, {
+                  contentType: "application/x-mpegurl",
+                  source: "xhr_sniff",
+                  ...parsed
+                });
+              }
             }
           } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
             reportSubtitle(finalUrl, "", "");
           } else if (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
-            extractSubtitlesFromJSON(this.responseText, finalUrl);
+            extractSubtitlesFromJSON(respText, finalUrl);
           }
         }
       } catch (_) {}
