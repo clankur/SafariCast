@@ -50,7 +50,10 @@ final class CastController: ObservableObject {
                 self.isConnected = connected
                 self.appendLog("[Cast] \(connected ? "Connected" : "Disconnected")\(error.map { " (\($0))" } ?? "")")
                 if let error {
-                    self.errorMessage = "Cast connection error: \(error)"
+                    // Ignore routine POSIX ECONNABORTED (error 53) when iOS suspends an idle socket in background
+                    if !error.contains("error 53") && !error.contains("Software caused connection abort") {
+                        self.errorMessage = "Cast connection error: \(error)"
+                    }
                 }
                 if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
                     self.pendingAutoCastAfterConnect = false
@@ -376,6 +379,12 @@ final class CastController: ObservableObject {
         keepAlive.stop()
         mediaStatus.playerState = .idle
         statusBanner = "Playback stopped."
+    }
+
+    func reconnectIfNeeded() {
+        if let device = selectedDevice, !isConnected {
+            client.connect(to: device)
+        }
     }
 
     func refreshDevices() {

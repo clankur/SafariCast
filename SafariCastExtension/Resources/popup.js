@@ -35,15 +35,38 @@ async function encodePayloadParam(obj) {
   const jsonStr = JSON.stringify(obj);
   if (typeof CompressionStream !== "undefined") {
     try {
-      const inputBytes = new TextEncoder().encode(jsonStr);
-      const cs = new CompressionStream("deflate-raw");
-      // Attach reader BEFORE writing so large manifests never deadlock on stream backpressure
-      const bufPromise = new Response(cs.readable).arrayBuffer();
-      const writer = cs.writable.getWriter();
-      await writer.write(inputBytes);
-      await writer.close();
-      const buf = await bufPromise;
-      return `z=${bytesToBase64URL(new Uint8Array(buf))}`;
+      const compressPromise = (async () => {
+        const inputBytes = new TextEncoder().encode(jsonStr);
+        const cs = new CompressionStream("deflate-raw");
+        const reader = cs.readable.getReader();
+        const writer = cs.writable.getWriter();
+        const readAll = (async () => {
+          const chunks = [];
+          let total = 0;
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            total += value.byteLength;
+          }
+          const merged = new Uint8Array(total);
+          let offset = 0;
+          for (const c of chunks) {
+            merged.set(c, offset);
+            offset += c.byteLength;
+          }
+          return merged;
+        })();
+        await writer.write(inputBytes);
+        await writer.close();
+        const out = await readAll;
+        return `z=${bytesToBase64URL(out)}`;
+      })();
+
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("compress timeout")), 800)
+      );
+      return await Promise.race([compressPromise, timeoutPromise]);
     } catch (_) {}
   }
   return `p=${base64URLEncodeUTF8(jsonStr)}`;
@@ -152,6 +175,7 @@ async function loadSavedTVState() {
 }
 
 async function openInCompanionApp(stream, forcedRouting) {
+  showToast("Opening SafariCast…", 2500);
   const payload = {
     url: stream.url,
     title: stream.title,
@@ -173,27 +197,21 @@ async function openInCompanionApp(stream, forcedRouting) {
 
   try {
     if (activeTabId != null) {
-      const resp = await browser.tabs.sendMessage(
-        activeTabId,
-        {
-          type: "OPEN_SAFARICAST",
-          url: deepLink,
-          delayMs: 120
-        },
-        { frameId: 0 }
-      );
-      if (resp && resp.opened) {
-        window.close();
-        return;
-      }
+      await browser.tabs.sendMessage(activeTabId, {
+        type: "OPEN_SAFARICAST",
+        url: deepLink,
+        delayMs: 80
+      });
+      window.close();
+      return;
     }
   } catch (err) {
-    showToast("Reload this Safari tab once so the extension reconnects, then tap Cast.", 4000);
+    showToast("Reload this Safari tab once, or tap Copy and paste in SafariCast.", 4000);
     return;
   }
 
   try {
-    window.open(deepLink, "_blank");
+    window.location.href = deepLink;
   } catch (_) {
     showToast("Tap Copy and paste inside SafariCast.", 3500);
   }
