@@ -280,12 +280,23 @@ final class CastController: ObservableObject {
         } else {
             proxyAddressLabel = ""
             finalURL = payload.url
-            if let subs = payload.subtitles {
-                for (i, sub) in subs.enumerated() {
-                    resolvedSubs.append((id: i + 1, url: sub.url, label: sub.label, language: sub.language ?? "en"))
+            if let subs = payload.subtitles, !subs.isEmpty {
+                // Always proxy subtitles for CORS + .srt/.ass -> .vtt conversion when LAN proxy is available
+                if proxy.startIfNeeded() {
+                    let sid = proxy.registerSession(referer: payload.referer, userAgent: payload.userAgent, cookies: payload.cookies)
+                    for (i, sub) in subs.enumerated() {
+                        let subURL = proxy.proxiedURL(for: sub.url, sessionId: sid, kind: "vtt") ?? sub.url
+                        resolvedSubs.append((id: i + 1, url: subURL, label: sub.label, language: sub.language ?? "en"))
+                    }
+                } else {
+                    for (i, sub) in subs.enumerated() {
+                        resolvedSubs.append((id: i + 1, url: sub.url, label: sub.label, language: sub.language ?? "en"))
+                    }
                 }
             }
         }
+
+        appendLog("[Cast] Loading \(payload.isHLS ? "HLS" : "MP4") (\(useLocalProxy ? "Proxy" : "Direct"), \(resolvedSubs.count) sub(s))")
 
         statusBanner = nil
         mediaStatus.playerState = .loading

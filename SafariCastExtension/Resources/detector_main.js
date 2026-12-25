@@ -106,7 +106,8 @@
   // -------------------------------------------------------
   const SEGMENT_EXT_RE = /\.(ts|m4s|cmfv|cmfa|aac|mp3|jpg|jpeg|png|gif|webp|woff2?|css|js|svg|ico)(\?|$)/i;
   const MEDIA_EXT_RE = /\.(m3u8|mp4|mpd|webm|mov|m4v)(\?|$)/i;
-  const SUB_EXT_RE = /\.(vtt|srt)(\?|$)/i;
+  const SUB_EXT_RE = /\.(vtt|srt|ass|ssa)(\?|$)/i;
+  const SUB_CT_RE = /(text\/vtt|subrip|x-subrip|text\/x-ssa|text\/x-ass|application\/x-subrip)/i;
 
   function toAbsURL(raw) {
     if (!raw || typeof raw !== "string") return null;
@@ -185,12 +186,79 @@
   function reportSubtitle(rawUrl, label, language) {
     const url = toAbsURL(rawUrl);
     if (!url) return;
+    if (/thumb|sprite|preview|bif/i.test(url) && !/sub|cap|eng|en\b/i.test(url)) return;
     emit({
       kind: "subtitle",
       url,
-      label: label || "Subtitles",
-      language: language || "en"
+      label: label || inferSubtitleLabel(url),
+      language: language || inferSubtitleLang(url, label)
     });
+  }
+
+  function inferSubtitleLabel(url) {
+    const low = (url || "").toLowerCase();
+    if (/(^|[_\-/.])(eng|english|en)([_\-/.0-9]|$)/i.test(low)) return "English";
+    if (/(^|[_\-/.])(spa|spanish|es)([_\-/.0-9]|$)/i.test(low)) return "Spanish";
+    if (/(^|[_\-/.])(fre|fra|french|fr)([_\-/.0-9]|$)/i.test(low)) return "French";
+    if (/(^|[_\-/.])(ger|deu|german|de)([_\-/.0-9]|$)/i.test(low)) return "German";
+    if (/(^|[_\-/.])(jpn|japanese|ja)([_\-/.0-9]|$)/i.test(low)) return "Japanese";
+    if (/(^|[_\-/.])(por|portuguese|pt)([_\-/.0-9]|$)/i.test(low)) return "Portuguese";
+    if (/(^|[_\-/.])(ara|arabic|ar)([_\-/.0-9]|$)/i.test(low)) return "Arabic";
+    if (/(^|[_\-/.])(ita|italian|it)([_\-/.0-9]|$)/i.test(low)) return "Italian";
+    try {
+      const seg = new URL(url).pathname.split("/").pop() || "Subtitles";
+      return seg.replace(/\.(vtt|srt|ass|ssa)$/i, "");
+    } catch (_) {
+      return "Subtitles";
+    }
+  }
+
+  function inferSubtitleLang(url, label) {
+    const s = `${label || ""} ${url || ""}`.toLowerCase();
+    if (/english|\beng\b|[_\-/.]en([_\-/.0-9]|$)/.test(s)) return "en";
+    if (/spanish|\bspa\b|[_\-/.]es([_\-/.0-9]|$)/.test(s)) return "es";
+    if (/french|\bfra\b|\bfre\b|[_\-/.]fr([_\-/.0-9]|$)/.test(s)) return "fr";
+    if (/german|\bdeu\b|\bger\b|[_\-/.]de([_\-/.0-9]|$)/.test(s)) return "de";
+    if (/japanese|\bjpn\b|[_\-/.]ja([_\-/.0-9]|$)/.test(s)) return "ja";
+    return "en";
+  }
+
+  function extractSubtitlesFromJSON(text, baseUrl) {
+    if (!text || text.length > 300000) return;
+    if (!/\.(vtt|srt|ass|ssa)/i.test(text) && !/"tracks"|"subtitles"|"captions"/i.test(text)) return;
+    try {
+      const obj = JSON.parse(text);
+      const visit = (node, depth) => {
+        if (!node || depth > 6) return;
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item, depth + 1);
+          return;
+        }
+        if (typeof node === "object") {
+          const fileUrl = node.file || node.url || node.src || node.uri;
+          const kind = String(node.kind || node.type || "").toLowerCase();
+          if (typeof fileUrl === "string" && (SUB_EXT_RE.test(fileUrl) || kind === "captions" || kind === "subtitles")) {
+            if (kind !== "thumbnails" && kind !== "metadata") {
+              try {
+                const abs = new URL(fileUrl, baseUrl).href;
+                reportSubtitle(abs, node.label || node.name || node.title || "", node.lang || node.language || node.srclang || "");
+              } catch (_) {}
+            }
+          }
+          for (const k of Object.keys(node)) {
+            visit(node[k], depth + 1);
+          }
+        }
+      };
+      visit(obj, 0);
+    } catch (_) {
+      // Fallback regex scan for quoted subtitle URLs inside JS/JSON payloads
+      const re = /https?:\/\/[^\s"'<>\\]+\.(?:vtt|srt|ass|ssa)(?:\?[^\s"'<>\\]*)?/gi;
+      const matches = text.match(re) || [];
+      for (const m of matches.slice(0, 12)) {
+        reportSubtitle(m, "", "");
+      }
+    }
   }
 
   function reportCandidate(rawUrl, meta = {}) {
@@ -198,9 +266,9 @@
     if (!url) return;
     if (SEGMENT_EXT_RE.test(url)) return;
 
-    const isSub = SUB_EXT_RE.test(url) || (meta.contentType && /text\/vtt|subrip/i.test(meta.contentType));
+    const isSub = SUB_EXT_RE.test(url) || (meta.contentType && SUB_CT_RE.test(meta.contentType));
     if (isSub) {
-      reportSubtitle(url, meta.label || "Web Subtitles", meta.language || "en");
+      reportSubtitle(url, meta.label || "", meta.language || "");
       return;
     }
 
@@ -264,8 +332,18 @@
                 reportCandidate(finalUrl, { contentType: "application/x-mpegurl", source: "fetch" });
               }
             }).catch(() => {});
-          } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || ct.toLowerCase().includes("video/")) {
+          } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
             reportCandidate(finalUrl, { contentType: ct, source: "fetch" });
+          } else if (ct.toLowerCase().includes("json") || ct.toLowerCase().includes("text/plain")) {
+            resp.clone().text().then((text) => {
+              if (!text) return;
+              const trimmed = text.trimStart();
+              if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+                reportSubtitle(finalUrl, "", "");
+              } else {
+                extractSubtitlesFromJSON(text, finalUrl);
+              }
+            }).catch(() => {});
           }
         } catch (_) {}
       }).catch(() => {});
@@ -296,8 +374,15 @@
           } else {
             reportCandidate(finalUrl, { contentType: "application/x-mpegurl", source: "xhr" });
           }
-        } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || ct.toLowerCase().includes("video/")) {
+        } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
           reportCandidate(finalUrl, { contentType: ct, source: "xhr" });
+        } else if (typeof this.responseText === "string" && this.responseText.length > 0 && this.responseText.length < 300000) {
+          const trimmed = this.responseText.trimStart();
+          if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+            reportSubtitle(finalUrl, "", "");
+          } else if (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            extractSubtitlesFromJSON(this.responseText, finalUrl);
+          }
         }
       } catch (_) {}
     });

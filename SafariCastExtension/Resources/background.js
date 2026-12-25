@@ -174,11 +174,18 @@ function scoreAndRankTab(bucket) {
 
   scored.sort((a, b) => b.score - a.score);
 
-  const subtitles = Array.from(bucket.subtitles.values()).map((s) => ({
-    url: s.url,
-    label: s.label,
-    language: s.language
-  }));
+  const subtitles = Array.from(bucket.subtitles.values())
+    .map((s) => ({
+      url: s.url,
+      label: s.label || "Subtitles",
+      language: s.language || "en"
+    }))
+    .sort((a, b) => {
+      const aEn = (a.language || "").toLowerCase().startsWith("en") || /english/i.test(a.label || "") ? 0 : 1;
+      const bEn = (b.language || "").toLowerCase().startsWith("en") || /english/i.test(b.label || "") ? 0 : 1;
+      if (aEn !== bEn) return aEn - bEn;
+      return (a.label || "").localeCompare(b.label || "");
+    });
 
   return { streams: scored, hiddenAdCount, subtitles };
 }

@@ -249,15 +249,14 @@ final class LocalMediaProxy {
         let pathLower = comps.path.lowercased()
         let urlLower = uString.lowercased()
         let isPlaylist = (kind == "m3u8") || pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8")
-        let isSubtitle = (kind == "vtt") || pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt")
+        let isSubtitle = (kind == "vtt") || pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt") || urlLower.contains(".ass") || urlLower.contains(".ssa")
 
         let rangeHeader = reqHeaders["range"]
 
         if isPlaylist && method != "HEAD" {
             proxyPlaylistWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
         } else if isSubtitle && method != "HEAD" {
-            let req = makeRequest(url: upstreamURL, method: "GET", sessionId: sid, strategy: currentStrategy(for: sid), range: nil)
-            proxySubtitle(request: req, isSRT: urlLower.contains(".srt"), conn: conn)
+            proxySubtitleWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
         } else {
             let req = makeRequest(url: upstreamURL, method: method == "HEAD" ? "HEAD" : "GET", sessionId: sid, strategy: currentStrategy(for: sid), range: rangeHeader)
             streamBinary(request: req, kind: kind, conn: conn)
@@ -423,15 +422,19 @@ final class LocalMediaProxy {
                 }
                 return mutable
             } else {
-                // Non-comment URI line: child variant playlist or media segment!
+                // Non-comment URI line: child variant playlist, WebVTT subtitle segment, or video segment!
+                let lineLower = trimmed.lowercased()
                 let lineKind: String
                 if expectVariantPlaylist {
                     lineKind = "m3u8"
                     expectVariantPlaylist = false
+                } else if lineLower.contains(".vtt") || lineLower.contains(".srt") || lineLower.contains(".ass") {
+                    lineKind = "vtt"
+                    expectMediaSegment = false
                 } else if expectMediaSegment {
                     lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
                     expectMediaSegment = false
-                } else if trimmed.lowercased().contains(".m3u8") {
+                } else if lineLower.contains(".m3u8") {
                     lineKind = "m3u8"
                 } else {
                     lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
@@ -447,33 +450,61 @@ final class LocalMediaProxy {
         return out.joined(separator: "\n")
     }
 
-    private func proxySubtitle(request: URLRequest, isSRT: Bool, conn: NWConnection) {
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
-            guard let self else { return }
-            guard error == nil, let data,
-                  let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle fetch failed")
-                return
-            }
+    private func proxySubtitleWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection) {
+        let baseStrategy = currentStrategy(for: sessionId)
+        var order: [HeaderStrategy] = [baseStrategy]
+        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
 
-            let vtt: String
-            if isSRT || !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("WEBVTT") {
-                vtt = Self.convertSRTToVTT(text)
+        guard attemptIdx < order.count else {
+            sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle fetch failed")
+            return
+        }
+
+        let strategy = order[attemptIdx]
+        let req = makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil)
+        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            guard let self else { return }
+            if let http = response as? HTTPURLResponse {
+                if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
+                    self.proxySubtitleWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn)
+                    return
+                }
+                guard http.statusCode >= 200 && http.statusCode < 300,
+                      let data,
+                      let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                    self.log("Subtitle failed: HTTP \(http.statusCode)")
+                    self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle HTTP \(http.statusCode)")
+                    return
+                }
+
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let vtt: String
+                if trimmed.hasPrefix("WEBVTT") {
+                    vtt = text
+                } else if trimmed.contains("[Events]") || trimmed.contains("Dialogue:") {
+                    vtt = Self.convertASSToVTT(text)
+                } else {
+                    vtt = Self.convertSRTToVTT(text)
+                }
+
+                self.log("Served VTT subtitles (\(vtt.count)B)")
+                let bodyData = Data(vtt.utf8)
+                let headers = [
+                    "HTTP/1.1 200 OK",
+                    "Content-Type: text/vtt; charset=utf-8",
+                    "Content-Length: \(bodyData.count)",
+                    "Access-Control-Allow-Origin: *",
+                    "Access-Control-Allow-Headers: *",
+                    "Connection: close",
+                    "", ""
+                ].joined(separator: "\r\n")
+                var payload = Data(headers.utf8)
+                payload.append(bodyData)
+                conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
             } else {
-                vtt = text
+                self.log("Subtitle network error: \(error?.localizedDescription ?? "unknown")")
+                self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle fetch error")
             }
-            let bodyData = Data(vtt.utf8)
-            let headers = [
-                "HTTP/1.1 200 OK",
-                "Content-Type: text/vtt; charset=utf-8",
-                "Content-Length: \(bodyData.count)",
-                "Access-Control-Allow-Origin: *",
-                "Connection: close",
-                "", ""
-            ].joined(separator: "\r\n")
-            var payload = Data(headers.utf8)
-            payload.append(bodyData)
-            conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
         }
         task.resume()
     }
@@ -523,6 +554,54 @@ final class LocalMediaProxy {
         let pattern = #"(\d{2}:\d{2}:\d{2}),(\d{3})"#
         let converted = normalized.replacingOccurrences(of: pattern, with: "$1.$2", options: .regularExpression)
         return "WEBVTT\n\n" + converted
+    }
+
+    static func convertASSToVTT(_ ass: String) -> String {
+        let normalized = ass
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var cues: [(start: String, end: String, text: String)] = []
+        let tagRegex = try? NSRegularExpression(pattern: #"\{[^}]*\}"#, options: [])
+
+        for line in normalized.components(separatedBy: "\n") {
+            guard line.hasPrefix("Dialogue:") else { continue }
+            let rest = line.dropFirst("Dialogue:".count).trimmingCharacters(in: .whitespaces)
+            // ASS Dialogue has 9 commas before Text: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+            let parts = rest.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false)
+            guard parts.count == 10 else { continue }
+            let start = formatASSTime(String(parts[1]).trimmingCharacters(in: .whitespaces))
+            let end = formatASSTime(String(parts[2]).trimmingCharacters(in: .whitespaces))
+            var text = String(parts[9])
+            if let tagRegex {
+                text = tagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+            }
+            text = text
+                .replacingOccurrences(of: "\\N", with: "\n")
+                .replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\\h", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                cues.append((start, end, text))
+            }
+        }
+
+        var out = "WEBVTT\n\n"
+        for cue in cues {
+            out += "\(cue.start) --> \(cue.end)\n\(cue.text)\n\n"
+        }
+        return out
+    }
+
+    private static func formatASSTime(_ raw: String) -> String {
+        // ASS time: H:MM:SS.cc -> VTT: HH:MM:SS.cc0
+        let parts = raw.split(separator: ":")
+        guard parts.count == 3 else { return raw }
+        let h = String(format: "%02d", Int(parts[0]) ?? 0)
+        let m = String(format: "%02d", Int(parts[1]) ?? 0)
+        let secParts = parts[2].split(separator: ".")
+        let s = String(format: "%02d", Int(secParts.first ?? "0") ?? 0)
+        let cs = secParts.count > 1 ? String(secParts[1]).padding(toLength: 3, withPad: "0", startingAt: 0) : "000"
+        return "\(h):\(m):\(s).\(cs)"
     }
 
     static func base64URLEncode(_ data: Data) -> String {

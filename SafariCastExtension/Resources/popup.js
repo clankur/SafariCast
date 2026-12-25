@@ -120,7 +120,7 @@ async function castStream(stream) {
     referer: stream.referer,
     userAgent: stream.userAgent,
     cookies: stream.cookies,
-    subtitles: currentSubtitles.slice(0, 6),
+    subtitles: currentSubtitles.slice(0, 12),
     routing: routingMode,
     duration: stream.duration || null,
     resolution: stream.resolution || null,
