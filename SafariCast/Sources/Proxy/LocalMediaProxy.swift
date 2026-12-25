@@ -21,6 +21,8 @@ final class LocalMediaProxy {
         let origin: String?
         let userAgent: String?
         let cookies: String?
+        let inlineManifest: String?
+        let inlineBaseURL: URL?
         var winningStrategy: HeaderStrategy = .full
     }
 
@@ -118,7 +120,13 @@ final class LocalMediaProxy {
         stateLock.unlock()
     }
 
-    func registerSession(referer: String?, userAgent: String?, cookies: String?) -> String {
+    func registerSession(
+        referer: String?,
+        userAgent: String?,
+        cookies: String?,
+        inlineManifest: String? = nil,
+        inlineBaseURL: String? = nil
+    ) -> String {
         let sid = UUID().uuidString.prefix(8).lowercased()
         var origin: String?
         if let ref = referer, let u = URL(string: ref), let scheme = u.scheme, let host = u.host {
@@ -128,10 +136,23 @@ final class LocalMediaProxy {
                 origin = "\(scheme)://\(host)"
             }
         }
+        let baseURL = inlineBaseURL.flatMap { URL(string: $0) }
         stateLock.lock()
-        sessions[sid] = SessionConfig(referer: referer, origin: origin, userAgent: userAgent, cookies: cookies)
+        sessions[sid] = SessionConfig(
+            referer: referer,
+            origin: origin,
+            userAgent: userAgent,
+            cookies: cookies,
+            inlineManifest: inlineManifest,
+            inlineBaseURL: baseURL
+        )
         stateLock.unlock()
         return sid
+    }
+
+    func inlinePlaylistURL(sessionId: String) -> String? {
+        guard let base = baseURLString else { return nil }
+        return "\(base)/inline.m3u8?s=\(sessionId)"
     }
 
     /// `kind`: "m3u8" | "seg_ts" | "seg_fmp4" | "key" | "map" | "vtt" | "media"
@@ -236,12 +257,59 @@ final class LocalMediaProxy {
 
         guard let comps = URLComponents(string: "http://localhost" + rawTarget),
               let qItems = comps.queryItems,
-              let sid = qItems.first(where: { $0.name == "s" })?.value,
-              let uEncoded = qItems.first(where: { $0.name == "u" })?.value,
+              let sid = qItems.first(where: { $0.name == "s" })?.value else {
+            sendSimple(conn: conn, status: "400 Bad Request", body: "Missing session parameter")
+            return
+        }
+
+        // Serve client-side decrypted inline M3U8 playlist captured from Safari
+        if comps.path.lowercased() == "/inline.m3u8" {
+            stateLock.lock()
+            let session = sessions[sid]
+            stateLock.unlock()
+            guard let manifest = session?.inlineManifest, !manifest.isEmpty else {
+                sendSimple(conn: conn, status: "404 Not Found", body: "Inline playlist not found")
+                return
+            }
+            if method == "HEAD" {
+                let resp = [
+                    "HTTP/1.1 200 OK",
+                    "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
+                    "Access-Control-Allow-Origin: *",
+                    "Connection: close",
+                    "", ""
+                ].joined(separator: "\r\n")
+                sendAndClose(conn: conn, data: Data(resp.utf8))
+                return
+            }
+            let base = session?.inlineBaseURL ?? URL(string: "https://localhost/")!
+            let rewritten = rewriteM3U8(manifest, baseURL: base, sessionId: sid)
+            let isMaster = manifest.contains("#EXT-X-STREAM-INF")
+            let segCount = manifest.components(separatedBy: "#EXTINF:").count - 1
+            log("Served inline decrypted \(isMaster ? "master" : "media") m3u8 (\(rewritten.count)B, segs=\(segCount))")
+            let bodyData = Data(rewritten.utf8)
+            let headers = [
+                "HTTP/1.1 200 OK",
+                "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
+                "Content-Length: \(bodyData.count)",
+                "Access-Control-Allow-Origin: *",
+                "Access-Control-Allow-Headers: *",
+                "Access-Control-Expose-Headers: *",
+                "Cache-Control: no-cache",
+                "Connection: close",
+                "", ""
+            ].joined(separator: "\r\n")
+            var payload = Data(headers.utf8)
+            payload.append(bodyData)
+            sendAndClose(conn: conn, data: payload)
+            return
+        }
+
+        guard let uEncoded = qItems.first(where: { $0.name == "u" })?.value,
               let uData = Self.base64URLDecode(uEncoded),
               let uString = String(data: uData, encoding: .utf8),
               let upstreamURL = URL(string: uString) else {
-            sendSimple(conn: conn, status: "400 Bad Request", body: "Missing proxy parameters")
+            sendSimple(conn: conn, status: "400 Bad Request", body: "Missing proxy URL parameter")
             return
         }
 

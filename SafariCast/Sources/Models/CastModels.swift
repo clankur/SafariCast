@@ -37,6 +37,7 @@ struct CastPayload: Codable, Hashable {
     let resolution: String?
     let deviceId: String?
     let deviceName: String?
+    let inlineManifest: String?
 
     var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
@@ -64,6 +65,7 @@ struct CastPayload: Codable, Hashable {
     }
 
     var shouldUseProxyByDefault: Bool {
+        if let inline = inlineManifest, !inline.isEmpty { return true }
         switch routing ?? .auto {
         case .proxy:
             return true

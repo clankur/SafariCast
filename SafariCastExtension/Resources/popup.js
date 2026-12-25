@@ -143,7 +143,8 @@ async function openInCompanionApp(stream, forcedRouting) {
     duration: stream.duration || null,
     resolution: stream.resolution || null,
     deviceId: selectedDeviceId || null,
-    deviceName: selectedDeviceName || null
+    deviceName: selectedDeviceName || null,
+    inlineManifest: stream.inlineManifest || null
   };
 
   const encoded = base64URLEncodeUTF8(JSON.stringify(payload));
@@ -171,8 +172,8 @@ async function openInCompanionApp(stream, forcedRouting) {
 async function castStream(stream) {
   lastCastStream = stream;
 
-  // Explicit Proxy mode -> go straight to companion app so local HTTP proxy stays alive
-  if (routingMode === "proxy") {
+  // Explicit Proxy mode OR client-side decrypted inline manifest -> go straight to companion app proxy
+  if (routingMode === "proxy" || (stream.inlineManifest && stream.inlineManifest.length > 0)) {
     await openInCompanionApp(stream, "proxy");
     return;
   }

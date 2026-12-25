@@ -130,7 +130,8 @@ final class CastController: ObservableObject {
                 duration: nil,
                 resolution: nil,
                 deviceId: comps.queryItems?.first(where: { $0.name == "deviceId" })?.value,
-                deviceName: comps.queryItems?.first(where: { $0.name == "deviceName" })?.value
+                deviceName: comps.queryItems?.first(where: { $0.name == "deviceName" })?.value,
+                inlineManifest: nil
             )
         }
 
@@ -258,17 +259,25 @@ final class CastController: ObservableObject {
                 return
             }
             proxyAddressLabel = base.replacingOccurrences(of: "http://", with: "")
+            let cleanBaseURL = payload.url.replacingOccurrences(of: "#decrypted", with: "")
             let sid = proxy.registerSession(
                 referer: payload.referer,
                 userAgent: payload.userAgent,
-                cookies: payload.cookies
+                cookies: payload.cookies,
+                inlineManifest: payload.inlineManifest,
+                inlineBaseURL: cleanBaseURL
             )
-            let forceExt: String? = payload.isHLS ? "m3u8" : nil
-            guard let proxied = proxy.proxiedURL(for: payload.url, sessionId: sid, forceExtension: forceExt) else {
-                errorMessage = "Failed to build local proxy URL."
-                return
+            if let inline = payload.inlineManifest, !inline.isEmpty,
+               let inlineURL = proxy.inlinePlaylistURL(sessionId: sid) {
+                finalURL = inlineURL
+            } else {
+                let forceExt: String? = payload.isHLS ? "m3u8" : nil
+                guard let proxied = proxy.proxiedURL(for: payload.url, sessionId: sid, forceExtension: forceExt) else {
+                    errorMessage = "Failed to build local proxy URL."
+                    return
+                }
+                finalURL = proxied
             }
-            finalURL = proxied
 
             if let subs = payload.subtitles {
                 for (i, sub) in subs.enumerated() {

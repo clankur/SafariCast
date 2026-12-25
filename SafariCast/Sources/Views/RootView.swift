@@ -399,7 +399,8 @@ struct RootView: View {
                         duration: nil,
                         resolution: nil,
                         deviceId: nil,
-                        deviceName: nil
+                        deviceName: nil,
+                        inlineManifest: nil
                     )
                     controller.startCasting(payload: payload)
                 }

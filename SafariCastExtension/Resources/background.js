@@ -139,6 +139,8 @@ function scoreAndRankTab(bucket) {
 
     if (c.isAudioOnly) score -= 45;
     if (c.isMuted && c.isLoop) score -= 40;
+    if (c.isEncryptedManifest && !c.inlineManifest) score -= 120;
+    if (c.inlineManifest) score += 35;
     if (adFlag) score -= 85;
 
     let host = "";
@@ -167,6 +169,8 @@ function scoreAndRankTab(bucket) {
       cookies: c.cookies || "",
       isPlaying: !!c.isPlaying,
       isMaster: !!c.isMaster,
+      isEncryptedManifest: !!c.isEncryptedManifest,
+      inlineManifest: c.inlineManifest || "",
       likelyAd: adFlag,
       score
     });
@@ -272,6 +276,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       width: Math.max(prev.width || 0, c.width || 0),
       visibleArea: Math.max(prev.visibleArea || 0, c.visibleArea || 0),
       isMaster: !!(prev.isMaster || c.isMaster),
+      isEncryptedManifest: !!(c.isEncryptedManifest && !c.inlineManifest && !prev.inlineManifest),
+      inlineManifest: c.inlineManifest || prev.inlineManifest || "",
       childUrls: (c.childUrls && c.childUrls.length) ? c.childUrls : (prev.childUrls || []),
       lastInteractionAt: Math.max(prev.lastInteractionAt || 0, c.lastInteractionAt || 0)
     });

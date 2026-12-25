@@ -8,6 +8,11 @@
   const origXHRSend = XMLHttpRequest.prototype.send;
   const origWindowOpen = window.open ? window.open.bind(window) : null;
   const origVideoSrcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
+  const origCreateObjectURL = URL.createObjectURL ? URL.createObjectURL.bind(URL) : null;
+  const origTextDecode = typeof TextDecoder !== "undefined" ? TextDecoder.prototype.decode : null;
+
+  let lastEncryptedManifestUrl = "";
+  const seenDecryptedHashes = new Set();
 
   // Communication channel between MAIN world and isolated bridge.js
   const EVENT_OUT = "safaricast:candidate:v1";
@@ -293,6 +298,8 @@
       isMaster: !!meta.isMaster,
       isMedia: !!meta.isMedia,
       isAudioOnly: !!meta.isAudioOnly,
+      isEncryptedManifest: !!meta.isEncryptedManifest,
+      inlineManifest: meta.inlineManifest || "",
       childUrls: meta.childUrls || [],
       duration: meta.duration || 0,
       width: meta.width || 0,
@@ -305,6 +312,66 @@
       lastInteractionAt,
       observedAt: Date.now()
     });
+  }
+
+  function handleDecryptedManifest(text) {
+    if (!text || text.length < 20 || text.length > 90000) return;
+    if (text.indexOf("#EXTM3U") === -1) return;
+    if (text.indexOf("#EXT-X-STREAM-INF") === -1 && text.indexOf("#EXTINF:") === -1) return;
+
+    const hash = `${text.length}:${text.slice(0, 64)}:${text.slice(-48)}`;
+    if (seenDecryptedHashes.has(hash)) return;
+    seenDecryptedHashes.add(hash);
+
+    const baseUrl = lastEncryptedManifestUrl || location.href;
+    const parsed = parseM3U8(text, baseUrl);
+    if (!parsed) return;
+
+    // Create a stable synthetic key tied to the base URL so background.js tracks it cleanly
+    const syntheticUrl = lastEncryptedManifestUrl
+      ? `${lastEncryptedManifestUrl}${lastEncryptedManifestUrl.includes("#") ? "" : "#decrypted"}`
+      : `${location.href.split("#")[0]}#safaricast-decrypted-${seenDecryptedHashes.size}.m3u8`;
+
+    reportCandidate(syntheticUrl, {
+      contentType: "application/x-mpegurl",
+      source: "decrypted_m3u8",
+      inlineManifest: text,
+      ...parsed
+    });
+  }
+
+  // Generic hooks for client-side decrypted HLS manifests (e.g. WebCrypto / JS decrypted .m3u8)
+  if (origTextDecode) {
+    try {
+      TextDecoder.prototype.decode = function () {
+        const out = origTextDecode.apply(this, arguments);
+        if (typeof out === "string" && out.length >= 20 && out.length <= 90000 && out.indexOf("#EXTM3U") !== -1) {
+          handleDecryptedManifest(out);
+        }
+        return out;
+      };
+    } catch (_) {}
+  }
+
+  if (origCreateObjectURL) {
+    try {
+      URL.createObjectURL = function (obj) {
+        const res = origCreateObjectURL(obj);
+        try {
+          if (obj && typeof obj.text === "function" && obj.size >= 20 && obj.size <= 90000) {
+            const t = (obj.type || "").toLowerCase();
+            if (!t || t.includes("mpegurl") || t.includes("text") || t.includes("octet-stream")) {
+              obj.text().then((txt) => {
+                if (txt && txt.indexOf("#EXTM3U") !== -1) {
+                  handleDecryptedManifest(txt);
+                }
+              }).catch(() => {});
+            }
+          }
+        } catch (_) {}
+        return res;
+      };
+    } catch (_) {}
   }
 
   // -------------------------------------------------------
@@ -329,7 +396,13 @@
                   ...parsed
                 });
               } else {
-                reportCandidate(finalUrl, { contentType: "application/x-mpegurl", source: "fetch" });
+                // Non-#EXTM3U body (often client-side encrypted manifest) -> remember base URL and demote raw URL
+                lastEncryptedManifestUrl = finalUrl;
+                reportCandidate(finalUrl, {
+                  contentType: "application/x-mpegurl",
+                  source: "fetch",
+                  isEncryptedManifest: true
+                });
               }
             }).catch(() => {});
           } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
@@ -372,7 +445,12 @@
               ...parsed
             });
           } else {
-            reportCandidate(finalUrl, { contentType: "application/x-mpegurl", source: "xhr" });
+            lastEncryptedManifestUrl = finalUrl;
+            reportCandidate(finalUrl, {
+              contentType: "application/x-mpegurl",
+              source: "xhr",
+              isEncryptedManifest: true
+            });
           }
         } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
           reportCandidate(finalUrl, { contentType: ct, source: "xhr" });
