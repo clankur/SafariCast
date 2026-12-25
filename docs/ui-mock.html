@@ -1,0 +1,900 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SafariCast iOS UI Mock</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif);
+    color: var(--foreground, #f5f5f7);
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 660px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
+  .column {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .step-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted-foreground, #9a9aa6);
+    letter-spacing: 0.01em;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+  .step-tag {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--secondary, rgba(128,128,128,0.14));
+    color: var(--foreground, #f5f5f7);
+    white-space: nowrap;
+  }
+
+  /* Phone Bezel */
+  .phone {
+    border-radius: 30px;
+    border: 2px solid var(--border, rgba(128,128,128,0.28));
+    background: var(--card, #141418);
+    overflow: hidden;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* iOS Status Bar */
+  .status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 18px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .notch {
+    width: 72px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--background, #0a0a0d);
+    border: 1px solid var(--border, rgba(128,128,128,0.2));
+  }
+  .status-icons {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+    font-size: 10px;
+    color: var(--muted-foreground);
+  }
+
+  /* Safari Backdrop (Left Phone) */
+  .safari-backdrop {
+    background: linear-gradient(180deg, rgba(20, 24, 34, 0.92), rgba(14, 16, 22, 0.96));
+    padding: 8px 14px 12px;
+    border-bottom: 1px solid var(--border);
+    position: relative;
+  }
+  .safari-url {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--secondary, rgba(128,128,128,0.16));
+    border-radius: 10px;
+    padding: 5px 10px;
+    font-size: 11px;
+    color: var(--muted-foreground);
+    margin-bottom: 8px;
+  }
+  .safari-url .ext-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--primary, #3b82f6);
+    color: var(--primary-foreground, #fff);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+  .mini-player {
+    height: 54px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #1d2b4f, #2a1f45);
+    border: 1px solid rgba(255,255,255,0.14);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-size: 11px;
+    color: #f3f4f6;
+  }
+  .mini-player .live-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--success, #22c55e);
+    margin-right: 6px;
+  }
+
+  /* Sheet inside Left Phone */
+  .sheet {
+    padding: 10px 14px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--card);
+  }
+  .grabber {
+    width: 34px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border);
+    margin: 0 auto 2px;
+  }
+  .sheet-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .brand-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--primary, #3b82f6);
+    color: var(--primary-foreground, #fff);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+  }
+  .filter-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--secondary);
+    color: var(--muted-foreground);
+  }
+
+  /* Hero Top Pick Card */
+  .hero-card {
+    border-radius: var(--radius, 12px);
+    border: 1.5px solid var(--primary, #3b82f6);
+    background: var(--accent-surface, rgba(59,130,246,0.08));
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .top-pick-badge {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--primary, #3b82f6);
+    text-transform: uppercase;
+  }
+  .playing-pill {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--success, #22c55e);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .video-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+  }
+  .pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--secondary);
+    color: var(--foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .domain {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Segmented Control */
+  .seg-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 2px;
+  }
+  .seg-label {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    font-weight: 500;
+  }
+  .segmented {
+    display: inline-flex;
+    background: var(--secondary);
+    padding: 2px;
+    border-radius: 8px;
+    gap: 2px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted-foreground);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .seg-btn.active {
+    background: var(--card);
+    color: var(--foreground);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+  }
+
+  /* Action Buttons */
+  .cta-row {
+    display: flex;
+    gap: 7px;
+    margin-top: 2px;
+  }
+  .btn-primary {
+    flex: 1;
+    border: none;
+    border-radius: 10px;
+    background: var(--primary, #3b82f6);
+    color: var(--primary-foreground, #fff);
+    font-size: 12px;
+    font-weight: 700;
+    padding: 9px 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-family: inherit;
+  }
+  .btn-secondary {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+    color: var(--foreground);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 9px 10px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  /* Collapsible Other Streams */
+  .drawer-toggle {
+    width: 100%;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--foreground);
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .drawer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .drawer-list.hidden { display: none; }
+  .stream-row {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--card);
+  }
+  .stream-row.ad-row {
+    opacity: 0.65;
+    border-style: dashed;
+  }
+  .stream-info {
+    min-width: 0;
+    flex: 1;
+  }
+  .stream-name {
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stream-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ad-badge {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: var(--warning-surface, rgba(245,158,11,0.16));
+    color: var(--warning, #f59e0b);
+    white-space: nowrap;
+  }
+  .mini-cast {
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--foreground);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  /* Right Phone: Companion Remote App */
+  .app-body {
+    padding: 10px 14px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .tv-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .tv-picker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--foreground);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .tv-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--success, #22c55e);
+  }
+  .tv-menu {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--popover, var(--card));
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .tv-menu.hidden { display: none; }
+  .tv-option {
+    border: none;
+    background: transparent;
+    color: var(--foreground);
+    text-align: left;
+    font-size: 11px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: flex;
+    justify-content: space-between;
+    font-family: inherit;
+  }
+  .tv-option.selected {
+    background: var(--accent-surface, rgba(59,130,246,0.14));
+    font-weight: 600;
+  }
+
+  .art-card {
+    border-radius: var(--radius, 12px);
+    border: 1px solid var(--border);
+    background: linear-gradient(145deg, rgba(59,130,246,0.18), rgba(16,185,129,0.12));
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .art-kicker {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+  }
+  .art-title {
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .art-sub {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+
+  /* Proxy Status Strip */
+  .proxy-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    background: var(--secondary);
+  }
+  .proxy-left {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .proxy-title {
+    font-size: 11px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .proxy-desc {
+    font-size: 10px;
+    color: var(--muted-foreground);
+  }
+  .switch {
+    width: 34px;
+    height: 20px;
+    border-radius: 999px;
+    background: var(--success, #22c55e);
+    position: relative;
+    border: none;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform 0.15s ease;
+  }
+  .switch.off {
+    background: var(--border);
+  }
+  .switch.off::after {
+    transform: translateX(-14px);
+  }
+
+  /* Scrubber */
+  .scrubber-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--primary, #3b82f6);
+    cursor: pointer;
+  }
+  .time-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+
+  /* Transport Controls */
+  .transport {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 2px 0;
+  }
+  .t-btn {
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--foreground);
+    border-radius: 999px;
+    width: 38px;
+    height: 38px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: inherit;
+  }
+  .t-btn.play {
+    width: 48px;
+    height: 48px;
+    border: none;
+    background: var(--primary, #3b82f6);
+    color: var(--primary-foreground, #fff);
+    font-size: 16px;
+  }
+  .t-btn.stop {
+    background: var(--destructive-surface, rgba(239,68,68,0.14));
+    color: var(--destructive, #ef4444);
+    border-color: transparent;
+  }
+
+  /* Volume + Footer Chips */
+  .vol-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted-foreground);
+  }
+  .chip-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .info-chip {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 9px;
+    font-size: 10px;
+    background: var(--card);
+  }
+  .info-chip strong {
+    display: block;
+    font-size: 11px;
+    color: var(--foreground);
+    margin-top: 1px;
+  }
+  .info-chip span {
+    color: var(--muted-foreground);
+  }
+
+  /* Home indicator */
+  .home-bar {
+    width: 96px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border);
+    margin: 4px auto 8px;
+  }
+</style>
+</head>
+<body>
+  <div class="grid">
+    <!-- LEFT PHONE: Safari Extension Sheet -->
+    <div class="column">
+      <div class="step-label">
+        <span>1. Safari Extension Popup</span>
+        <span class="step-tag">Auto-Ranked</span>
+      </div>
+      <div class="phone">
+        <div class="status-bar">
+          <span>9:41</span>
+          <div class="notch"></div>
+          <div class="status-icons"><span>5G</span><span>100%</span></div>
+        </div>
+
+        <div class="safari-backdrop">
+          <div class="safari-url">
+            <span>watch.example.tv/s02e04</span>
+            <span class="ext-badge">Cast • 2</span>
+          </div>
+          <div class="mini-player">
+            <span><span class="live-dot"></span>Playing in Safari (1080p)</span>
+            <span style="color: #cbd5e1; font-family: var(--font-mono);">14:22 / 48:12</span>
+          </div>
+        </div>
+
+        <div class="sheet">
+          <div class="grabber"></div>
+          <div class="sheet-header">
+            <div class="brand">
+              <span class="brand-icon">▶</span>
+              <span>SafariCast</span>
+            </div>
+            <span class="filter-pill">2 ads hidden</span>
+          </div>
+
+          <div class="hero-card">
+            <div class="hero-top">
+              <span class="top-pick-badge">★ Top Pick</span>
+              <span class="playing-pill">● Active Video</span>
+            </div>
+            <div class="video-title">S02E04 — The Grand Finale</div>
+            <div class="meta-row">
+              <span class="pill">HLS</span>
+              <span class="pill">1080p</span>
+              <span class="pill">48:12</span>
+              <span class="pill">CC (2)</span>
+            </div>
+            <div class="domain">cdn-edge04.streamhost.net</div>
+
+            <div class="seg-row">
+              <span class="seg-label">Routing</span>
+              <div class="segmented" id="routeSeg">
+                <button class="seg-btn active" data-mode="auto">Auto</button>
+                <button class="seg-btn" data-mode="proxy">Proxy</button>
+                <button class="seg-btn" data-mode="direct">Direct</button>
+              </div>
+            </div>
+
+            <div class="cta-row">
+              <button class="btn-primary" id="castBtn">Cast to Living Room TV</button>
+              <button class="btn-secondary" id="copyBtn">Copy</button>
+            </div>
+          </div>
+
+          <button class="drawer-toggle" id="drawerToggle">
+            <span>Other detected streams (2)</span>
+            <span id="drawerArrow">▾</span>
+          </button>
+
+          <div class="drawer-list" id="drawerList">
+            <div class="stream-row">
+              <div class="stream-info">
+                <div class="stream-name">720p Fallback Stream</div>
+                <div class="stream-sub">MP4 • 48:12 • backup.streamhost.net</div>
+              </div>
+              <button class="mini-cast">Cast</button>
+            </div>
+            <div class="stream-row ad-row">
+              <div class="stream-info">
+                <div class="stream-name">Pre-roll Promo Clip</div>
+                <div class="stream-sub">MP4 • 0:15 • ads.doubleclick.net</div>
+              </div>
+              <span class="ad-badge">Likely Ad</span>
+            </div>
+          </div>
+        </div>
+        <div class="home-bar"></div>
+      </div>
+    </div>
+
+    <!-- RIGHT PHONE: Companion App Remote -->
+    <div class="column">
+      <div class="step-label">
+        <span>2. Companion Remote App</span>
+        <span class="step-tag">CastV2 + Proxy</span>
+      </div>
+      <div class="phone">
+        <div class="status-bar">
+          <span>9:41</span>
+          <div class="notch"></div>
+          <div class="status-icons"><span>Wi-Fi</span><span>100%</span></div>
+        </div>
+
+        <div class="app-body">
+          <div class="tv-bar">
+            <div class="brand">
+              <span class="brand-icon">▶</span>
+              <span>SafariCast</span>
+            </div>
+            <button class="tv-picker" id="tvPicker">
+              <span class="tv-dot"></span>
+              <span id="tvName">Living Room TV</span>
+              <span>▾</span>
+            </button>
+          </div>
+
+          <div class="tv-menu hidden" id="tvMenu">
+            <button class="tv-option selected" data-tv="Living Room TV"><span>Living Room TV</span><span>Google TV</span></button>
+            <button class="tv-option" data-tv="Bedroom Chromecast"><span>Bedroom Chromecast</span><span>Chromecast 4K</span></button>
+            <button class="tv-option" data-tv="Office TV"><span>Office TV</span><span>Google TV</span></button>
+          </div>
+
+          <div class="art-card">
+            <div class="art-kicker" id="castStatus">Casting • Playing</div>
+            <div class="art-title">S02E04 — The Grand Finale</div>
+            <div class="art-sub">HLS Master • 1080p • 192.168.1.42:54321</div>
+          </div>
+
+          <div class="proxy-strip">
+            <div class="proxy-left">
+              <div class="proxy-title">
+                <span class="tv-dot" id="proxyDot"></span>
+                <span id="proxyTitle">Local Proxy Active</span>
+              </div>
+              <div class="proxy-desc" id="proxyDesc">Injecting Referer, Cookie &amp; CORS headers</div>
+            </div>
+            <button class="switch" id="proxySwitch" aria-label="Toggle local proxy"></button>
+          </div>
+
+          <div class="scrubber-wrap">
+            <input type="range" id="scrubber" min="0" max="2892" value="862" />
+            <div class="time-row">
+              <span id="curTime">14:22</span>
+              <span>48:12</span>
+            </div>
+          </div>
+
+          <div class="transport">
+            <button class="t-btn" id="back15">-15</button>
+            <button class="t-btn play" id="playPause">❚❚</button>
+            <button class="t-btn" id="fwd15">+15</button>
+            <button class="t-btn stop" id="stopBtn">■</button>
+          </div>
+
+          <div class="vol-row">
+            <span>Vol</span>
+            <input type="range" id="volSlider" min="0" max="100" value="68" />
+            <span id="volVal">68%</span>
+          </div>
+
+          <div class="chip-row">
+            <div class="info-chip">
+              <span>Subtitles</span>
+              <strong>English (.vtt)</strong>
+            </div>
+            <div class="info-chip">
+              <span>Background</span>
+              <strong>Lock Screen On</strong>
+            </div>
+          </div>
+
+          <div class="stream-row" style="margin-top: 2px;">
+            <div class="stream-info">
+              <div class="stream-name">Paste a direct video URL</div>
+              <div class="stream-sub">Cast any .m3u8, .mp4, or .mpd link</div>
+            </div>
+            <button class="mini-cast">Paste</button>
+          </div>
+        </div>
+        <div class="home-bar"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const fmt = (s) => {
+    const m = Math.floor(s / 60);
+    const sec = String(s % 60).padStart(2, '0');
+    return `${m}:${sec}`;
+  };
+
+  document.querySelectorAll('#routeSeg .seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#routeSeg .seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    });
+  });
+
+  const drawerToggle = document.getElementById('drawerToggle');
+  const drawerList = document.getElementById('drawerList');
+  const drawerArrow = document.getElementById('drawerArrow');
+  drawerToggle.addEventListener('click', () => {
+    const hidden = drawerList.classList.toggle('hidden');
+    drawerArrow.textContent = hidden ? '▸' : '▾';
+  });
+
+  const copyBtn = document.getElementById('copyBtn');
+  copyBtn.addEventListener('click', () => {
+    copyBtn.textContent = 'Copied';
+    setTimeout(() => copyBtn.textContent = 'Copy', 1200);
+  });
+
+  const tvPicker = document.getElementById('tvPicker');
+  const tvMenu = document.getElementById('tvMenu');
+  const tvName = document.getElementById('tvName');
+  const castBtn = document.getElementById('castBtn');
+  tvPicker.addEventListener('click', () => tvMenu.classList.toggle('hidden'));
+  document.querySelectorAll('.tv-option').forEach(opt => {
+    opt.addEventListener('click', () => {
+      document.querySelectorAll('.tv-option').forEach(o => o.classList.remove('selected'));
+      opt.classList.add('selected');
+      tvName.textContent = opt.dataset.tv;
+      castBtn.textContent = `Cast to ${opt.dataset.tv}`;
+      tvMenu.classList.add('hidden');
+    });
+  });
+
+  const proxySwitch = document.getElementById('proxySwitch');
+  const proxyTitle = document.getElementById('proxyTitle');
+  const proxyDesc = document.getElementById('proxyDesc');
+  const proxyDot = document.getElementById('proxyDot');
+  proxySwitch.addEventListener('click', () => {
+    const off = proxySwitch.classList.toggle('off');
+    proxyTitle.textContent = off ? 'Direct Stream Mode' : 'Local Proxy Active';
+    proxyDesc.textContent = off ? 'TV fetches URL directly (no phone relay)' : 'Injecting Referer, Cookie & CORS headers';
+    proxyDot.style.background = off ? 'var(--muted-foreground)' : 'var(--success, #22c55e)';
+  });
+
+  let playing = true;
+  const playPause = document.getElementById('playPause');
+  const castStatus = document.getElementById('castStatus');
+  playPause.addEventListener('click', () => {
+    playing = !playing;
+    playPause.textContent = playing ? '❚❚' : '▶';
+    castStatus.textContent = playing ? 'Casting • Playing' : 'Casting • Paused';
+  });
+
+  const scrubber = document.getElementById('scrubber');
+  const curTime = document.getElementById('curTime');
+  scrubber.addEventListener('input', () => { curTime.textContent = fmt(Number(scrubber.value)); });
+  document.getElementById('back15').addEventListener('click', () => {
+    scrubber.value = Math.max(0, Number(scrubber.value) - 15);
+    curTime.textContent = fmt(Number(scrubber.value));
+  });
+  document.getElementById('fwd15').addEventListener('click', () => {
+    scrubber.value = Math.min(2892, Number(scrubber.value) + 15);
+    curTime.textContent = fmt(Number(scrubber.value));
+  });
+  const volSlider = document.getElementById('volSlider');
+  const volVal = document.getElementById('volVal');
+  volSlider.addEventListener('input', () => { volVal.textContent = `${volSlider.value}%`; });
+</script>
+</body>
+</html>
