@@ -26,6 +26,9 @@ final class CastController: ObservableObject {
     private var pendingRequestedDeviceId: String?
     private var pendingRequestedDeviceName: String?
     private var hasRetriedWithProxy = false
+    private var seekHoldTarget: Double?
+    private var seekHoldUntil: Date = .distantPast
+    private var pendingSeekAfterReconnect: Double?
 
     init() {
         loadHistory()
@@ -44,6 +47,10 @@ final class CastController: ObservableObject {
             Task { @MainActor in self?.appendLog(msg) }
         }
 
+        client.onLog = { [weak self] msg in
+            Task { @MainActor in self?.appendLog(msg) }
+        }
+
         client.onConnectionStateChange = { [weak self] connected, error in
             Task { @MainActor in
                 guard let self else { return }
@@ -58,6 +65,9 @@ final class CastController: ObservableObject {
                 if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
                     self.pendingAutoCastAfterConnect = false
                     self.castCurrentPayload(payload)
+                } else if connected, let queuedSeek = self.pendingSeekAfterReconnect {
+                    self.pendingSeekAfterReconnect = nil
+                    self.client.seek(to: queuedSeek)
                 }
             }
         }
@@ -65,7 +75,16 @@ final class CastController: ObservableObject {
         client.onMediaStatus = { [weak self] status in
             Task { @MainActor in
                 guard let self else { return }
-                self.mediaStatus = status
+                var merged = status
+                // Prevent in-flight pre-seek MEDIA_STATUS polls from snapping the scrubber back
+                if let holdTarget = self.seekHoldTarget {
+                    if abs(status.currentTime - holdTarget) <= 6.0 || Date() >= self.seekHoldUntil {
+                        self.seekHoldTarget = nil
+                    } else {
+                        merged.currentTime = holdTarget
+                    }
+                }
+                self.mediaStatus = merged
                 if let firstTrack = status.activeTrackIds.first {
                     self.activeSubtitleTrackId = firstTrack
                 } else {
@@ -351,13 +370,22 @@ final class CastController: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        mediaStatus.currentTime = max(0, seconds)
-        client.seek(to: seconds)
+        let maxDur = mediaStatus.duration > 0 ? mediaStatus.duration : (currentPayload?.duration ?? 0)
+        let clamped = maxDur > 0 ? min(maxDur, max(0, seconds)) : max(0, seconds)
+        seekHoldTarget = clamped
+        seekHoldUntil = Date().addingTimeInterval(3.0)
+        mediaStatus.currentTime = clamped
+        if !isConnected, selectedDevice != nil {
+            pendingSeekAfterReconnect = clamped
+            reconnectIfNeeded()
+        } else {
+            client.seek(to: clamped)
+        }
     }
 
     func seekRelative(_ delta: Double) {
-        let target = max(0, mediaStatus.currentTime + delta)
-        seek(to: target)
+        let base = seekHoldTarget ?? mediaStatus.currentTime
+        seek(to: base + delta)
     }
 
     func setVolume(_ level: Double) {

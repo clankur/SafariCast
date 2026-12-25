@@ -25,10 +25,12 @@ final class CastClient {
     private var appSessionId: String?
     private var currentMediaSessionId: Int = 0
     private var pendingLoad: (() -> Void)?
+    private var pendingSeekTime: Double?
 
     var onConnectionStateChange: ((Bool, String?) -> Void)?
     var onMediaStatus: ((CastMediaStatus) -> Void)?
     var onLoadError: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
 
     private var latestStatus = CastMediaStatus()
 
@@ -117,6 +119,7 @@ final class CastClient {
         appSessionId = nil
         currentMediaSessionId = 0
         pendingLoad = nil
+        pendingSeekTime = nil
         receiveBuffer.removeAll()
         latestStatus = CastMediaStatus()
     }
@@ -229,18 +232,43 @@ final class CastClient {
     }
 
     func seek(to seconds: Double) {
+        let target = max(0, seconds)
         queue.async { [weak self] in
-            guard let self, let tid = self.appTransportId, self.currentMediaSessionId != 0 else { return }
-            self.sendJSON(
-                namespace: self.nsMedia,
-                destination: tid,
-                payload: [
-                    "type": "SEEK",
-                    "mediaSessionId": self.currentMediaSessionId,
-                    "currentTime": max(0, seconds),
-                    "requestId": self.takeRequestId()
-                ]
-            )
+            guard let self else { return }
+            guard let tid = self.appTransportId else {
+                self.pendingSeekTime = target
+                self.requestReceiverStatus()
+                DispatchQueue.main.async { self.onLog?("[Cast] Seek queued (waiting for receiver session)") }
+                return
+            }
+            guard self.currentMediaSessionId != 0 else {
+                self.pendingSeekTime = target
+                self.requestMediaStatus()
+                DispatchQueue.main.async { self.onLog?("[Cast] Seek queued (waiting for mediaSessionId)") }
+                return
+            }
+            self.sendSeekLocked(to: target, transportId: tid, mediaSessionId: self.currentMediaSessionId)
+        }
+    }
+
+    private func sendSeekLocked(to target: Double, transportId tid: String, mediaSessionId sid: Int) {
+        let gen = self.connectionGeneration
+        let rounded = (target * 10).rounded() / 10
+        self.sendJSON(
+            namespace: self.nsMedia,
+            destination: tid,
+            payload: [
+                "type": "SEEK",
+                "mediaSessionId": sid,
+                "currentTime": rounded,
+                "resumeState": "UNCHANGED",
+                "requestId": self.takeRequestId()
+            ]
+        )
+        DispatchQueue.main.async { self.onLog?("[Cast] Seek -> \(Int(rounded))s (sid=\(sid))") }
+        self.queue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.connectionGeneration == gen else { return }
+            self.requestMediaStatus()
         }
     }
 
@@ -460,18 +488,22 @@ final class CastClient {
         case nsMedia:
             if type == "MEDIA_STATUS", let statuses = json["status"] as? [[String: Any]] {
                 if let first = statuses.first {
-                    if let sid = first["mediaSessionId"] as? Int {
+                    if let sid = (first["mediaSessionId"] as? NSNumber)?.intValue {
                         currentMediaSessionId = sid
                         latestStatus.mediaSessionId = sid
+                        if let queuedSeek = pendingSeekTime, let tid = appTransportId {
+                            pendingSeekTime = nil
+                            sendSeekLocked(to: queuedSeek, transportId: tid, mediaSessionId: sid)
+                        }
                     }
                     if let stateStr = first["playerState"] as? String {
                         latestStatus.playerState = CastPlayerState(rawValue: stateStr) ?? .unknown
                     }
-                    if let cur = first["currentTime"] as? Double {
+                    if let cur = (first["currentTime"] as? NSNumber)?.doubleValue {
                         latestStatus.currentTime = cur
                     }
                     if let media = first["media"] as? [String: Any],
-                       let dur = media["duration"] as? Double {
+                       let dur = (media["duration"] as? NSNumber)?.doubleValue {
                         latestStatus.duration = dur
                     }
                     if let tracks = first["activeTrackIds"] as? [Int] {

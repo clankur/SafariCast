@@ -556,6 +556,8 @@ final class LocalMediaProxy {
         let lines = content.components(separatedBy: .newlines)
         let uriRegex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#, options: [])
         let usesFMP4 = content.contains("#EXT-X-MAP:")
+        let isVODMedia = content.contains("#EXTINF:") && content.contains("#EXT-X-ENDLIST") && !content.contains("#EXT-X-PLAYLIST-TYPE:")
+        var insertedPlaylistType = false
 
         var expectVariantPlaylist = false
         var expectMediaSegment = false
@@ -563,6 +565,11 @@ final class LocalMediaProxy {
         let out: [String] = lines.map { rawLine in
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return rawLine }
+
+            if trimmed == "#EXTM3U" && isVODMedia && !insertedPlaylistType {
+                insertedPlaylistType = true
+                return "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD"
+            }
 
             if trimmed.hasPrefix("#") {
                 if trimmed.hasPrefix("#EXT-X-STREAM-INF:") {

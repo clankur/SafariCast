@@ -9,6 +9,8 @@ struct RootView: View {
     @State private var scrubPosition: Double = 0
     @State private var showSubtitleSheet: Bool = false
     @State private var showSetupSheet: Bool = false
+    @State private var showJumpAlert: Bool = false
+    @State private var jumpTimeInput: String = ""
     @State private var copiedLogs: Bool = false
 
     var body: some View {
@@ -132,6 +134,21 @@ struct RootView: View {
             }
             .sheet(isPresented: $showSubtitleSheet) {
                 SubtitlePickerSheet(controller: controller)
+            }
+            .alert("Jump to Timestamp", isPresented: $showJumpAlert) {
+                TextField("e.g. 12:30 or 1:05:00", text: $jumpTimeInput)
+                    .keyboardType(.numbersAndPunctuation)
+                Button("Jump") {
+                    if let secs = Self.parseTimestamp(jumpTimeInput) {
+                        controller.seek(to: secs)
+                    }
+                    jumpTimeInput = ""
+                }
+                Button("Cancel", role: .cancel) {
+                    jumpTimeInput = ""
+                }
+            } message: {
+                Text("Enter MM:SS or HH:MM:SS to jump directly to that time.")
             }
             .onChange(of: discovery.devices) { _, _ in
                 controller.autoSelectPreferredDeviceIfNeeded()
@@ -274,25 +291,76 @@ struct RootView: View {
     private func remoteControlCard(_ payload: CastPayload) -> some View {
         let duration = max(1, controller.mediaStatus.duration > 0 ? controller.mediaStatus.duration : (payload.duration ?? 0))
         let displayTime = isScrubbing ? scrubPosition : controller.mediaStatus.currentTime
+        let progress = min(1, max(0, displayTime / duration))
 
         return VStack(spacing: 16) {
-            VStack(spacing: 6) {
-                Slider(
-                    value: Binding(
-                        get: { min(duration, max(0, displayTime)) },
-                        set: { scrubPosition = $0 }
-                    ),
-                    in: 0...duration,
-                    onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing {
-                            controller.seek(to: scrubPosition)
-                        }
+            VStack(spacing: 8) {
+                // Custom interactive scrubber: supports BOTH tap-anywhere and smooth drag (unlike stock SwiftUI Slider)
+                GeometryReader { geo in
+                    let width = max(1, geo.size.width)
+                    let thumbX = width * progress
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.25))
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .frame(width: thumbX, height: 6)
+                        Circle()
+                            .fill(Color.white)
+                            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+                            .frame(width: isScrubbing ? 24 : 18, height: isScrubbing ? 24 : 18)
+                            .offset(x: min(max(0, thumbX - (isScrubbing ? 12 : 9)), width - (isScrubbing ? 24 : 18)))
                     }
-                )
+                    .frame(height: 32)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let frac = min(1, max(0, value.location.x / width))
+                                scrubPosition = frac * duration
+                                if !isScrubbing { isScrubbing = true }
+                            }
+                            .onEnded { value in
+                                let frac = min(1, max(0, value.location.x / width))
+                                let target = frac * duration
+                                scrubPosition = target
+                                isScrubbing = false
+                                controller.seek(to: target)
+                            }
+                    )
+                }
+                .frame(height: 32)
+
                 HStack {
-                    Text(Self.formatTime(displayTime))
+                    Button {
+                        jumpTimeInput = Self.formatTime(displayTime)
+                        showJumpAlert = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(Self.formatTime(displayTime))
+                            Image(systemName: "arrow.right.to.line")
+                                .font(.caption2)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
                     Spacer()
+
+                    Button("+85s") {
+                        controller.seekRelative(85)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
                     Text(duration > 1 ? Self.formatTime(duration) : "--:--")
                 }
                 .font(.caption.monospacedDigit())
@@ -509,6 +577,19 @@ struct RootView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+
+    private static func parseTimestamp(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ":").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard !parts.isEmpty else { return nil }
+        switch parts.count {
+        case 1: return max(0, parts[0])
+        case 2: return max(0, parts[0] * 60 + parts[1])
+        case 3: return max(0, parts[0] * 3600 + parts[1] * 60 + parts[2])
+        default: return nil
+        }
     }
 }
 
