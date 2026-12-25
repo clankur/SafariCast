@@ -316,8 +316,9 @@ final class LocalMediaProxy {
         let kind = qItems.first(where: { $0.name == "k" })?.value ?? "media"
         let pathLower = comps.path.lowercased()
         let urlLower = uString.lowercased()
-        let isPlaylist = (kind == "m3u8") || pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8")
-        let isSubtitle = (kind == "vtt") || pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt") || urlLower.contains(".ass") || urlLower.contains(".ssa")
+        let isExplicitBinary = (kind == "seg_ts" || kind == "seg_fmp4" || kind == "key" || kind == "map")
+        let isPlaylist = !isExplicitBinary && ((kind == "m3u8") || pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8"))
+        let isSubtitle = !isExplicitBinary && !isPlaylist && ((kind == "vtt") || pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt") || urlLower.contains(".ass") || urlLower.contains(".ssa"))
 
         let rangeHeader = reqHeaders["range"]
 
@@ -529,15 +530,13 @@ final class LocalMediaProxy {
                 }
                 return mutable
             } else {
-                // Non-comment URI line: child variant playlist, WebVTT subtitle segment, or video segment!
+                // Non-comment URI line: child variant playlist or media segment!
+                // Never classify #EXTINF video segments as subtitles even if a CDN disguises segment URLs as .vtt/.jpg/.html
                 let lineLower = trimmed.lowercased()
                 let lineKind: String
                 if expectVariantPlaylist {
                     lineKind = "m3u8"
                     expectVariantPlaylist = false
-                } else if lineLower.contains(".vtt") || lineLower.contains(".srt") || lineLower.contains(".ass") {
-                    lineKind = "vtt"
-                    expectMediaSegment = false
                 } else if expectMediaSegment {
                     lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
                     expectMediaSegment = false
@@ -796,10 +795,29 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var chunk = data
         if !sentHeaders, let http = pendingResponse {
-            sendHeaders(http: http, firstChunk: data)
+            var trimPrefix = 0
+            // Some streaming CDNs prepend a fake PNG/GIF/text header before the MPEG-TS 0x47 sync byte.
+            // Only strip when 3 consecutive MPEG-TS sync bytes (0x47 every 188 bytes) prove a real TS stream starts at offset > 0.
+            if kind == "seg_ts", chunk.count >= 400, chunk[0] != 0x47 {
+                let searchLimit = min(64, chunk.count - 377)
+                if searchLimit > 0 {
+                    for offset in 1..<searchLimit {
+                        if chunk[offset] == 0x47 && chunk[offset + 188] == 0x47 && chunk[offset + 376] == 0x47 {
+                            trimPrefix = offset
+                            log("Stripped \(offset)B disguised header from TS segment")
+                            break
+                        }
+                    }
+                }
+            }
+            if trimPrefix > 0 {
+                chunk = chunk.subdata(in: trimPrefix..<chunk.count)
+            }
+            sendHeaders(http: http, firstChunk: chunk, trimmedBytes: trimPrefix)
         }
-        connection.send(content: data, completion: .contentProcessed { _ in })
+        connection.send(content: chunk, completion: .contentProcessed { _ in })
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -823,7 +841,7 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
         session.finishTasksAndInvalidate()
     }
 
-    private func sendHeaders(http: HTTPURLResponse, firstChunk: Data?) {
+    private func sendHeaders(http: HTTPURLResponse, firstChunk: Data?, trimmedBytes: Int = 0) {
         guard !sentHeaders else { return }
         sentHeaders = true
 
@@ -868,8 +886,8 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
             "Accept-Ranges: bytes",
             "Connection: close"
         ]
-        if let cl = http.value(forHTTPHeaderField: "Content-Length") {
-            lines.append("Content-Length: \(cl)")
+        if let clStr = http.value(forHTTPHeaderField: "Content-Length"), let cl = Int(clStr) {
+            lines.append("Content-Length: \(max(0, cl - trimmedBytes))")
         }
         if let cr = http.value(forHTTPHeaderField: "Content-Range") {
             lines.append("Content-Range: \(cr)")
