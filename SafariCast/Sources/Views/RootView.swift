@@ -408,56 +408,63 @@ struct RootView: View {
             }
             .buttonStyle(.plain)
 
-            HStack(spacing: 10) {
-                Button { controller.toggleMute() } label: {
-                    Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
-                        .frame(width: 44, height: 40)
-                        .background(
-                            (controller.mediaStatus.isMuted ? Color.orange.opacity(0.18) : Color(.tertiarySystemGroupedBackground)),
-                            in: RoundedRectangle(cornerRadius: 12)
-                        )
-                }
-                .accessibilityLabel(controller.mediaStatus.isMuted ? "Unmute" : "Mute")
-
-                Button { controller.stepVolume(-0.05) } label: {
-                    Image(systemName: "speaker.minus.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                }
-                .accessibilityLabel("Volume Down")
-
-                VStack(spacing: 4) {
-                    Text(controller.mediaStatus.isMuted ? "Muted" : "\(Int((controller.mediaStatus.volumeLevel * 100).rounded()))%")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .secondary)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Volume")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(controller.mediaStatus.isMuted ? "Muted" : "\(Int((controller.mediaStatus.volumeLevel * 100).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                    }
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule()
-                                .fill(Color.secondary.opacity(0.2))
+                                .fill(Color.secondary.opacity(0.22))
                             Capsule()
-                                .fill(controller.mediaStatus.isMuted ? Color.orange.opacity(0.4) : Color.accentColor)
+                                .fill(controller.mediaStatus.isMuted ? Color.orange.opacity(0.45) : Color.accentColor)
                                 .frame(width: geo.size.width * min(1, max(0, controller.mediaStatus.volumeLevel)))
                         }
                     }
-                    .frame(height: 4)
+                    .frame(height: 5)
                 }
-                .frame(width: 68)
                 .allowsHitTesting(false)
 
-                Button { controller.stepVolume(0.05) } label: {
-                    Image(systemName: "speaker.plus.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                HStack(spacing: 8) {
+                    Button { controller.toggleMute() } label: {
+                        Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                            .frame(width: 40, height: 36)
+                            .background(
+                                (controller.mediaStatus.isMuted ? Color.orange.opacity(0.18) : Color(.secondarySystemGroupedBackground)),
+                                in: RoundedRectangle(cornerRadius: 10)
+                            )
+                    }
+                    .accessibilityLabel(controller.mediaStatus.isMuted ? "Unmute" : "Mute")
+
+                    Button { controller.stepVolume(-0.05) } label: {
+                        Image(systemName: "minus")
+                            .font(.subheadline.weight(.bold))
+                            .frame(width: 40, height: 36)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel("Volume Down")
+
+                    Button { controller.stepVolume(0.05) } label: {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.bold))
+                            .frame(width: 40, height: 36)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel("Volume Up")
                 }
-                .accessibilityLabel("Volume Up")
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
             HStack(spacing: 10) {
                 Button {
