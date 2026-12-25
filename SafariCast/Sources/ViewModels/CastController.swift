@@ -11,6 +11,8 @@ final class CastController: ObservableObject {
     @Published var mediaStatus = CastMediaStatus()
     @Published var errorMessage: String?
     @Published var statusBanner: String?
+    @Published var statusBannerIsSuccess: Bool = false
+    @Published var isExtensionSetupComplete: Bool = false
     @Published var activeSubtitleTrackId: Int?
     @Published var history: [CastHistoryItem] = []
     @Published var debugLogs: [String] = []
@@ -22,6 +24,7 @@ final class CastController: ObservableObject {
 
     private let lastDeviceKey = "SafariCast.lastDeviceId"
     private let historyKey = "SafariCast.history"
+    private let extensionSetupKey = "SafariCast.extensionSetupComplete"
     private var pendingAutoCastAfterConnect = false
     private var pendingRequestedDeviceId: String?
     private var pendingRequestedDeviceName: String?
@@ -32,8 +35,22 @@ final class CastController: ObservableObject {
 
     init() {
         loadHistory()
+        isExtensionSetupComplete = UserDefaults.standard.bool(forKey: extensionSetupKey) || !history.isEmpty
+        if isExtensionSetupComplete {
+            UserDefaults.standard.set(true, forKey: extensionSetupKey)
+        }
         wireCallbacks()
         discovery.start()
+    }
+
+    func markExtensionSetupComplete() {
+        isExtensionSetupComplete = true
+        UserDefaults.standard.set(true, forKey: extensionSetupKey)
+    }
+
+    func dismissStatusBanner() {
+        statusBanner = nil
+        statusBannerIsSuccess = false
     }
 
     private func appendLog(_ line: String) {
@@ -65,9 +82,17 @@ final class CastController: ObservableObject {
                 if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
                     self.pendingAutoCastAfterConnect = false
                     self.castCurrentPayload(payload)
-                } else if connected, let queuedSeek = self.pendingSeekAfterReconnect {
-                    self.pendingSeekAfterReconnect = nil
-                    self.client.seek(to: queuedSeek)
+                } else if connected {
+                    if let queuedSeek = self.pendingSeekAfterReconnect {
+                        self.pendingSeekAfterReconnect = nil
+                        self.client.seek(to: queuedSeek)
+                    }
+                    let devName = self.selectedDevice?.name ?? "TV"
+                    self.statusBanner = "Connected to \(devName)"
+                    self.statusBannerIsSuccess = true
+                } else if self.statusBannerIsSuccess {
+                    self.statusBanner = nil
+                    self.statusBannerIsSuccess = false
                 }
             }
         }
@@ -116,6 +141,7 @@ final class CastController: ObservableObject {
                 if !self.useLocalProxy && !self.hasRetriedWithProxy, let payload = self.currentPayload {
                     self.hasRetriedWithProxy = true
                     self.useLocalProxy = true
+                    self.statusBannerIsSuccess = false
                     self.statusBanner = "Direct playback failed (\(reason)) — retrying via Local Proxy..."
                     self.castCurrentPayload(payload)
                 } else {
@@ -168,6 +194,7 @@ final class CastController: ObservableObject {
             return
         }
 
+        markExtensionSetupComplete()
         appendLog("[App] Deep link received (inlineV=\(payload.inlineManifest?.count ?? 0)B, inlineA=\(payload.inlineAudioManifest?.count ?? 0)B, subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
         startCasting(payload: payload)
     }
@@ -179,6 +206,7 @@ final class CastController: ObservableObject {
         isConnected = false
         mediaStatus = CastMediaStatus()
         errorMessage = nil
+        statusBannerIsSuccess = false
         statusBanner = "Connecting to \(device.name)..."
         if switchingDevice && currentPayload != nil {
             pendingAutoCastAfterConnect = true
@@ -340,6 +368,7 @@ final class CastController: ObservableObject {
         appendLog("[Cast] Loading \(payload.isHLS ? "HLS" : "MP4") (\(useLocalProxy ? "Proxy" : "Direct"), \(resolvedSubs.count) sub(s))")
 
         statusBanner = nil
+        statusBannerIsSuccess = false
         mediaStatus.playerState = .loading
         client.loadMedia(
             contentURL: finalURL,
@@ -436,6 +465,7 @@ final class CastController: ObservableObject {
         client.stop()
         keepAlive.stop()
         mediaStatus.playerState = .idle
+        statusBannerIsSuccess = false
         statusBanner = "Playback stopped."
     }
 
@@ -451,14 +481,23 @@ final class CastController: ObservableObject {
 
     // MARK: - History
 
+    private static func historyDedupKey(for payload: CastPayload) -> String {
+        payload.url.components(separatedBy: "#").first ?? payload.url
+    }
+
     private func loadHistory() {
         guard let data = UserDefaults.standard.data(forKey: historyKey),
               let items = try? JSONDecoder().decode([CastHistoryItem].self, from: data) else { return }
-        history = items
+        var seen = Set<String>()
+        history = items.filter { item in
+            let key = Self.historyDedupKey(for: item.payload)
+            return seen.insert(key).inserted
+        }
     }
 
     private func saveToHistory(_ payload: CastPayload) {
-        history.removeAll { $0.payload.url == payload.url }
+        let key = Self.historyDedupKey(for: payload)
+        history.removeAll { Self.historyDedupKey(for: $0.payload) == key }
         history.insert(CastHistoryItem(payload: payload, timestamp: Date()), at: 0)
         if history.count > 12 { history = Array(history.prefix(12)) }
         if let data = try? JSONEncoder().encode(history) {

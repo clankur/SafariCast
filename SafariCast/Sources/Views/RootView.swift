@@ -39,7 +39,12 @@ struct RootView: View {
                         .padding(12)
                         .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                     } else if let info = controller.statusBanner {
-                        bannerView(text: info, tint: .blue, icon: "info.circle.fill")
+                        bannerView(
+                            text: info,
+                            tint: controller.statusBannerIsSuccess ? .green : .blue,
+                            icon: controller.statusBannerIsSuccess ? "checkmark.circle.fill" : "info.circle.fill",
+                            onDismiss: { controller.dismissStatusBanner() }
+                        )
                     }
 
                     if let payload = controller.currentPayload {
@@ -130,7 +135,10 @@ struct RootView: View {
                 }
             }
             .sheet(isPresented: $showSetupSheet) {
-                SafariSetupSheet()
+                SafariSetupSheet(
+                    isAlreadyEnabled: controller.isExtensionSetupComplete,
+                    onMarkComplete: { controller.markExtensionSetupComplete() }
+                )
             }
             .sheet(isPresented: $showSubtitleSheet) {
                 SubtitlePickerSheet(controller: controller)
@@ -465,11 +473,13 @@ struct RootView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("How to Enable Safari Extension") {
-                showSetupSheet = true
+            if !controller.isExtensionSetupComplete {
+                Button("How to Enable Safari Extension") {
+                    showSetupSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.top, 4)
             }
-            .buttonStyle(.borderedProminent)
-            .padding(.top, 4)
         }
         .padding(20)
         .frame(maxWidth: .infinity)
@@ -554,7 +564,7 @@ struct RootView: View {
         }
     }
 
-    private func bannerView(text: String, tint: Color, icon: String) -> some View {
+    private func bannerView(text: String, tint: Color, icon: String, onDismiss: (() -> Void)? = nil) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .foregroundStyle(tint)
@@ -562,6 +572,16 @@ struct RootView: View {
                 .font(.caption)
                 .foregroundStyle(.primary)
             Spacer()
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+            }
         }
         .padding(12)
         .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
@@ -647,6 +667,8 @@ struct SubtitlePickerSheet: View {
 }
 
 struct SafariSetupSheet: View {
+    var isAlreadyEnabled: Bool = false
+    var onMarkComplete: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -662,6 +684,18 @@ struct SafariSetupSheet: View {
                     Text("SafariCast includes uBlock Origin-style network rules, pop-under blocking, and clickjack overlay removal. You can toggle the Shield per site right inside the Safari extension popup.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+                if !isAlreadyEnabled, let onMarkComplete {
+                    Section {
+                        Button {
+                            onMarkComplete()
+                            dismiss()
+                        } label: {
+                            Label("I've Enabled SafariCast", systemImage: "checkmark.circle.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                    }
                 }
             }
             .navigationTitle("Setup Guide")
