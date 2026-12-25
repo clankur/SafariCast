@@ -27,12 +27,40 @@ final class LocalMediaProxy {
         let inlineAudioBaseURL: URL?
         let audioPlaylistURL: String?
         var winningStrategy: HeaderStrategy = .full
+        var playlists: [[(url: String, kind: String)]] = []
+        var segmentIndexByURL: [String: (playlistIdx: Int, segIdx: Int)] = [:]
     }
 
     private let queue = DispatchQueue(label: "com.ankur.safaricast.proxy", attributes: .concurrent)
     private let stateLock = NSLock()
     private var listener: NWListener?
     private var sessions: [String: SessionConfig] = [:]
+
+    // Shared HTTP/2 + Keep-Alive URLSession pool (eliminates per-segment TCP/TLS handshakes!)
+    private let relayRouter = PooledRelayRouter()
+    private lazy var relaySession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 10
+        config.networkServiceType = .responsiveAV
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 45
+        return URLSession(configuration: config, delegate: relayRouter, delegateQueue: nil)
+    }()
+
+    // Bounded in-memory LRU cache & 3-segment lookahead prefetcher for HLS video/audio segments
+    private let cacheLock = NSLock()
+    private var segmentCache: [String: CachedSegmentRelay] = [:]
+    private var cacheOrder: [String] = []
+    private let maxCacheBytes = 20 * 1024 * 1024
+    private let maxCacheEntries = 14
+    private let prefetchAheadCount = 3
+
+    deinit {
+        clearSegmentCache()
+        relaySession.invalidateAndCancel()
+    }
 
     private(set) var port: UInt16 = 0
     private(set) var lanIP: String?
@@ -66,8 +94,11 @@ final class LocalMediaProxy {
         }
 
         do {
-            let params = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
+            params.serviceClass = .interactiveVideo
             let listener = try NWListener(using: params, on: .any)
             let sem = DispatchSemaphore(value: 0)
             var startedPort: UInt16 = 0
@@ -107,7 +138,7 @@ final class LocalMediaProxy {
             self.port = startedPort
             self.lanIP = ip
             stateLock.unlock()
-            log("Listening on \(ip):\(startedPort)")
+            log("Listening on \(ip):\(startedPort) (HTTP/2 pool + prefetch)")
             return true
         } catch {
             log("Listener error: \(error.localizedDescription)")
@@ -121,6 +152,7 @@ final class LocalMediaProxy {
         listener = nil
         port = 0
         stateLock.unlock()
+        clearSegmentCache()
     }
 
     func registerSession(
@@ -157,6 +189,7 @@ final class LocalMediaProxy {
             audioPlaylistURL: audioPlaylistURL
         )
         stateLock.unlock()
+        clearSegmentCache()
         return sid
     }
 
@@ -420,6 +453,13 @@ final class LocalMediaProxy {
             } else {
                 proxySubtitleWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
             }
+        } else if method == "GET" && rangeHeader == nil && isExplicitBinary {
+            serveCachedOrStreamSegment(
+                url: upstreamURL,
+                sessionId: sid,
+                kind: kind,
+                conn: conn
+            )
         } else {
             streamBinaryWithFallback(
                 url: upstreamURL,
@@ -492,7 +532,7 @@ final class LocalMediaProxy {
         let strategy = order[attemptIdx]
         let req = makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil)
 
-        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        let task = relaySession.dataTask(with: req) { [weak self] data, response, error in
             guard let self else { return }
             if let http = response as? HTTPURLResponse {
                 if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
@@ -561,6 +601,8 @@ final class LocalMediaProxy {
 
         var expectVariantPlaylist = false
         var expectMediaSegment = false
+        var discoveredSegments: [(url: String, kind: String)] = []
+        var discoveredKeys: [String] = []
 
         let out: [String] = lines.map { rawLine in
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -606,6 +648,9 @@ final class LocalMediaProxy {
                     let rawURI = nsLine.substring(with: uriRange)
                     if let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL.absoluteString,
                        let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: tagKind) {
+                        if tagKind == "key" || tagKind == "map" {
+                            discoveredKeys.append(resolved)
+                        }
                         if let swiftRange = Range(uriRange, in: mutable) {
                             mutable.replaceSubrange(swiftRange, with: proxied)
                         }
@@ -631,11 +676,40 @@ final class LocalMediaProxy {
 
                 if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL.absoluteString,
                    let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: lineKind) {
+                    if lineKind == "seg_ts" || lineKind == "seg_fmp4" {
+                        discoveredSegments.append((url: resolved, kind: lineKind))
+                    }
                     return proxied
                 }
                 return rawLine
             }
         }
+
+        if !discoveredSegments.isEmpty {
+            stateLock.lock()
+            if var sess = sessions[sessionId] {
+                let pIdx = sess.playlists.count
+                sess.playlists.append(discoveredSegments)
+                for (sIdx, item) in discoveredSegments.enumerated() {
+                    sess.segmentIndexByURL[item.url] = (playlistIdx: pIdx, segIdx: sIdx)
+                }
+                sessions[sessionId] = sess
+            }
+            stateLock.unlock()
+
+            // Warm the HTTP/2 connection + prefetch encryption key & first 2 segments immediately!
+            for keyStr in discoveredKeys.prefix(2) {
+                if let keyURL = URL(string: keyStr) {
+                    startPrefetchIfNeeded(url: keyURL, sessionId: sessionId, kind: "key")
+                }
+            }
+            for item in discoveredSegments.prefix(2) {
+                if let segURL = URL(string: item.url) {
+                    startPrefetchIfNeeded(url: segURL, sessionId: sessionId, kind: item.kind)
+                }
+            }
+        }
+
         return out.joined(separator: "\n")
     }
 
@@ -651,7 +725,7 @@ final class LocalMediaProxy {
 
         let strategy = order[attemptIdx]
         let req = makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil)
-        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        let task = relaySession.dataTask(with: req) { [weak self] data, response, error in
             guard let self else { return }
             if let http = response as? HTTPURLResponse {
                 if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
@@ -698,6 +772,150 @@ final class LocalMediaProxy {
         task.resume()
     }
 
+    // MARK: - Pooled Segment Cache & Lookahead Prefetching
+
+    private func cacheKey(sessionId: String, url: URL) -> String {
+        "\(sessionId)|\(url.absoluteString)"
+    }
+
+    private func clearSegmentCache() {
+        cacheLock.lock()
+        let entries = Array(segmentCache.values)
+        segmentCache.removeAll()
+        cacheOrder.removeAll()
+        cacheLock.unlock()
+        for entry in entries {
+            entry.cancelPrefetchIfUnattached()
+        }
+    }
+
+    private func evictCacheIfNeededLocked() {
+        var totalBytes = segmentCache.values.reduce(0) { $0 + $1.approximateByteCount }
+        while (segmentCache.count > maxCacheEntries || totalBytes > maxCacheBytes), !cacheOrder.isEmpty {
+            let oldestKey = cacheOrder.removeFirst()
+            if let removed = segmentCache.removeValue(forKey: oldestKey) {
+                totalBytes -= removed.approximateByteCount
+                removed.cancelPrefetchIfUnattached()
+            }
+        }
+    }
+
+    private func triggerLookaheadPrefetch(for url: URL, sessionId: String) {
+        var upcoming: [(url: URL, kind: String)] = []
+        stateLock.lock()
+        if let sess = sessions[sessionId],
+           let pos = sess.segmentIndexByURL[url.absoluteString],
+           pos.playlistIdx < sess.playlists.count {
+            let list = sess.playlists[pos.playlistIdx]
+            let start = pos.segIdx + 1
+            let end = min(list.count, start + prefetchAheadCount)
+            if start < end {
+                for idx in start..<end {
+                    if let u = URL(string: list[idx].url) {
+                        upcoming.append((url: u, kind: list[idx].kind))
+                    }
+                }
+            }
+        }
+        stateLock.unlock()
+
+        for item in upcoming {
+            startPrefetchIfNeeded(url: item.url, sessionId: sessionId, kind: item.kind)
+        }
+    }
+
+    private func startPrefetchIfNeeded(url: URL, sessionId: String, kind: String) {
+        let key = cacheKey(sessionId: sessionId, url: url)
+        cacheLock.lock()
+        if let existing = segmentCache[key], !existing.hasFailed {
+            cacheLock.unlock()
+            return
+        }
+        let relay = makeSegmentRelay(url: url, sessionId: sessionId, kind: kind, key: key)
+        segmentCache[key] = relay
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        evictCacheIfNeededLocked()
+        cacheLock.unlock()
+
+        relay.start(attemptIdx: 0, netRetryCount: 0)
+    }
+
+    private func serveCachedOrStreamSegment(
+        url: URL,
+        sessionId: String,
+        kind: String,
+        conn: NWConnection
+    ) {
+        // Kick off 3-segment lookahead prefetch in the background for smooth playback
+        triggerLookaheadPrefetch(for: url, sessionId: sessionId)
+
+        let key = cacheKey(sessionId: sessionId, url: url)
+        var relayToStart: CachedSegmentRelay?
+        let relay: CachedSegmentRelay
+
+        cacheLock.lock()
+        if let existing = segmentCache[key], !existing.hasFailed {
+            relay = existing
+            // Touch LRU order
+            cacheOrder.removeAll { $0 == key }
+            cacheOrder.append(key)
+        } else {
+            let created = makeSegmentRelay(url: url, sessionId: sessionId, kind: kind, key: key)
+            segmentCache[key] = created
+            cacheOrder.removeAll { $0 == key }
+            cacheOrder.append(key)
+            evictCacheIfNeededLocked()
+            relay = created
+            relayToStart = created
+        }
+        cacheLock.unlock()
+
+        relay.attach(connection: conn)
+        relayToStart?.start(attemptIdx: 0, netRetryCount: 0)
+    }
+
+    private func makeSegmentRelay(url: URL, sessionId: String, kind: String, key: String) -> CachedSegmentRelay {
+        CachedSegmentRelay(
+            url: url,
+            kind: kind,
+            queue: queue,
+            router: relayRouter,
+            session: relaySession,
+            requestBuilder: { [weak self] attemptIdx -> (URLRequest, HeaderStrategy, Bool)? in
+                guard let self else { return nil }
+                let baseStrategy = self.currentStrategy(for: sessionId)
+                var order: [HeaderStrategy] = [baseStrategy]
+                for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+                guard attemptIdx < order.count else { return nil }
+                let strategy = order[attemptIdx]
+                let req = self.makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil)
+                return (req, strategy, attemptIdx + 1 < order.count)
+            },
+            onSuccessStrategy: { [weak self] strategy in
+                self?.setWinningStrategy(strategy, for: sessionId)
+            },
+            onCacheFailed: { [weak self] failedRelay in
+                guard let self else { return }
+                self.cacheLock.lock()
+                if self.segmentCache[key] === failedRelay {
+                    self.segmentCache.removeValue(forKey: key)
+                    self.cacheOrder.removeAll { $0 == key }
+                }
+                self.cacheLock.unlock()
+            },
+            onCacheCompleted: { [weak self] in
+                guard let self else { return }
+                self.cacheLock.lock()
+                self.evictCacheIfNeededLocked()
+                self.cacheLock.unlock()
+            },
+            log: { [weak self] msg in
+                self?.log(msg)
+            }
+        )
+    }
+
     private func streamBinaryWithFallback(
         url: URL,
         method: String,
@@ -720,7 +938,7 @@ final class LocalMediaProxy {
         let request = makeRequest(url: url, method: method, sessionId: sessionId, strategy: strategy, range: range)
         let canRetry = attemptIdx + 1 < order.count
 
-        let delegate = StreamingRelayDelegate(
+        let handler = StreamingRelayHandler(
             connection: conn,
             kind: kind,
             canRetryFallback: canRetry,
@@ -746,18 +964,15 @@ final class LocalMediaProxy {
             }
         )
 
-        let config = URLSessionConfiguration.ephemeral
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        let task = session.dataTask(with: request)
-        delegate.session = session
-        conn.stateUpdateHandler = { state in
+        let task = relaySession.dataTask(with: request)
+        relayRouter.register(handler, for: task.taskIdentifier)
+        conn.stateUpdateHandler = { [weak relayRouter] state in
             if case .cancelled = state {
                 task.cancel()
-                session.invalidateAndCancel()
+                relayRouter?.unregister(task.taskIdentifier)
             } else if case .failed = state {
                 task.cancel()
-                session.invalidateAndCancel()
+                relayRouter?.unregister(task.taskIdentifier)
             }
         }
         task.resume()
@@ -892,37 +1107,35 @@ final class LocalMediaProxy {
     }
 }
 
-private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
-    let connection: NWConnection
-    let kind: String
-    let canRetryFallback: Bool
-    let queue: DispatchQueue
-    let onSuccessStrategy: () -> Void
-    let onRetryFallback: (Int) -> Void
-    let log: (String) -> Void
-    var session: URLSession?
+// MARK: - Pooled URLSession Relay Router & Segment Prefetch Relay
 
-    private var sentHeaders = false
-    private var didRetry = false
-    private var pendingResponse: HTTPURLResponse?
-    private var sniffBuffer = Data()
+private protocol PooledTaskHandler: AnyObject {
+    func handleResponse(_ response: URLResponse, task: URLSessionDataTask, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void)
+    func handleData(_ data: Data, task: URLSessionDataTask)
+    func handleCompletion(error: Error?, task: URLSessionTask)
+}
 
-    init(
-        connection: NWConnection,
-        kind: String,
-        canRetryFallback: Bool,
-        queue: DispatchQueue,
-        onSuccessStrategy: @escaping () -> Void,
-        onRetryFallback: @escaping (Int) -> Void,
-        log: @escaping (String) -> Void
-    ) {
-        self.connection = connection
-        self.kind = kind
-        self.canRetryFallback = canRetryFallback
-        self.queue = queue
-        self.onSuccessStrategy = onSuccessStrategy
-        self.onRetryFallback = onRetryFallback
-        self.log = log
+private final class PooledRelayRouter: NSObject, URLSessionDataDelegate {
+    private let lock = NSLock()
+    private var handlers: [Int: PooledTaskHandler] = [:]
+
+    func register(_ handler: PooledTaskHandler, for taskId: Int) {
+        lock.lock()
+        handlers[taskId] = handler
+        lock.unlock()
+    }
+
+    func unregister(_ taskId: Int) {
+        lock.lock()
+        handlers.removeValue(forKey: taskId)
+        lock.unlock()
+    }
+
+    private func handler(for taskId: Int) -> PooledTaskHandler? {
+        lock.lock()
+        let h = handlers[taskId]
+        lock.unlock()
+        return h
     }
 
     func urlSession(
@@ -931,108 +1144,27 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard let http = response as? HTTPURLResponse else {
-            completionHandler(.cancel)
-            connection.cancel()
-            return
+        if let h = handler(for: dataTask.taskIdentifier) {
+            h.handleResponse(response, task: dataTask, completionHandler: completionHandler)
+        } else {
+            completionHandler(.allow)
         }
-        if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && canRetryFallback {
-            didRetry = true
-            completionHandler(.cancel)
-            session.invalidateAndCancel()
-            onRetryFallback(http.statusCode)
-            return
-        }
-        if http.statusCode >= 200 && http.statusCode < 300 {
-            onSuccessStrategy()
-        } else if http.statusCode >= 400 {
-            log("\(kind) upstream HTTP \(http.statusCode)")
-        }
-        pendingResponse = http
-        if dataTask.originalRequest?.httpMethod == "HEAD" {
-            sendHeaders(http: http, firstChunk: nil)
-        }
-        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !didRetry else { return }
-        if !sentHeaders, let http = pendingResponse {
-            // Buffer up to 512 bytes for TS segments so disguised header detection works even on small initial TCP packets
-            if kind == "seg_ts" && sniffBuffer.count + data.count < 512 {
-                sniffBuffer.append(data)
-                return
-            }
-            var chunk = sniffBuffer
-            chunk.append(data)
-            sniffBuffer.removeAll(keepingCapacity: false)
-
-            var trimPrefix = 0
-            if kind == "seg_ts", chunk.count >= 400, chunk[0] != 0x47 {
-                let searchLimit = min(64, chunk.count - 377)
-                if searchLimit > 0 {
-                    for offset in 1..<searchLimit {
-                        if chunk[offset] == 0x47 && chunk[offset + 188] == 0x47 && chunk[offset + 376] == 0x47 {
-                            trimPrefix = offset
-                            log("Stripped \(offset)B disguised header from TS segment")
-                            break
-                        }
-                    }
-                }
-            }
-            if trimPrefix > 0 {
-                chunk = chunk.subdata(in: trimPrefix..<chunk.count)
-            }
-            sendHeaders(http: http, firstChunk: chunk, trimmedBytes: trimPrefix)
-            connection.send(content: chunk, completion: .contentProcessed { _ in })
-            return
-        }
-        connection.send(content: data, completion: .contentProcessed { _ in })
+        handler(for: dataTask.taskIdentifier)?.handleData(data, task: dataTask)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if didRetry {
-            session.finishTasksAndInvalidate()
-            return
-        }
-        let finishGracefully = { [weak self] in
-            guard let self else { return }
-            self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                guard let self else { return }
-                self.queue.asyncAfter(deadline: .now() + 0.15) {
-                    self.connection.cancel()
-                }
-            })
-        }
-
-        if !sentHeaders {
-            if let http = pendingResponse, error == nil {
-                let buffered = sniffBuffer
-                sniffBuffer.removeAll(keepingCapacity: false)
-                sendHeaders(http: http, firstChunk: buffered.isEmpty ? nil : buffered)
-                if !buffered.isEmpty {
-                    connection.send(content: buffered, completion: .contentProcessed { _ in })
-                }
-                finishGracefully()
-            } else {
-                let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(errResp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                    guard let self else { return }
-                    self.queue.asyncAfter(deadline: .now() + 0.15) {
-                        self.connection.cancel()
-                    }
-                })
-            }
-        } else {
-            finishGracefully()
-        }
-        session.finishTasksAndInvalidate()
+        lock.lock()
+        let h = handlers.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        h?.handleCompletion(error: error, task: task)
     }
+}
 
-    private func sendHeaders(http: HTTPURLResponse, firstChunk: Data?, trimmedBytes: Int = 0) {
-        guard !sentHeaders else { return }
-        sentHeaders = true
-
+private enum ProxyHeaderHelper {
+    static func buildHTTPHeaders(http: HTTPURLResponse, kind: String, firstChunk: Data?, trimmedBytes: Int) -> Data {
         let reason: String
         switch http.statusCode {
         case 200: reason = "OK"
@@ -1043,7 +1175,7 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
         default: reason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
         }
 
-        // Always normalize disguised streaming CDN MIME types for HLS segments (even when AES-128 encrypted!)
+        // Normalize disguised streaming CDN MIME types for HLS segments (even when AES-128 encrypted!)
         var contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
         let ctLower = contentType.lowercased()
         let isDisguised = ctLower.hasPrefix("image/") || ctLower.hasPrefix("text/") || ctLower.contains("octet-stream") || ctLower.isEmpty
@@ -1086,8 +1218,462 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
         }
         lines.append("")
         lines.append("")
+        return Data(lines.joined(separator: "\r\n").utf8)
+    }
 
-        let headerData = Data(lines.joined(separator: "\r\n").utf8)
+    static func stripDisguisedTSPrefix(chunk: Data, kind: String, log: (String) -> Void) -> (Data, Int) {
+        guard kind == "seg_ts", chunk.count >= 400, chunk[0] != 0x47 else { return (chunk, 0) }
+        let searchLimit = min(64, chunk.count - 377)
+        if searchLimit > 0 {
+            for offset in 1..<searchLimit {
+                if chunk[offset] == 0x47 && chunk[offset + 188] == 0x47 && chunk[offset + 376] == 0x47 {
+                    log("Stripped \(offset)B disguised header from TS segment")
+                    return (chunk.subdata(in: offset..<chunk.count), offset)
+                }
+            }
+        }
+        return (chunk, 0)
+    }
+}
+
+/// Fetches an HLS segment once over the pooled HTTP/2 session, caches it in RAM (up to 10MB),
+/// and streams live to any attached Chromecast connections (both instant cache hits and in-flight prefetches).
+private final class CachedSegmentRelay: PooledTaskHandler {
+    private let lock = NSLock()
+    private let url: URL
+    private let kind: String
+    private let queue: DispatchQueue
+    private let router: PooledRelayRouter
+    private let session: URLSession
+    private let requestBuilder: (Int) -> (URLRequest, LocalMediaProxy.HeaderStrategy, Bool)?
+    private let onSuccessStrategy: (LocalMediaProxy.HeaderStrategy) -> Void
+    private let onCacheFailed: (CachedSegmentRelay) -> Void
+    private let onCacheCompleted: () -> Void
+    private let log: (String) -> Void
+
+    private var activeTask: URLSessionDataTask?
+    private var currentAttemptIdx: Int = 0
+    private var currentNetRetryCount: Int = 0
+    private var currentCanFallback: Bool = false
+    private var currentStrategy: LocalMediaProxy.HeaderStrategy = .full
+
+    private var pendingResponse: HTTPURLResponse?
+    private var sniffBuffer = Data()
+    private var headerData: Data?
+    private var bodyData = Data()
+    private var isComplete = false
+    private var failed = false
+    private var didRetry = false
+    private var waiters: [NWConnection] = []
+    private let maxBufferedBytes = 10 * 1024 * 1024
+
+    var hasFailed: Bool {
+        lock.lock()
+        let f = failed
+        lock.unlock()
+        return f
+    }
+
+    var approximateByteCount: Int {
+        lock.lock()
+        let n = bodyData.count + (headerData?.count ?? 0)
+        lock.unlock()
+        return n
+    }
+
+    init(
+        url: URL,
+        kind: String,
+        queue: DispatchQueue,
+        router: PooledRelayRouter,
+        session: URLSession,
+        requestBuilder: @escaping (Int) -> (URLRequest, LocalMediaProxy.HeaderStrategy, Bool)?,
+        onSuccessStrategy: @escaping (LocalMediaProxy.HeaderStrategy) -> Void,
+        onCacheFailed: @escaping (CachedSegmentRelay) -> Void,
+        onCacheCompleted: @escaping () -> Void,
+        log: @escaping (String) -> Void
+    ) {
+        self.url = url
+        self.kind = kind
+        self.queue = queue
+        self.router = router
+        self.session = session
+        self.requestBuilder = requestBuilder
+        self.onSuccessStrategy = onSuccessStrategy
+        self.onCacheFailed = onCacheFailed
+        self.onCacheCompleted = onCacheCompleted
+        self.log = log
+    }
+
+    func start(attemptIdx: Int, netRetryCount: Int) {
+        guard let (req, strategy, canFallback) = requestBuilder(attemptIdx) else {
+            failAllWaiters()
+            return
+        }
+        lock.lock()
+        let oldTaskId = activeTask?.taskIdentifier
+        currentAttemptIdx = attemptIdx
+        currentNetRetryCount = netRetryCount
+        currentStrategy = strategy
+        currentCanFallback = canFallback
+        pendingResponse = nil
+        sniffBuffer.removeAll(keepingCapacity: false)
+        headerData = nil
+        bodyData.removeAll(keepingCapacity: false)
+        didRetry = false
+        let task = session.dataTask(with: req)
+        activeTask = task
+        lock.unlock()
+
+        if let oldTaskId { router.unregister(oldTaskId) }
+        router.register(self, for: task.taskIdentifier)
+        task.resume()
+    }
+
+    func attach(connection conn: NWConnection) {
+        lock.lock()
+        if isComplete, let hdr = headerData {
+            let body = bodyData
+            lock.unlock()
+            var full = Data(capacity: hdr.count + body.count)
+            full.append(hdr)
+            full.append(body)
+            finishConnection(conn, with: full)
+            return
+        }
+        if failed {
+            lock.unlock()
+            send502AndClose(conn)
+            return
+        }
+        if let hdr = headerData {
+            let existing = bodyData
+            waiters.append(conn)
+            lock.unlock()
+            var initial = Data(capacity: hdr.count + existing.count)
+            initial.append(hdr)
+            initial.append(existing)
+            conn.send(content: initial, completion: .contentProcessed { _ in })
+            return
+        }
+        waiters.append(conn)
+        lock.unlock()
+    }
+
+    func cancelPrefetchIfUnattached() {
+        lock.lock()
+        let shouldCancel = waiters.isEmpty && !isComplete
+        let task = shouldCancel ? activeTask : nil
+        if shouldCancel {
+            failed = true
+            activeTask = nil
+        }
+        lock.unlock()
+        if let task {
+            router.unregister(task.taskIdentifier)
+            task.cancel()
+        }
+    }
+
+    func handleResponse(_ response: URLResponse, task: URLSessionDataTask, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        lock.lock()
+        guard task === activeTask else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        let canFallback = currentCanFallback
+        let nextAttempt = currentAttemptIdx + 1
+        let strategy = currentStrategy
+        if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && canFallback {
+            didRetry = true
+            lock.unlock()
+            completionHandler(.cancel)
+            log("\(kind) HTTP \(http.statusCode) with \(strategy) -> retrying fallback")
+            start(attemptIdx: nextAttempt, netRetryCount: 0)
+            return
+        }
+        pendingResponse = http
+        lock.unlock()
+
+        if http.statusCode >= 200 && http.statusCode < 300 {
+            onSuccessStrategy(strategy)
+        } else if http.statusCode >= 400 {
+            log("\(kind) upstream HTTP \(http.statusCode)")
+        }
+        completionHandler(.allow)
+    }
+
+    func handleData(_ data: Data, task: URLSessionDataTask) {
+        lock.lock()
+        if task !== activeTask || didRetry || failed {
+            lock.unlock()
+            return
+        }
+
+        if headerData == nil, let http = pendingResponse {
+            if kind == "seg_ts" && sniffBuffer.count + data.count < 512 {
+                sniffBuffer.append(data)
+                lock.unlock()
+                return
+            }
+            var chunk = sniffBuffer
+            chunk.append(data)
+            sniffBuffer.removeAll(keepingCapacity: false)
+
+            let (cleanChunk, trimmed) = ProxyHeaderHelper.stripDisguisedTSPrefix(chunk: chunk, kind: kind, log: log)
+            let hdr = ProxyHeaderHelper.buildHTTPHeaders(http: http, kind: kind, firstChunk: cleanChunk, trimmedBytes: trimmed)
+            headerData = hdr
+            if bodyData.count + cleanChunk.count <= maxBufferedBytes {
+                bodyData.append(cleanChunk)
+            }
+            let currentWaiters = waiters
+            lock.unlock()
+
+            if !currentWaiters.isEmpty {
+                var initial = Data(capacity: hdr.count + cleanChunk.count)
+                initial.append(hdr)
+                initial.append(cleanChunk)
+                for conn in currentWaiters {
+                    conn.send(content: initial, completion: .contentProcessed { _ in })
+                }
+            }
+            return
+        }
+
+        if bodyData.count + data.count <= maxBufferedBytes {
+            bodyData.append(data)
+        }
+        let currentWaiters = waiters
+        lock.unlock()
+
+        for conn in currentWaiters {
+            conn.send(content: data, completion: .contentProcessed { _ in })
+        }
+    }
+
+    func handleCompletion(error: Error?, task: URLSessionTask) {
+        lock.lock()
+        if task !== activeTask || didRetry {
+            lock.unlock()
+            return
+        }
+
+        // Automatic 1-time retry on transient upstream network error if no bytes were sent to TV yet
+        if let err = error, headerData == nil, currentNetRetryCount < 1, (err as NSError).code != NSURLErrorCancelled {
+            let nextRetry = currentNetRetryCount + 1
+            let attempt = currentAttemptIdx
+            didRetry = true
+            lock.unlock()
+            log("\(kind) transient error (\(err.localizedDescription)) -> retrying")
+            start(attemptIdx: attempt, netRetryCount: nextRetry)
+            return
+        }
+
+        if error == nil, let http = pendingResponse {
+            if headerData == nil {
+                let buffered = sniffBuffer
+                sniffBuffer.removeAll(keepingCapacity: false)
+                let hdr = ProxyHeaderHelper.buildHTTPHeaders(http: http, kind: kind, firstChunk: buffered.isEmpty ? nil : buffered, trimmedBytes: 0)
+                headerData = hdr
+                if !buffered.isEmpty && buffered.count <= maxBufferedBytes {
+                    bodyData = buffered
+                }
+                let currentWaiters = waiters
+                waiters.removeAll()
+                let canCache = http.statusCode >= 200 && http.statusCode < 300 && bodyData.count <= maxBufferedBytes
+                isComplete = canCache
+                failed = !canCache
+                activeTask = nil
+                lock.unlock()
+
+                var full = Data(capacity: hdr.count + buffered.count)
+                full.append(hdr)
+                full.append(buffered)
+                for conn in currentWaiters {
+                    finishConnection(conn, with: full)
+                }
+                if canCache { onCacheCompleted() } else { onCacheFailed(self) }
+                return
+            }
+
+            let currentWaiters = waiters
+            waiters.removeAll()
+            let canCache = http.statusCode >= 200 && http.statusCode < 300 && bodyData.count <= maxBufferedBytes
+            isComplete = canCache
+            failed = !canCache
+            activeTask = nil
+            lock.unlock()
+
+            for conn in currentWaiters {
+                finishConnection(conn, with: nil)
+            }
+            if canCache { onCacheCompleted() } else { onCacheFailed(self) }
+        } else {
+            let hadHeaders = (headerData != nil)
+            let currentWaiters = waiters
+            waiters.removeAll()
+            failed = true
+            activeTask = nil
+            lock.unlock()
+
+            for conn in currentWaiters {
+                if hadHeaders {
+                    finishConnection(conn, with: nil)
+                } else {
+                    send502AndClose(conn)
+                }
+            }
+            onCacheFailed(self)
+        }
+    }
+
+    private func failAllWaiters() {
+        lock.lock()
+        let currentWaiters = waiters
+        waiters.removeAll()
+        failed = true
+        activeTask = nil
+        lock.unlock()
+        for conn in currentWaiters {
+            send502AndClose(conn)
+        }
+        onCacheFailed(self)
+    }
+
+    private func finishConnection(_ conn: NWConnection, with finalData: Data?) {
+        conn.send(content: finalData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [queue] _ in
+            queue.asyncAfter(deadline: .now() + 0.15) {
+                conn.cancel()
+            }
+        })
+    }
+
+    private func send502AndClose(_ conn: NWConnection) {
+        let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        finishConnection(conn, with: Data(errResp.utf8))
+    }
+}
+
+/// Direct pass-through streaming handler (for HEAD, Range/MP4 progressive streams) using the shared pooled URLSession.
+private final class StreamingRelayHandler: PooledTaskHandler {
+    let connection: NWConnection
+    let kind: String
+    let canRetryFallback: Bool
+    let queue: DispatchQueue
+    let onSuccessStrategy: () -> Void
+    let onRetryFallback: (Int) -> Void
+    let log: (String) -> Void
+
+    private var sentHeaders = false
+    private var didRetry = false
+    private var pendingResponse: HTTPURLResponse?
+    private var sniffBuffer = Data()
+
+    init(
+        connection: NWConnection,
+        kind: String,
+        canRetryFallback: Bool,
+        queue: DispatchQueue,
+        onSuccessStrategy: @escaping () -> Void,
+        onRetryFallback: @escaping (Int) -> Void,
+        log: @escaping (String) -> Void
+    ) {
+        self.connection = connection
+        self.kind = kind
+        self.canRetryFallback = canRetryFallback
+        self.queue = queue
+        self.onSuccessStrategy = onSuccessStrategy
+        self.onRetryFallback = onRetryFallback
+        self.log = log
+    }
+
+    func handleResponse(_ response: URLResponse, task: URLSessionDataTask, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            connection.cancel()
+            return
+        }
+        if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && canRetryFallback {
+            didRetry = true
+            completionHandler(.cancel)
+            onRetryFallback(http.statusCode)
+            return
+        }
+        if http.statusCode >= 200 && http.statusCode < 300 {
+            onSuccessStrategy()
+        } else if http.statusCode >= 400 {
+            log("\(kind) upstream HTTP \(http.statusCode)")
+        }
+        pendingResponse = http
+        if task.originalRequest?.httpMethod == "HEAD" {
+            sendHeaders(http: http, firstChunk: nil)
+        }
+        completionHandler(.allow)
+    }
+
+    func handleData(_ data: Data, task: URLSessionDataTask) {
+        guard !didRetry else { return }
+        if !sentHeaders, let http = pendingResponse {
+            if kind == "seg_ts" && sniffBuffer.count + data.count < 512 {
+                sniffBuffer.append(data)
+                return
+            }
+            var chunk = sniffBuffer
+            chunk.append(data)
+            sniffBuffer.removeAll(keepingCapacity: false)
+
+            let (cleanChunk, trimmed) = ProxyHeaderHelper.stripDisguisedTSPrefix(chunk: chunk, kind: kind, log: log)
+            sendHeaders(http: http, firstChunk: cleanChunk, trimmedBytes: trimmed)
+            connection.send(content: cleanChunk, completion: .contentProcessed { _ in })
+            return
+        }
+        connection.send(content: data, completion: .contentProcessed { _ in })
+    }
+
+    func handleCompletion(error: Error?, task: URLSessionTask) {
+        if didRetry { return }
+        let finishGracefully = { [weak self] in
+            guard let self else { return }
+            self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                guard let self else { return }
+                self.queue.asyncAfter(deadline: .now() + 0.15) {
+                    self.connection.cancel()
+                }
+            })
+        }
+
+        if !sentHeaders {
+            if let http = pendingResponse, error == nil {
+                let buffered = sniffBuffer
+                sniffBuffer.removeAll(keepingCapacity: false)
+                sendHeaders(http: http, firstChunk: buffered.isEmpty ? nil : buffered)
+                if !buffered.isEmpty {
+                    connection.send(content: buffered, completion: .contentProcessed { _ in })
+                }
+                finishGracefully()
+            } else {
+                let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(errResp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                    guard let self else { return }
+                    self.queue.asyncAfter(deadline: .now() + 0.15) {
+                        self.connection.cancel()
+                    }
+                })
+            }
+        } else {
+            finishGracefully()
+        }
+    }
+
+    private func sendHeaders(http: HTTPURLResponse, firstChunk: Data?, trimmedBytes: Int = 0) {
+        guard !sentHeaders else { return }
+        sentHeaders = true
+        let headerData = ProxyHeaderHelper.buildHTTPHeaders(http: http, kind: kind, firstChunk: firstChunk, trimmedBytes: trimmedBytes)
         connection.send(content: headerData, completion: .contentProcessed { _ in })
     }
 }
