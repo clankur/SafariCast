@@ -1,0 +1,142 @@
+import Foundation
+import Network
+
+enum RoutingMode: String, Codable, CaseIterable, Identifiable {
+    case auto
+    case proxy
+    case direct
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .proxy: return "Proxy"
+        case .direct: return "Direct"
+        }
+    }
+}
+
+struct SubtitleTrack: Codable, Identifiable, Hashable {
+    var id: String { url }
+    let url: String
+    let label: String
+    let language: String?
+}
+
+struct CastPayload: Codable, Hashable {
+    let url: String
+    let title: String?
+    let contentType: String?
+    let referer: String?
+    let userAgent: String?
+    let cookies: String?
+    let subtitles: [SubtitleTrack]?
+    let routing: RoutingMode?
+    let duration: Double?
+    let resolution: String?
+
+    var displayTitle: String {
+        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        return URL(string: url)?.lastPathComponent ?? "Web Video"
+    }
+
+    var hostDomain: String {
+        URL(string: url)?.host ?? ""
+    }
+
+    var inferredContentType: String {
+        if let ct = contentType, !ct.isEmpty { return ct }
+        let lower = url.lowercased()
+        if lower.contains(".m3u8") { return "application/x-mpegurl" }
+        if lower.contains(".mpd") { return "application/dash+xml" }
+        if lower.contains(".webm") { return "video/webm" }
+        if lower.contains(".mov") { return "video/quicktime" }
+        return "video/mp4"
+    }
+
+    var isHLS: Bool {
+        inferredContentType.lowercased().contains("mpegurl") || url.lowercased().contains(".m3u8")
+    }
+
+    var shouldUseProxyByDefault: Bool {
+        switch routing ?? .auto {
+        case .proxy:
+            return true
+        case .direct:
+            return false
+        case .auto:
+            // Auto-enable local proxy for HLS streams or whenever Referer/cookies are present
+            if isHLS { return true }
+            if let ref = referer, !ref.isEmpty { return true }
+            if let ck = cookies, !ck.isEmpty { return true }
+            return false
+        }
+    }
+
+    static func decodeBase64URL(_ encoded: String) -> CastPayload? {
+        var b64 = encoded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 {
+            b64 += String(repeating: "=", count: 4 - rem)
+        }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return try? JSONDecoder().decode(CastPayload.self, from: data)
+    }
+}
+
+struct CastDevice: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let model: String
+    let endpoint: NWEndpoint
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+
+    static func == (lhs: CastDevice, rhs: CastDevice) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.model == rhs.model
+    }
+}
+
+enum CastPlayerState: String {
+    case idle = "IDLE"
+    case buffering = "BUFFERING"
+    case playing = "PLAYING"
+    case paused = "PAUSED"
+    case loading = "LOADING"
+    case unknown = "UNKNOWN"
+
+    var displayLabel: String {
+        switch self {
+        case .idle: return "Idle"
+        case .buffering: return "Buffering"
+        case .playing: return "Playing"
+        case .paused: return "Paused"
+        case .loading: return "Loading"
+        case .unknown: return "Connected"
+        }
+    }
+}
+
+struct CastMediaStatus {
+    var mediaSessionId: Int = 0
+    var playerState: CastPlayerState = .idle
+    var currentTime: Double = 0
+    var duration: Double = 0
+    var volumeLevel: Double = 0.7
+    var isMuted: Bool = false
+    var activeTrackIds: [Int] = []
+    var idleReason: String?
+}
+
+struct CastHistoryItem: Codable, Identifiable, Hashable {
+    var id: String { payload.url }
+    let payload: CastPayload
+    let timestamp: Date
+}

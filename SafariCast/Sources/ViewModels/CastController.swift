@@ -1,0 +1,304 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+final class CastController: ObservableObject {
+    @Published var selectedDevice: CastDevice?
+    @Published var isConnected: Bool = false
+    @Published var currentPayload: CastPayload?
+    @Published var useLocalProxy: Bool = true
+    @Published var proxyAddressLabel: String = ""
+    @Published var mediaStatus = CastMediaStatus()
+    @Published var errorMessage: String?
+    @Published var statusBanner: String?
+    @Published var activeSubtitleTrackId: Int?
+    @Published var history: [CastHistoryItem] = []
+
+    let discovery = CastDiscovery()
+    private let client = CastClient()
+    private let proxy = LocalMediaProxy()
+    private let keepAlive = BackgroundKeepAlive()
+
+    private let lastDeviceKey = "SafariCast.lastDeviceId"
+    private let historyKey = "SafariCast.history"
+    private var pendingAutoCastAfterConnect = false
+    private var hasRetriedWithProxy = false
+
+    init() {
+        loadHistory()
+        wireCallbacks()
+        discovery.start()
+    }
+
+    private func wireCallbacks() {
+        client.onConnectionStateChange = { [weak self] connected, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isConnected = connected
+                if let error {
+                    self.errorMessage = "Cast connection error: \(error)"
+                }
+                if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
+                    self.pendingAutoCastAfterConnect = false
+                    self.castCurrentPayload(payload)
+                }
+            }
+        }
+
+        client.onMediaStatus = { [weak self] status in
+            Task { @MainActor in
+                guard let self else { return }
+                self.mediaStatus = status
+                if let firstTrack = status.activeTrackIds.first {
+                    self.activeSubtitleTrackId = firstTrack
+                } else {
+                    self.activeSubtitleTrackId = nil
+                }
+
+                if status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering {
+                    let title = self.currentPayload?.displayTitle ?? "SafariCast"
+                    let devName = self.selectedDevice?.name ?? "Chromecast"
+                    let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
+                    self.keepAlive.updateNowPlaying(
+                        title: title,
+                        subtitle: devName,
+                        duration: dur,
+                        currentTime: status.currentTime,
+                        isPlaying: status.playerState == .playing
+                    )
+                } else if status.playerState == .idle && status.idleReason == "FINISHED" {
+                    self.keepAlive.stop()
+                }
+            }
+        }
+
+        client.onLoadError = { [weak self] reason in
+            Task { @MainActor in
+                guard let self else { return }
+                // If direct casting failed, automatically retry once via Local Proxy!
+                if !self.useLocalProxy && !self.hasRetriedWithProxy, let payload = self.currentPayload {
+                    self.hasRetriedWithProxy = true
+                    self.useLocalProxy = true
+                    self.statusBanner = "Direct playback failed (\(reason)) — retrying via Local Proxy..."
+                    self.castCurrentPayload(payload)
+                } else {
+                    self.errorMessage = "TV failed to play stream (\(reason)). Try toggling Local Proxy or picking a fallback stream."
+                }
+            }
+        }
+
+        keepAlive.onPlay = { [weak self] in Task { @MainActor in self?.play() } }
+        keepAlive.onPause = { [weak self] in Task { @MainActor in self?.pause() } }
+        keepAlive.onTogglePlayPause = { [weak self] in Task { @MainActor in self?.togglePlayPause() } }
+        keepAlive.onSkipForward = { [weak self] sec in Task { @MainActor in self?.seekRelative(sec) } }
+        keepAlive.onSkipBackward = { [weak self] sec in Task { @MainActor in self?.seekRelative(-sec) } }
+        keepAlive.onSeek = { [weak self] pos in Task { @MainActor in self?.seek(to: pos) } }
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "safaricast" else { return }
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+
+        var payload: CastPayload?
+        if let p = comps.queryItems?.first(where: { $0.name == "p" })?.value {
+            payload = CastPayload.decodeBase64URL(p)
+        } else if let rawURL = comps.queryItems?.first(where: { $0.name == "url" })?.value {
+            payload = CastPayload(
+                url: rawURL,
+                title: comps.queryItems?.first(where: { $0.name == "title" })?.value,
+                contentType: nil,
+                referer: nil,
+                userAgent: nil,
+                cookies: nil,
+                subtitles: nil,
+                routing: .auto,
+                duration: nil,
+                resolution: nil
+            )
+        }
+
+        guard let payload else {
+            errorMessage = "Could not decode cast link from Safari."
+            return
+        }
+
+        startCasting(payload: payload)
+    }
+
+    func selectDevice(_ device: CastDevice) {
+        UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
+        selectedDevice = device
+        errorMessage = nil
+        statusBanner = "Connecting to \(device.name)..."
+        client.connect(to: device)
+    }
+
+    func autoSelectPreferredDeviceIfNeeded() {
+        guard selectedDevice == nil, !discovery.devices.isEmpty else { return }
+        let lastId = UserDefaults.standard.string(forKey: lastDeviceKey)
+        let match = discovery.devices.first(where: { $0.id == lastId }) ?? discovery.devices.first
+        if let match {
+            selectDevice(match)
+        }
+    }
+
+    func startCasting(payload: CastPayload, startTime: Double = 0) {
+        currentPayload = payload
+        useLocalProxy = payload.shouldUseProxyByDefault
+        hasRetriedWithProxy = false
+        errorMessage = nil
+        saveToHistory(payload)
+
+        if selectedDevice == nil {
+            autoSelectPreferredDeviceIfNeeded()
+        }
+
+        guard let device = selectedDevice else {
+            statusBanner = "Video ready — pick a Chromecast / Google TV above to start casting."
+            pendingAutoCastAfterConnect = true
+            return
+        }
+
+        if !isConnected {
+            pendingAutoCastAfterConnect = true
+            statusBanner = "Connecting to \(device.name)..."
+            client.connect(to: device)
+        } else {
+            castCurrentPayload(payload, startTime: startTime)
+        }
+    }
+
+    func toggleLocalProxy(_ enabled: Bool) {
+        useLocalProxy = enabled
+        guard let payload = currentPayload, isConnected else { return }
+        let resumeAt = mediaStatus.currentTime
+        castCurrentPayload(payload, startTime: resumeAt)
+    }
+
+    private func castCurrentPayload(_ payload: CastPayload, startTime: Double = 0) {
+        let finalURL: String
+        var resolvedSubs: [(id: Int, url: String, label: String, language: String)] = []
+
+        if useLocalProxy {
+            guard proxy.startIfNeeded(), let base = proxy.baseURLString else {
+                errorMessage = "Could not start local Wi-Fi proxy. Make sure Wi-Fi is connected."
+                return
+            }
+            proxyAddressLabel = base.replacingOccurrences(of: "http://", with: "")
+            let sid = proxy.registerSession(
+                referer: payload.referer,
+                userAgent: payload.userAgent,
+                cookies: payload.cookies
+            )
+            let forceExt: String? = payload.isHLS ? "m3u8" : nil
+            guard let proxied = proxy.proxiedURL(for: payload.url, sessionId: sid, forceExtension: forceExt) else {
+                errorMessage = "Failed to build local proxy URL."
+                return
+            }
+            finalURL = proxied
+
+            if let subs = payload.subtitles {
+                for (i, sub) in subs.enumerated() {
+                    if let pSub = proxy.proxiedURL(for: sub.url, sessionId: sid, forceExtension: "vtt") {
+                        resolvedSubs.append((id: i + 1, url: pSub, label: sub.label, language: sub.language ?? "en"))
+                    }
+                }
+            }
+        } else {
+            proxyAddressLabel = ""
+            finalURL = payload.url
+            if let subs = payload.subtitles {
+                for (i, sub) in subs.enumerated() {
+                    resolvedSubs.append((id: i + 1, url: sub.url, label: sub.label, language: sub.language ?? "en"))
+                }
+            }
+        }
+
+        statusBanner = nil
+        mediaStatus.playerState = .loading
+        client.loadMedia(
+            contentURL: finalURL,
+            contentType: payload.inferredContentType,
+            title: payload.displayTitle,
+            subtitles: resolvedSubs,
+            startTime: startTime
+        )
+
+        keepAlive.start(
+            title: payload.displayTitle,
+            subtitle: selectedDevice?.name ?? "Chromecast",
+            duration: payload.duration ?? 0,
+            currentTime: startTime,
+            isPlaying: true
+        )
+    }
+
+    func play() { client.play() }
+    func pause() { client.pause() }
+
+    func togglePlayPause() {
+        if mediaStatus.playerState == .playing {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    func seek(to seconds: Double) {
+        mediaStatus.currentTime = max(0, seconds)
+        client.seek(to: seconds)
+    }
+
+    func seekRelative(_ delta: Double) {
+        let target = max(0, mediaStatus.currentTime + delta)
+        seek(to: target)
+    }
+
+    func setVolume(_ level: Double) {
+        mediaStatus.volumeLevel = level
+        client.setVolume(level)
+    }
+
+    func toggleMute() {
+        let next = !mediaStatus.isMuted
+        mediaStatus.isMuted = next
+        client.setMuted(next)
+    }
+
+    func selectSubtitle(trackId: Int?) {
+        activeSubtitleTrackId = trackId
+        if let id = trackId {
+            client.setActiveSubtitles([id])
+        } else {
+            client.setActiveSubtitles([])
+        }
+    }
+
+    func stopCasting() {
+        client.stop()
+        keepAlive.stop()
+        mediaStatus.playerState = .idle
+        statusBanner = "Playback stopped."
+    }
+
+    func refreshDevices() {
+        discovery.start()
+    }
+
+    // MARK: - History
+
+    private func loadHistory() {
+        guard let data = UserDefaults.standard.data(forKey: historyKey),
+              let items = try? JSONDecoder().decode([CastHistoryItem].self, from: data) else { return }
+        history = items
+    }
+
+    private func saveToHistory(_ payload: CastPayload) {
+        history.removeAll { $0.payload.url == payload.url }
+        history.insert(CastHistoryItem(payload: payload, timestamp: Date()), at: 0)
+        if history.count > 12 { history = Array(history.prefix(12)) }
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: historyKey)
+        }
+    }
+}

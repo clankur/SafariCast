@@ -1,0 +1,515 @@
+import SwiftUI
+
+struct RootView: View {
+    @ObservedObject var controller: CastController
+    @ObservedObject var discovery: CastDiscovery
+
+    @State private var manualURLText: String = ""
+    @State private var isScrubbing: Bool = false
+    @State private var scrubPosition: Double = 0
+    @State private var showSubtitleSheet: Bool = false
+    @State private var showSetupSheet: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    devicePickerCard
+
+                    if let error = controller.errorMessage {
+                        bannerView(text: error, tint: .red, icon: "exclamationmark.triangle.fill")
+                    } else if let info = controller.statusBanner {
+                        bannerView(text: info, tint: .blue, icon: "info.circle.fill")
+                    }
+
+                    if let payload = controller.currentPayload {
+                        nowCastingCard(payload)
+                        proxyControlCard
+                        remoteControlCard(payload)
+                    } else {
+                        emptyCastCard
+                    }
+
+                    manualPasteCard
+
+                    if !controller.history.isEmpty {
+                        recentHistorySection
+                    }
+                }
+                .padding()
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("SafariCast")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showSetupSheet = true
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        controller.refreshDevices()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .sheet(isPresented: $showSetupSheet) {
+                SafariSetupSheet()
+            }
+            .sheet(isPresented: $showSubtitleSheet) {
+                SubtitlePickerSheet(controller: controller)
+            }
+            .onChange(of: discovery.devices) { _, _ in
+                controller.autoSelectPreferredDeviceIfNeeded()
+            }
+        }
+    }
+
+    // MARK: - Device Picker
+
+    private var devicePickerCard: some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(controller.isConnected ? Color.green : (discovery.devices.isEmpty ? Color.orange : Color.blue))
+                .frame(width: 10, height: 10)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(controller.selectedDevice?.name ?? (discovery.devices.isEmpty ? "Searching for Chromecasts…" : "Select a TV"))
+                    .font(.headline)
+                Text(controller.selectedDevice?.model ?? (discovery.statusMessage ?? "\(discovery.devices.count) Cast device(s) on Wi-Fi"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Menu {
+                if discovery.devices.isEmpty {
+                    Text("No Chromecasts found yet")
+                } else {
+                    ForEach(discovery.devices) { device in
+                        Button {
+                            controller.selectDevice(device)
+                        } label: {
+                            HStack {
+                                Text("\(device.name) (\(device.model))")
+                                if controller.selectedDevice?.id == device.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    controller.refreshDevices()
+                } label: {
+                    Label("Rescan Wi-Fi", systemImage: "arrow.clockwise")
+                }
+            } label: {
+                Label("Switch TV", systemImage: "tv.and.mediabox")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Now Casting Hero
+
+    private func nowCastingCard(_ payload: CastPayload) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("CASTING • \(controller.mediaStatus.playerState.displayLabel.uppercased())")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let res = payload.resolution, !res.isEmpty {
+                    Text(res)
+                        .font(.caption2.monospaced().weight(.bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                }
+                Text(payload.isHLS ? "HLS" : "MP4")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.secondary.opacity(0.16), in: Capsule())
+            }
+
+            Text(payload.displayTitle)
+                .font(.title3.weight(.bold))
+                .lineLimit(2)
+
+            Text(controller.useLocalProxy && !controller.proxyAddressLabel.isEmpty
+                 ? "\(payload.hostDomain) → \(controller.proxyAddressLabel)"
+                 : payload.hostDomain)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(
+                colors: [Color.blue.opacity(0.18), Color.indigo.opacity(0.10)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 16)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.blue.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Proxy Toggle Strip
+
+    private var proxyControlCard: some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(controller.useLocalProxy ? Color.green : Color.secondary)
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(controller.useLocalProxy ? "Local Proxy Active" : "Direct Stream Mode")
+                    .font(.subheadline.weight(.semibold))
+                Text(controller.useLocalProxy
+                     ? "Rewriting HLS & injecting Referer, Cookie + CORS"
+                     : "TV fetches media URL directly (no phone relay)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: Binding(
+                get: { controller.useLocalProxy },
+                set: { controller.toggleLocalProxy($0) }
+            ))
+            .labelsHidden()
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Playback Controls
+
+    private func remoteControlCard(_ payload: CastPayload) -> some View {
+        let duration = max(1, controller.mediaStatus.duration > 0 ? controller.mediaStatus.duration : (payload.duration ?? 0))
+        let displayTime = isScrubbing ? scrubPosition : controller.mediaStatus.currentTime
+
+        return VStack(spacing: 16) {
+            VStack(spacing: 6) {
+                Slider(
+                    value: Binding(
+                        get: { min(duration, max(0, displayTime)) },
+                        set: { scrubPosition = $0 }
+                    ),
+                    in: 0...duration,
+                    onEditingChanged: { editing in
+                        isScrubbing = editing
+                        if !editing {
+                            controller.seek(to: scrubPosition)
+                        }
+                    }
+                )
+                HStack {
+                    Text(Self.formatTime(displayTime))
+                    Spacer()
+                    Text(duration > 1 ? Self.formatTime(duration) : "--:--")
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 20) {
+                Button { controller.seekRelative(-15) } label: {
+                    Image(systemName: "gobackward.15")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 48, height: 48)
+                        .background(Color(.tertiarySystemGroupedBackground), in: Circle())
+                }
+
+                Button { controller.togglePlayPause() } label: {
+                    Image(systemName: controller.mediaStatus.playerState == .playing ? "pause.fill" : "play.fill")
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 64, height: 64)
+                        .background(Color.accentColor, in: Circle())
+                }
+
+                Button { controller.seekRelative(15) } label: {
+                    Image(systemName: "goforward.15")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 48, height: 48)
+                        .background(Color(.tertiarySystemGroupedBackground), in: Circle())
+                }
+
+                Button { controller.stopCasting() } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.headline)
+                        .foregroundStyle(.red)
+                        .frame(width: 48, height: 48)
+                        .background(Color.red.opacity(0.14), in: Circle())
+                }
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 10) {
+                Button { controller.toggleMute() } label: {
+                    Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { controller.mediaStatus.volumeLevel },
+                        set: { controller.setVolume($0) }
+                    ),
+                    in: 0...1
+                )
+                Text("\(Int(controller.mediaStatus.volumeLevel * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, alignment: .trailing)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    showSubtitleSheet = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Subtitles")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        let subCount = payload.subtitles?.count ?? 0
+                        Text(subCount == 0 ? "None detected" : (controller.activeSubtitleTrackId == nil ? "Off (\(subCount) avail)" : "On (.vtt)"))
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(11)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Background")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Lock Screen On")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(11)
+                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Empty / Setup / Manual Paste / History
+
+    private var emptyCastCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "play.tv.fill")
+                .font(.system(size: 38))
+                .foregroundStyle(Color.accentColor)
+            Text("Ready to Cast from Safari")
+                .font(.headline)
+            Text("Play any video in Safari, tap the SafariCast extension icon in the address bar, and tap Cast to TV. Ads and pop-unders are filtered automatically.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("How to Enable Safari Extension") {
+                showSetupSheet = true
+            }
+            .buttonStyle(.borderedProminent)
+            .padding(.top, 4)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var manualPasteCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Cast a Direct Video Link")
+                .font(.subheadline.weight(.semibold))
+            HStack(spacing: 8) {
+                TextField("https://.../playlist.m3u8 or .mp4", text: $manualURLText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(10)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+
+                Button("Cast") {
+                    let trimmed = manualURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    let payload = CastPayload(
+                        url: trimmed,
+                        title: URL(string: trimmed)?.lastPathComponent,
+                        contentType: nil,
+                        referer: nil,
+                        userAgent: nil,
+                        cookies: nil,
+                        subtitles: nil,
+                        routing: .auto,
+                        duration: nil,
+                        resolution: nil
+                    )
+                    controller.startCasting(payload: payload)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(manualURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var recentHistorySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Recent Casts")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 4)
+            ForEach(controller.history) { item in
+                Button {
+                    controller.startCasting(payload: item.payload)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.payload.displayTitle)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                            Text("\(item.payload.isHLS ? "HLS" : "MP4") • \(item.payload.hostDomain)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func bannerView(text: String, tint: Color, icon: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+            Spacer()
+        }
+        .padding(12)
+        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private static func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+struct SubtitlePickerSheet: View {
+    @ObservedObject var controller: CastController
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button {
+                    controller.selectSubtitle(trackId: nil)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text("Off")
+                        Spacer()
+                        if controller.activeSubtitleTrackId == nil {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                if let subs = controller.currentPayload?.subtitles {
+                    ForEach(Array(subs.enumerated()), id: \.offset) { idx, sub in
+                        let tid = idx + 1
+                        Button {
+                            controller.selectSubtitle(trackId: tid)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(sub.label)
+                                    if let lang = sub.language {
+                                        Text(lang).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if controller.activeSubtitleTrackId == tid {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Subtitles")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct SafariSetupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Enable SafariCast in Safari") {
+                    Label("1. Open iOS Settings → Apps → Safari → Extensions", systemImage: "gear")
+                    Label("2. Tap SafariCast and toggle Allow Extension ON", systemImage: "switch.2")
+                    Label("3. Under Permissions, set All Websites to Allow", systemImage: "globe")
+                    Label("4. In Safari, tap the extension icon on any video page to Cast & block ads", systemImage: "tv")
+                }
+                Section("Built-in Ad & Pop-up Shield") {
+                    Text("SafariCast includes uBlock Origin-style network rules, pop-under blocking, and clickjack overlay removal. You can toggle the Shield per site right inside the Safari extension popup.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Setup Guide")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}

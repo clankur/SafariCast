@@ -1,0 +1,579 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		064F24AED20F4349C001E3B4 /* images in Resources */ = {isa = PBXBuildFile; fileRef = 83F9D1772297BCD33BB0F3A7 /* images */; };
+		08856B66C66AA629E2514FCA /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34A67431C7C1A5F4AAAA15D1 /* RootView.swift */; };
+		17419699D9F7F929A5F975FA /* SafariWebExtensionHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAA38B90BE1B20E554134B1C /* SafariWebExtensionHandler.swift */; };
+		19A8149D7C83A292F368B6E2 /* rules in Resources */ = {isa = PBXBuildFile; fileRef = 28C3285E1C3441DBB9023B7B /* rules */; };
+		35AECDBD3FCD5D297645E9BE /* CastModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */; };
+		3A4AD89F57D267577AEEF4DC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A8CBE567C3D36AB1DF2F6C3D /* Assets.xcassets */; };
+		3F2ABCD23C14AB7D07278E7D /* CastClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B2826AA13FAA65E24F09428 /* CastClient.swift */; };
+		41019635885F98EBF4B8DC44 /* popup.js in Resources */ = {isa = PBXBuildFile; fileRef = D3AFA2F4A49FEF32193F84F8 /* popup.js */; };
+		558AA59A420CB0203D09C5A9 /* SafariCastExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 14CE082FAEBC1CA76DF5CB0A /* SafariCastExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		5B1E15318E7BB18811FEE18A /* detector_main.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E86EB0FEE747E47FAE03CA7 /* detector_main.js */; };
+		661E7BEE8E1A31FCDB71F551 /* BackgroundKeepAlive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E402B774F86A958E2D1591D /* BackgroundKeepAlive.swift */; };
+		6B42EB7D286C55D9E1C8D819 /* background.js in Resources */ = {isa = PBXBuildFile; fileRef = 627865BD59A24A49011C5971 /* background.js */; };
+		7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */; };
+		A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B693A398846ECF001C24152 /* SafariCastApp.swift */; };
+		B538FBB486E0A6C295C8BEE6 /* popup.css in Resources */ = {isa = PBXBuildFile; fileRef = 94767542F473745B25E34371 /* popup.css */; };
+		C91C615F7ECA77D5D9D92FE2 /* popup.html in Resources */ = {isa = PBXBuildFile; fileRef = 1266364C3F61D9B6D1D11C80 /* popup.html */; };
+		CF503F568662B69ED9AF2E5C /* CastDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23D89274AF678C5249F55D50 /* CastDiscovery.swift */; };
+		DC6714FD9C46B6CF35B87228 /* bridge.js in Resources */ = {isa = PBXBuildFile; fileRef = 14BD896186D4D52F47A6D774 /* bridge.js */; };
+		E0002A7A51B32B7910D46AFA /* CastController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE5DF87E15472D9C130ACB65 /* CastController.swift */; };
+		E3032037FCC86F93BA8AD8E3 /* manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = A525D1B60643428F26255903 /* manifest.json */; };
+		EB21A0F41ACD89DD5532C865 /* CastProtobuf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		83452EF6637C15E01655428F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A15C49CCF65502F3B4919FF1 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D3CD8F666AC62AE7BC88B08A;
+			remoteInfo = SafariCastExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C3D4890A2E5776F7D6E424CE /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				558AA59A420CB0203D09C5A9 /* SafariCastExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0B2826AA13FAA65E24F09428 /* CastClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastClient.swift; sourceTree = "<group>"; };
+		0E402B774F86A958E2D1591D /* BackgroundKeepAlive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundKeepAlive.swift; sourceTree = "<group>"; };
+		1266364C3F61D9B6D1D11C80 /* popup.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = popup.html; sourceTree = "<group>"; };
+		14BD896186D4D52F47A6D774 /* bridge.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = bridge.js; sourceTree = "<group>"; };
+		14CE082FAEBC1CA76DF5CB0A /* SafariCastExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = SafariCastExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		23D89274AF678C5249F55D50 /* CastDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastDiscovery.swift; sourceTree = "<group>"; };
+		28C3285E1C3441DBB9023B7B /* rules */ = {isa = PBXFileReference; lastKnownFileType = folder; name = rules; path = SafariCastExtension/Resources/rules; sourceTree = SOURCE_ROOT; };
+		34A67431C7C1A5F4AAAA15D1 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		3B693A398846ECF001C24152 /* SafariCastApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariCastApp.swift; sourceTree = "<group>"; };
+		627865BD59A24A49011C5971 /* background.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = background.js; sourceTree = "<group>"; };
+		77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastProtobuf.swift; sourceTree = "<group>"; };
+		7E86EB0FEE747E47FAE03CA7 /* detector_main.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = detector_main.js; sourceTree = "<group>"; };
+		83F9D1772297BCD33BB0F3A7 /* images */ = {isa = PBXFileReference; lastKnownFileType = folder; name = images; path = SafariCastExtension/Resources/images; sourceTree = SOURCE_ROOT; };
+		94767542F473745B25E34371 /* popup.css */ = {isa = PBXFileReference; lastKnownFileType = text.css; path = popup.css; sourceTree = "<group>"; };
+		A525D1B60643428F26255903 /* manifest.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = manifest.json; sourceTree = "<group>"; };
+		A8CBE567C3D36AB1DF2F6C3D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMediaProxy.swift; sourceTree = "<group>"; };
+		CAA38B90BE1B20E554134B1C /* SafariWebExtensionHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariWebExtensionHandler.swift; sourceTree = "<group>"; };
+		D3AFA2F4A49FEF32193F84F8 /* popup.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = popup.js; sourceTree = "<group>"; };
+		DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastModels.swift; sourceTree = "<group>"; };
+		DE5DF87E15472D9C130ACB65 /* CastController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastController.swift; sourceTree = "<group>"; };
+		EC30EB857C81C0B5FD2D9CB3 /* SafariCast.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SafariCast.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0974AEC98A22914DEEDFB1DC /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				627865BD59A24A49011C5971 /* background.js */,
+				14BD896186D4D52F47A6D774 /* bridge.js */,
+				7E86EB0FEE747E47FAE03CA7 /* detector_main.js */,
+				A525D1B60643428F26255903 /* manifest.json */,
+				94767542F473745B25E34371 /* popup.css */,
+				1266364C3F61D9B6D1D11C80 /* popup.html */,
+				D3AFA2F4A49FEF32193F84F8 /* popup.js */,
+			);
+			name = Resources;
+			path = SafariCastExtension/Resources;
+			sourceTree = "<group>";
+		};
+		10081D80B88853C797EB8B19 /* Proxy */ = {
+			isa = PBXGroup;
+			children = (
+				B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */,
+			);
+			path = Proxy;
+			sourceTree = "<group>";
+		};
+		45A51DCB9FCAA6AF88BE8606 = {
+			isa = PBXGroup;
+			children = (
+				83F9D1772297BCD33BB0F3A7 /* images */,
+				28C3285E1C3441DBB9023B7B /* rules */,
+				C6E13471C312B41A1C289C1B /* Resources */,
+				0974AEC98A22914DEEDFB1DC /* Resources */,
+				A2CC82919B6EB66177119C36 /* SafariCastExtension */,
+				E3E50804BE0F0F02657892F6 /* Sources */,
+				D65343B898AEA0332A59FCE1 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		4E2A3FA67BFFD4CD6494F075 /* Audio */ = {
+			isa = PBXGroup;
+			children = (
+				0E402B774F86A958E2D1591D /* BackgroundKeepAlive.swift */,
+			);
+			path = Audio;
+			sourceTree = "<group>";
+		};
+		9237287B0A64ACAB8D1B611D /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				34A67431C7C1A5F4AAAA15D1 /* RootView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		A07883AA34FA8A6C72C587AD /* ViewModels */ = {
+			isa = PBXGroup;
+			children = (
+				DE5DF87E15472D9C130ACB65 /* CastController.swift */,
+			);
+			path = ViewModels;
+			sourceTree = "<group>";
+		};
+		A2CC82919B6EB66177119C36 /* SafariCastExtension */ = {
+			isa = PBXGroup;
+			children = (
+				CAA38B90BE1B20E554134B1C /* SafariWebExtensionHandler.swift */,
+			);
+			path = SafariCastExtension;
+			sourceTree = "<group>";
+		};
+		C6E13471C312B41A1C289C1B /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				A8CBE567C3D36AB1DF2F6C3D /* Assets.xcassets */,
+			);
+			name = Resources;
+			path = SafariCast/Resources;
+			sourceTree = "<group>";
+		};
+		CD7736FA0A16018372B7C277 /* Cast */ = {
+			isa = PBXGroup;
+			children = (
+				0B2826AA13FAA65E24F09428 /* CastClient.swift */,
+				23D89274AF678C5249F55D50 /* CastDiscovery.swift */,
+				77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */,
+			);
+			path = Cast;
+			sourceTree = "<group>";
+		};
+		D65343B898AEA0332A59FCE1 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				EC30EB857C81C0B5FD2D9CB3 /* SafariCast.app */,
+				14CE082FAEBC1CA76DF5CB0A /* SafariCastExtension.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		E3E50804BE0F0F02657892F6 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				3B693A398846ECF001C24152 /* SafariCastApp.swift */,
+				4E2A3FA67BFFD4CD6494F075 /* Audio */,
+				CD7736FA0A16018372B7C277 /* Cast */,
+				F1E6291A35D7BD38DE10FCB3 /* Models */,
+				10081D80B88853C797EB8B19 /* Proxy */,
+				A07883AA34FA8A6C72C587AD /* ViewModels */,
+				9237287B0A64ACAB8D1B611D /* Views */,
+			);
+			name = Sources;
+			path = SafariCast/Sources;
+			sourceTree = "<group>";
+		};
+		F1E6291A35D7BD38DE10FCB3 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		D3CD8F666AC62AE7BC88B08A /* SafariCastExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F63ABAEB6E52378A17FCC26B /* Build configuration list for PBXNativeTarget "SafariCastExtension" */;
+			buildPhases = (
+				D33E8FCDF6084FB68DC5DE4A /* Sources */,
+				E7A04681623354F5EE157AD1 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SafariCastExtension;
+			packageProductDependencies = (
+			);
+			productName = SafariCastExtension;
+			productReference = 14CE082FAEBC1CA76DF5CB0A /* SafariCastExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		F65134A63F610A6B90A0FDA7 /* SafariCast */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7C810F93EDBEC3DA335F3FFA /* Build configuration list for PBXNativeTarget "SafariCast" */;
+			buildPhases = (
+				D95480EDC42ADC144C3C9EEF /* Sources */,
+				B225C7B3D3C6EA27D05F1E6F /* Resources */,
+				C3D4890A2E5776F7D6E424CE /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				15D9EDF67F88CA16FE66DE27 /* PBXTargetDependency */,
+			);
+			name = SafariCast;
+			packageProductDependencies = (
+			);
+			productName = SafariCast;
+			productReference = EC30EB857C81C0B5FD2D9CB3 /* SafariCast.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A15C49CCF65502F3B4919FF1 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					D3CD8F666AC62AE7BC88B08A = {
+						DevelopmentTeam = KT8HK5ATG9;
+						ProvisioningStyle = Automatic;
+					};
+					F65134A63F610A6B90A0FDA7 = {
+						DevelopmentTeam = KT8HK5ATG9;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = D1F077D8F6C160C1F325247F /* Build configuration list for PBXProject "SafariCast" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 45A51DCB9FCAA6AF88BE8606;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = D65343B898AEA0332A59FCE1 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				F65134A63F610A6B90A0FDA7 /* SafariCast */,
+				D3CD8F666AC62AE7BC88B08A /* SafariCastExtension */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B225C7B3D3C6EA27D05F1E6F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3A4AD89F57D267577AEEF4DC /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E7A04681623354F5EE157AD1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6B42EB7D286C55D9E1C8D819 /* background.js in Resources */,
+				DC6714FD9C46B6CF35B87228 /* bridge.js in Resources */,
+				5B1E15318E7BB18811FEE18A /* detector_main.js in Resources */,
+				064F24AED20F4349C001E3B4 /* images in Resources */,
+				E3032037FCC86F93BA8AD8E3 /* manifest.json in Resources */,
+				B538FBB486E0A6C295C8BEE6 /* popup.css in Resources */,
+				C91C615F7ECA77D5D9D92FE2 /* popup.html in Resources */,
+				41019635885F98EBF4B8DC44 /* popup.js in Resources */,
+				19A8149D7C83A292F368B6E2 /* rules in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		D33E8FCDF6084FB68DC5DE4A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				17419699D9F7F929A5F975FA /* SafariWebExtensionHandler.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D95480EDC42ADC144C3C9EEF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				661E7BEE8E1A31FCDB71F551 /* BackgroundKeepAlive.swift in Sources */,
+				3F2ABCD23C14AB7D07278E7D /* CastClient.swift in Sources */,
+				E0002A7A51B32B7910D46AFA /* CastController.swift in Sources */,
+				CF503F568662B69ED9AF2E5C /* CastDiscovery.swift in Sources */,
+				35AECDBD3FCD5D297645E9BE /* CastModels.swift in Sources */,
+				EB21A0F41ACD89DD5532C865 /* CastProtobuf.swift in Sources */,
+				7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */,
+				08856B66C66AA629E2514FCA /* RootView.swift in Sources */,
+				A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		15D9EDF67F88CA16FE66DE27 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D3CD8F666AC62AE7BC88B08A /* SafariCastExtension */;
+			targetProxy = 83452EF6637C15E01655428F /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		35503B6F5BEAA90B788AF3A4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SafariCast/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankur.safaricast;
+				PRODUCT_NAME = SafariCast;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		B64F003D801B1DF84BE5C402 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = KT8HK5ATG9;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		DF53C3890131480E5E3DC161 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = KT8HK5ATG9;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		E855D97955063F5BA992B942 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SafariCastExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankur.safaricast.extension;
+				PRODUCT_NAME = SafariCastExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		EF88C25993B84BB16B3F5D79 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SafariCastExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankur.safaricast.extension;
+				PRODUCT_NAME = SafariCastExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F17EE2BD7B6684171E001329 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SafariCast/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankur.safaricast;
+				PRODUCT_NAME = SafariCast;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		7C810F93EDBEC3DA335F3FFA /* Build configuration list for PBXNativeTarget "SafariCast" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F17EE2BD7B6684171E001329 /* Debug */,
+				35503B6F5BEAA90B788AF3A4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D1F077D8F6C160C1F325247F /* Build configuration list for PBXProject "SafariCast" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B64F003D801B1DF84BE5C402 /* Debug */,
+				DF53C3890131480E5E3DC161 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F63ABAEB6E52378A17FCC26B /* Build configuration list for PBXNativeTarget "SafariCastExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E855D97955063F5BA992B942 /* Debug */,
+				EF88C25993B84BB16B3F5D79 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A15C49CCF65502F3B4919FF1 /* Project object */;
+}
