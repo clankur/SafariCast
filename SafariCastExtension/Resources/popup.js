@@ -133,8 +133,12 @@ async function castStream(stream) {
 
   try {
     if (activeTabId != null) {
-      await browser.tabs.sendMessage(activeTabId, { type: "OPEN_SAFARICAST", url: deepLink });
-      showToast(selectedDeviceName ? `Casting to ${selectedDeviceName}…` : "Opening SafariCast…");
+      await browser.tabs.sendMessage(activeTabId, {
+        type: "OPEN_SAFARICAST",
+        url: deepLink,
+        delayMs: 300
+      });
+      window.close();
       return;
     }
   } catch (_) {}

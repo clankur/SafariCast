@@ -127,13 +127,21 @@
     } else if (msg.type === "RESCAN") {
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "RESCAN" } }));
     } else if (msg.type === "OPEN_SAFARICAST" && isTopFrame && typeof msg.url === "string" && msg.url.startsWith("safaricast://")) {
-      // Trigger custom URL scheme handoff from the active top-level Safari document
-      const a = document.createElement("a");
-      a.href = msg.url;
-      a.style.display = "none";
-      (document.body || document.documentElement).appendChild(a);
-      a.click();
-      setTimeout(() => a.remove(), 500);
+      // Wait briefly so the Safari extension sheet dismisses before triggering the iOS "Open in SafariCast?" dialog
+      const delay = typeof msg.delayMs === "number" ? msg.delayMs : 0;
+      const triggerOpen = () => {
+        const a = document.createElement("a");
+        a.href = msg.url;
+        a.style.display = "none";
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        setTimeout(() => a.remove(), 500);
+      };
+      if (delay > 0) {
+        setTimeout(triggerOpen, delay);
+      } else {
+        triggerOpen();
+      }
       return Promise.resolve({ opened: true });
     }
   });
