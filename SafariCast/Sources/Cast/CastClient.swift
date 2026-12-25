@@ -488,7 +488,8 @@ final class CastClient {
             } else if type == "LOAD_FAILED" || type == "INVALID_REQUEST" {
                 let reason = (json["reason"] as? String) ?? type
                 let code = json["detailedErrorCode"] as? Int
-                let fullReason = code != nil ? "\(reason) (code \(code!))" : reason
+                let rawSnippet = String(utf8.prefix(180))
+                let fullReason = code != nil ? "\(reason) (code \(code!)) — \(rawSnippet)" : "\(reason) — \(rawSnippet)"
                 DispatchQueue.main.async {
                     self.onLoadError?(fullReason)
                 }

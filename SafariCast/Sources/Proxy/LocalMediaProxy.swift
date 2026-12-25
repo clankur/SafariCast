@@ -221,7 +221,7 @@ final class LocalMediaProxy {
                 "Connection: close",
                 "", ""
             ].joined(separator: "\r\n")
-            conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            sendAndClose(conn: conn, data: Data(resp.utf8))
             return
         }
 
@@ -253,10 +253,35 @@ final class LocalMediaProxy {
 
         let rangeHeader = reqHeaders["range"]
 
-        if isPlaylist && method != "HEAD" {
-            proxyPlaylistWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
-        } else if isSubtitle && method != "HEAD" {
-            proxySubtitleWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
+        if isPlaylist {
+            if method == "HEAD" {
+                let resp = [
+                    "HTTP/1.1 200 OK",
+                    "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
+                    "Access-Control-Allow-Origin: *",
+                    "Access-Control-Allow-Headers: *",
+                    "Access-Control-Expose-Headers: *",
+                    "Connection: close",
+                    "", ""
+                ].joined(separator: "\r\n")
+                sendAndClose(conn: conn, data: Data(resp.utf8))
+            } else {
+                proxyPlaylistWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
+            }
+        } else if isSubtitle {
+            if method == "HEAD" {
+                let resp = [
+                    "HTTP/1.1 200 OK",
+                    "Content-Type: text/vtt; charset=utf-8",
+                    "Access-Control-Allow-Origin: *",
+                    "Access-Control-Allow-Headers: *",
+                    "Connection: close",
+                    "", ""
+                ].joined(separator: "\r\n")
+                sendAndClose(conn: conn, data: Data(resp.utf8))
+            } else {
+                proxySubtitleWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
+            }
         } else {
             let req = makeRequest(url: upstreamURL, method: method == "HEAD" ? "HEAD" : "GET", sessionId: sid, strategy: currentStrategy(for: sid), range: rangeHeader)
             streamBinary(request: req, kind: kind, conn: conn)
@@ -338,11 +363,25 @@ final class LocalMediaProxy {
                     return
                 }
 
+                if !text.contains("#EXTM3U") {
+                    let preview = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)
+                    if attemptIdx + 1 < order.count {
+                        self.log("m3u8 non-EXTM3U (\(preview)) -> retrying \(order[attemptIdx + 1])")
+                        self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn)
+                        return
+                    }
+                    self.log("m3u8 invalid body (\(data.count)B): \(preview)")
+                    self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Upstream did not return a valid M3U8 playlist")
+                    return
+                }
+
                 self.setWinningStrategy(strategy, for: sessionId)
                 let baseURL = http.url ?? url
                 let isMaster = text.contains("#EXT-X-STREAM-INF")
+                let segCount = text.components(separatedBy: "#EXTINF:").count - 1
+                let hasKey = text.contains("#EXT-X-KEY:")
                 let rewritten = self.rewriteM3U8(text, baseURL: baseURL, sessionId: sessionId)
-                self.log("Served \(isMaster ? "master" : "media") m3u8 (\(http.statusCode), \(strategy), \(rewritten.count)B)")
+                self.log("Served \(isMaster ? "master" : "media") m3u8 (\(http.statusCode), \(strategy), \(rewritten.count)B, segs=\(segCount), key=\(hasKey))")
 
                 let bodyData = Data(rewritten.utf8)
                 let headers = [
@@ -359,7 +398,7 @@ final class LocalMediaProxy {
 
                 var payload = Data(headers.utf8)
                 payload.append(bodyData)
-                conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+                self.sendAndClose(conn: conn, data: payload)
             } else {
                 self.log("m3u8 network error: \(error?.localizedDescription ?? "unknown")")
                 self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Upstream fetch error")
@@ -500,7 +539,7 @@ final class LocalMediaProxy {
                 ].joined(separator: "\r\n")
                 var payload = Data(headers.utf8)
                 payload.append(bodyData)
-                conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+                self.sendAndClose(conn: conn, data: payload)
             } else {
                 self.log("Subtitle network error: \(error?.localizedDescription ?? "unknown")")
                 self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle fetch error")
@@ -530,6 +569,15 @@ final class LocalMediaProxy {
         task.resume()
     }
 
+    private func sendAndClose(conn: NWConnection, data: Data) {
+        // Send with isComplete: true for a graceful TCP FIN instead of an abrupt TCP RST via immediate cancel()
+        conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            self?.queue.asyncAfter(deadline: .now() + 0.15) {
+                conn.cancel()
+            }
+        })
+    }
+
     private func sendSimple(conn: NWConnection, status: String, body: String) {
         let bodyData = Data(body.utf8)
         let resp = [
@@ -542,7 +590,7 @@ final class LocalMediaProxy {
         ].joined(separator: "\r\n")
         var data = Data(resp.utf8)
         data.append(bodyData)
-        conn.send(content: data, completion: .contentProcessed { _ in conn.cancel() })
+        sendAndClose(conn: conn, data: data)
     }
 
     // MARK: - Helpers

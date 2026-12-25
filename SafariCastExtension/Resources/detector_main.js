@@ -160,7 +160,7 @@
         const uriMatch = line.match(/URI="([^"]+)"/i);
         const nameMatch = line.match(/NAME="([^"]+)"/i);
         const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
-        if (uriMatch) {
+        if (uriMatch && !/\.m3u8(\?|$)/i.test(uriMatch[1])) {
           try {
             const subUrl = new URL(uriMatch[1], baseUrl).href;
             reportSubtitle(subUrl, nameMatch ? nameMatch[1] : "Subtitles", langMatch ? langMatch[1] : "en");
