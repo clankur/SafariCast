@@ -49,13 +49,13 @@ final class LocalMediaProxy {
         return URLSession(configuration: config, delegate: relayRouter, delegateQueue: nil)
     }()
 
-    // Bounded in-memory LRU cache & 3-segment lookahead prefetcher for HLS video/audio segments
+    // Bounded in-memory LRU cache & 5-segment lookahead prefetcher for HLS video/audio segments
     private let cacheLock = NSLock()
     private var segmentCache: [String: CachedSegmentRelay] = [:]
     private var cacheOrder: [String] = []
-    private let maxCacheBytes = 20 * 1024 * 1024
-    private let maxCacheEntries = 14
-    private let prefetchAheadCount = 3
+    private let maxCacheBytes = 25 * 1024 * 1024
+    private let maxCacheEntries = 18
+    private let prefetchAheadCount = 5
 
     deinit {
         clearSegmentCache()
@@ -979,12 +979,7 @@ final class LocalMediaProxy {
     }
 
     private func sendAndClose(conn: NWConnection, data: Data) {
-        // Send with isComplete: true for a graceful TCP FIN instead of an abrupt TCP RST via immediate cancel()
-        conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-            self?.queue.asyncAfter(deadline: .now() + 0.15) {
-                conn.cancel()
-            }
-        })
+        ProxyHeaderHelper.finishConnectionGracefully(conn, finalData: data, queue: queue)
     }
 
     private func sendSimple(conn: NWConnection, status: String, body: String) {
@@ -1210,7 +1205,8 @@ private enum ProxyHeaderHelper {
             "Accept-Ranges: bytes",
             "Connection: close"
         ]
-        if let clStr = http.value(forHTTPHeaderField: "Content-Length"), let cl = Int(clStr) {
+        let hasContentEncoding = http.value(forHTTPHeaderField: "Content-Encoding") != nil
+        if !hasContentEncoding, let clStr = http.value(forHTTPHeaderField: "Content-Length"), let cl = Int(clStr) {
             lines.append("Content-Length: \(max(0, cl - trimmedBytes))")
         }
         if let cr = http.value(forHTTPHeaderField: "Content-Range") {
@@ -1219,6 +1215,31 @@ private enum ProxyHeaderHelper {
         lines.append("")
         lines.append("")
         return Data(lines.joined(separator: "\r\n").utf8)
+    }
+
+    static func finishConnectionGracefully(_ conn: NWConnection, finalData: Data?, queue: DispatchQueue) {
+        conn.send(content: finalData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+            let lock = NSLock()
+            var closed = false
+            let closeOnce = {
+                lock.lock()
+                let shouldClose = !closed
+                closed = true
+                lock.unlock()
+                if shouldClose {
+                    conn.cancel()
+                }
+            }
+            // Wait until the TV finishes reading every byte in the kernel TCP send buffer and sends FIN (avoiding premature TCP RST!)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { _, _, isComplete, error in
+                if isComplete || error != nil {
+                    closeOnce()
+                }
+            }
+            queue.asyncAfter(deadline: .now() + 15.0) {
+                closeOnce()
+            }
+        })
     }
 
     static func stripDisguisedTSPrefix(chunk: Data, kind: String, log: (String) -> Void) -> (Data, Int) {
@@ -1389,12 +1410,24 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         let canFallback = currentCanFallback
         let nextAttempt = currentAttemptIdx + 1
         let strategy = currentStrategy
+        let netRetry = currentNetRetryCount
+        let attempt = currentAttemptIdx
         if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && canFallback {
             didRetry = true
             lock.unlock()
             completionHandler(.cancel)
             log("\(kind) HTTP \(http.statusCode) with \(strategy) -> retrying fallback")
             start(attemptIdx: nextAttempt, netRetryCount: 0)
+            return
+        }
+        if (http.statusCode == 429 || (http.statusCode >= 500 && http.statusCode <= 504)) && netRetry < 2 {
+            didRetry = true
+            lock.unlock()
+            completionHandler(.cancel)
+            log("\(kind) transient HTTP \(http.statusCode) -> retrying (\(netRetry + 1)/2)")
+            queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.start(attemptIdx: attempt, netRetryCount: netRetry + 1)
+            }
             return
         }
         pendingResponse = http
@@ -1546,11 +1579,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     }
 
     private func finishConnection(_ conn: NWConnection, with finalData: Data?) {
-        conn.send(content: finalData, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [queue] _ in
-            queue.asyncAfter(deadline: .now() + 0.15) {
-                conn.cancel()
-            }
-        })
+        ProxyHeaderHelper.finishConnectionGracefully(conn, finalData: finalData, queue: queue)
     }
 
     private func send502AndClose(_ conn: NWConnection) {
@@ -1637,36 +1666,18 @@ private final class StreamingRelayHandler: PooledTaskHandler {
 
     func handleCompletion(error: Error?, task: URLSessionTask) {
         if didRetry { return }
-        let finishGracefully = { [weak self] in
-            guard let self else { return }
-            self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                guard let self else { return }
-                self.queue.asyncAfter(deadline: .now() + 0.15) {
-                    self.connection.cancel()
-                }
-            })
-        }
-
         if !sentHeaders {
             if let http = pendingResponse, error == nil {
                 let buffered = sniffBuffer
                 sniffBuffer.removeAll(keepingCapacity: false)
                 sendHeaders(http: http, firstChunk: buffered.isEmpty ? nil : buffered)
-                if !buffered.isEmpty {
-                    connection.send(content: buffered, completion: .contentProcessed { _ in })
-                }
-                finishGracefully()
+                ProxyHeaderHelper.finishConnectionGracefully(connection, finalData: buffered.isEmpty ? nil : buffered, queue: queue)
             } else {
                 let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(errResp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                    guard let self else { return }
-                    self.queue.asyncAfter(deadline: .now() + 0.15) {
-                        self.connection.cancel()
-                    }
-                })
+                ProxyHeaderHelper.finishConnectionGracefully(connection, finalData: Data(errResp.utf8), queue: queue)
             }
         } else {
-            finishGracefully()
+            ProxyHeaderHelper.finishConnectionGracefully(connection, finalData: nil, queue: queue)
         }
     }
 
