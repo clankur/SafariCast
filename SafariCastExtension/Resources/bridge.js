@@ -127,23 +127,16 @@
     } else if (msg.type === "RESCAN") {
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "RESCAN" } }));
     } else if (msg.type === "OPEN_SAFARICAST" && isTopFrame && typeof msg.url === "string" && msg.url.startsWith("safaricast://")) {
-      const delay = typeof msg.delayMs === "number" ? msg.delayMs : 0;
-      const triggerOpen = () => {
-        try {
-          const a = document.createElement("a");
-          a.href = msg.url;
-          a.style.display = "none";
-          (document.body || document.documentElement).appendChild(a);
-          a.click();
-          setTimeout(() => a.remove(), 500);
-        } catch (_) {
-          window.location.href = msg.url;
-        }
-      };
-      if (delay > 0) {
-        setTimeout(triggerOpen, delay);
-      } else {
-        triggerOpen();
+      // Trigger synchronously (no setTimeout) so Safari preserves user activation for custom URL schemes
+      try {
+        const a = document.createElement("a");
+        a.href = msg.url;
+        a.style.display = "none";
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        setTimeout(() => a.remove(), 500);
+      } catch (_) {
+        window.location.href = msg.url;
       }
       return Promise.resolve({ opened: true });
     }

@@ -8,6 +8,8 @@ let selectedDeviceId = "";
 let selectedDeviceName = "";
 let lastCastStream = null;
 let isCastingBusy = false;
+let preparedHeroDeepLink = "";
+let preparedHeroKey = "";
 
 const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
 const CACHED_DEVICES_KEY = "safaricast_cached_tvs";
@@ -174,8 +176,7 @@ async function loadSavedTVState() {
   discoverTVs();
 }
 
-async function openInCompanionApp(stream, forcedRouting) {
-  showToast("Opening SafariCast…", 2500);
+async function buildDeepLink(stream, forcedRouting) {
   const payload = {
     url: stream.url,
     title: stream.title,
@@ -191,30 +192,64 @@ async function openInCompanionApp(stream, forcedRouting) {
     deviceName: selectedDeviceName || null,
     inlineManifest: stream.inlineManifest || null
   };
-
   const param = await encodePayloadParam(payload);
-  const deepLink = `safaricast://cast?${param}`;
+  return `safaricast://cast?${param}`;
+}
 
-  try {
-    if (activeTabId != null) {
-      await browser.tabs.sendMessage(activeTabId, {
-        type: "OPEN_SAFARICAST",
-        url: deepLink,
-        delayMs: 80
-      });
-      window.close();
-      return;
-    }
-  } catch (err) {
-    showToast("Reload this Safari tab once, or tap Copy and paste in SafariCast.", 4000);
+async function prebuildHeroDeepLink() {
+  const top = currentStreams && currentStreams[0];
+  if (!top) {
+    preparedHeroDeepLink = "";
+    preparedHeroKey = "";
     return;
   }
-
+  const forced = (routingMode === "proxy" || (top.inlineManifest && top.inlineManifest.length > 0)) ? "proxy" : routingMode;
+  const key = `${top.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(top.inlineManifest || "").length}`;
+  if (key === preparedHeroKey && preparedHeroDeepLink) return;
   try {
-    window.location.href = deepLink;
+    preparedHeroDeepLink = await buildDeepLink(top, forced);
+    preparedHeroKey = key;
   } catch (_) {
-    showToast("Tap Copy and paste inside SafariCast.", 3500);
+    preparedHeroDeepLink = "";
+    preparedHeroKey = "";
   }
+}
+
+async function openInCompanionApp(stream, forcedRouting) {
+  const isHero = currentStreams.length > 0 && currentStreams[0].url === stream.url;
+  const forced = forcedRouting || routingMode;
+  const key = `${stream.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}`;
+
+  let deepLink = (isHero && key === preparedHeroKey && preparedHeroDeepLink)
+    ? preparedHeroDeepLink
+    : "";
+
+  if (!deepLink) {
+    showToast("Preparing cast link…", 2000);
+    deepLink = await buildDeepLink(stream, forced);
+  }
+
+  if (activeTabId != null) {
+    try {
+      // Fire synchronously to top frame (no delay) and immediately close popup so Safari's "Open in SafariCast?" prompt is focused on top
+      const sendPromise = browser.tabs.sendMessage(activeTabId, {
+        type: "OPEN_SAFARICAST",
+        url: deepLink
+      });
+      // Give message dispatch a tick before closing the popup
+      sendPromise.then(() => {
+        window.close();
+      }).catch((err) => {
+        showToast(`Send failed (${err && err.message ? err.message : "reload tab"}). Tap Copy instead.`, 4000);
+      });
+      return;
+    } catch (err) {
+      showToast(`Error: ${err && err.message ? err.message : err}`, 4000);
+      return;
+    }
+  }
+
+  showToast("No active tab — tap Copy and paste inside SafariCast.", 3500);
 }
 
 async function castStream(stream) {
@@ -348,6 +383,7 @@ function renderStreams(data) {
   }
 
   updateCastButtonLabel();
+  prebuildHeroDeepLink();
   document.getElementById("heroCastBtn").onclick = () => castStream(top);
   document.getElementById("heroCopyBtn").onclick = async () => {
     try {
@@ -460,6 +496,7 @@ document.getElementById("tvSelect").addEventListener("change", async (e) => {
     selectedDeviceId = match.id;
     selectedDeviceName = match.name;
     updateCastButtonLabel();
+    prebuildHeroDeepLink();
     try {
       await browser.storage.local.set({ [DEVICE_STORAGE_KEY]: { id: match.id, name: match.name } });
     } catch (_) {}
@@ -474,6 +511,7 @@ document.querySelectorAll("#routeSeg .seg-btn").forEach((btn) => {
     btn.classList.add("active");
     routingMode = btn.dataset.mode;
     updateCastButtonLabel();
+    prebuildHeroDeepLink();
   });
 });
 
