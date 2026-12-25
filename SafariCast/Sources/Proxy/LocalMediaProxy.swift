@@ -53,7 +53,7 @@ final class LocalMediaProxy {
     private let cacheLock = NSLock()
     private var segmentCache: [String: CachedSegmentRelay] = [:]
     private var cacheOrder: [String] = []
-    private let maxCacheBytes = 25 * 1024 * 1024
+    private let maxCacheBytes = 32 * 1024 * 1024
     private let maxCacheEntries = 18
     private let prefetchAheadCount = 5
 
@@ -1308,7 +1308,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     private var failed = false
     private var didRetry = false
     private var waiters: [NWConnection] = []
-    private let maxBufferedBytes = 10 * 1024 * 1024
+    private let maxDeliverableBytes = 48 * 1024 * 1024
+    private let maxCacheableBytes = 16 * 1024 * 1024
 
     var hasFailed: Bool {
         lock.lock()
@@ -1460,7 +1461,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             lock.unlock()
             return
         }
-        if bodyData.count + data.count <= maxBufferedBytes {
+        if bodyData.count + data.count <= maxDeliverableBytes {
             bodyData.append(data)
         }
         lock.unlock()
@@ -1547,7 +1548,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
 
         let currentWaiters = waiters
         waiters.removeAll()
-        let canCache = http.statusCode >= 200 && http.statusCode < 300 && cleanBody.count <= maxBufferedBytes
+        let isOK = http.statusCode >= 200 && http.statusCode < 300
+        let canCache = isOK && cleanBody.count <= maxCacheableBytes
         isComplete = canCache
         failed = !canCache
         activeTask = nil
@@ -1559,6 +1561,11 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             for conn in currentWaiters {
                 finishConnection(conn, with: full)
             }
+        }
+        if !canCache {
+            // Free large (>12MB) segment immediately from RAM once enqueued to the TV
+            bodyData.removeAll(keepingCapacity: false)
+            headerData = nil
         }
         lock.unlock()
 

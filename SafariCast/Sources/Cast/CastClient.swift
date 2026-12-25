@@ -136,6 +136,9 @@ final class CastClient {
             let gen = self.connectionGeneration
             let performLoad = { [weak self] in
                 guard let self, self.connectionGeneration == gen, let tid = self.appTransportId else { return }
+                // Clear stale mediaSessionId so any seek tapped while loading queues cleanly for the new session
+                self.currentMediaSessionId = 0
+                self.pendingSeekTime = nil
                 var media: [String: Any] = [
                     "contentId": contentURL,
                     "contentType": contentType,
@@ -522,6 +525,12 @@ final class CastClient {
                 let code = (json["detailedErrorCode"] as? NSNumber)?.intValue
                 let rawSnippet = String(utf8.prefix(200))
                 let fullReason = code != nil ? "\(type): \(reason) (code \(code!)) — \(rawSnippet)" : "\(type): \(reason) — \(rawSnippet)"
+                if type == "INVALID_REQUEST" && reason == "INVALID_MEDIA_SESSION_ID" {
+                    self.currentMediaSessionId = 0
+                    self.requestMediaStatus()
+                    DispatchQueue.main.async { self.onLog?("[Cast] \(fullReason)") }
+                    return
+                }
                 DispatchQueue.main.async {
                     if type == "ERROR" {
                         self.onLog?("[Cast] \(fullReason)")
