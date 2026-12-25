@@ -37,6 +37,9 @@ targets:
     platform: iOS
     sources:
       - path: SafariCastExtension/SafariWebExtensionHandler.swift
+      - path: SafariCast/Sources/Models/CastModels.swift
+      - path: SafariCast/Sources/Cast/CastProtobuf.swift
+      - path: SafariCast/Sources/Cast/CastClient.swift
       - path: SafariCastExtension/Resources
         excludes:
           - "images/**"

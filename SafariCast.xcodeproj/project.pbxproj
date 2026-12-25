@@ -20,14 +20,17 @@
 		661E7BEE8E1A31FCDB71F551 /* BackgroundKeepAlive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E402B774F86A958E2D1591D /* BackgroundKeepAlive.swift */; };
 		6B42EB7D286C55D9E1C8D819 /* background.js in Resources */ = {isa = PBXBuildFile; fileRef = 627865BD59A24A49011C5971 /* background.js */; };
 		7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */; };
+		A0C8AEA75F7277F0A089CE57 /* CastProtobuf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */; };
 		A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B693A398846ECF001C24152 /* SafariCastApp.swift */; };
 		B538FBB486E0A6C295C8BEE6 /* popup.css in Resources */ = {isa = PBXBuildFile; fileRef = 94767542F473745B25E34371 /* popup.css */; };
 		C91C615F7ECA77D5D9D92FE2 /* popup.html in Resources */ = {isa = PBXBuildFile; fileRef = 1266364C3F61D9B6D1D11C80 /* popup.html */; };
+		C91F39D9E19151E5A585EC9E /* CastClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B2826AA13FAA65E24F09428 /* CastClient.swift */; };
 		CF503F568662B69ED9AF2E5C /* CastDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23D89274AF678C5249F55D50 /* CastDiscovery.swift */; };
 		DC6714FD9C46B6CF35B87228 /* bridge.js in Resources */ = {isa = PBXBuildFile; fileRef = 14BD896186D4D52F47A6D774 /* bridge.js */; };
 		E0002A7A51B32B7910D46AFA /* CastController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE5DF87E15472D9C130ACB65 /* CastController.swift */; };
 		E3032037FCC86F93BA8AD8E3 /* manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = A525D1B60643428F26255903 /* manifest.json */; };
 		EB21A0F41ACD89DD5532C865 /* CastProtobuf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */; };
+		FF9E6B46CE8D23EF6F89F1EC /* CastModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -311,6 +314,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C91F39D9E19151E5A585EC9E /* CastClient.swift in Sources */,
+				FF9E6B46CE8D23EF6F89F1EC /* CastModels.swift in Sources */,
+				A0C8AEA75F7277F0A089CE57 /* CastProtobuf.swift in Sources */,
 				17419699D9F7F929A5F975FA /* SafariWebExtensionHandler.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -6,6 +6,8 @@ let currentSubtitles = [];
 let discoveredDevices = [];
 let selectedDeviceId = "";
 let selectedDeviceName = "";
+let lastCastStream = null;
+let isCastingBusy = false;
 
 const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
 const CACHED_DEVICES_KEY = "safaricast_cached_tvs";
@@ -26,17 +28,33 @@ function base64URLEncodeUTF8(str) {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function showToast(msg) {
+function showToast(msg, durationMs = 2600) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.remove("hidden");
-  setTimeout(() => el.classList.add("hidden"), 2200);
+  clearTimeout(el.__t);
+  el.__t = setTimeout(() => el.classList.add("hidden"), durationMs);
 }
 
 function updateCastButtonLabel() {
   const btn = document.getElementById("heroCastBtn");
-  if (!btn) return;
-  btn.textContent = selectedDeviceName ? `Cast to ${selectedDeviceName}` : "Cast to TV";
+  if (!btn || isCastingBusy) return;
+  const suffix = routingMode === "proxy" ? " (Proxy)" : "";
+  btn.textContent = selectedDeviceName ? `Cast to ${selectedDeviceName}${suffix}` : `Cast to TV${suffix}`;
+}
+
+function renderInlineRemote(active) {
+  const panel = document.getElementById("inlineRemote");
+  if (!active || !active.playerState || active.playerState === "IDLE") {
+    panel.classList.add("hidden");
+    return;
+  }
+  panel.classList.remove("hidden");
+  const isPlaying = active.playerState === "PLAYING";
+  document.getElementById("remoteKicker").textContent =
+    `CASTING DIRECT • ${active.deviceName || selectedDeviceName || "TV"} (${active.playerState})`;
+  document.getElementById("remoteTitle").textContent = active.title || "Web Video";
+  document.getElementById("remPlayPause").textContent = isPlaying ? "❚❚" : "▶";
 }
 
 function renderDevicePicker(scanning = false) {
@@ -58,7 +76,6 @@ function renderDevicePicker(scanning = false) {
 
   dot.className = "tv-dot ready";
 
-  // Ensure a valid device is selected
   const hasMatch = discoveredDevices.some((d) => d.id === selectedDeviceId);
   if (!hasMatch) {
     selectedDeviceId = discoveredDevices[0].id;
@@ -91,9 +108,10 @@ async function discoverTVs() {
     } else if (resp && resp.error && !discoveredDevices.length) {
       showToast("Open SafariCast once to allow Local Network");
     }
-  } catch (_) {
-    // Keep any cached devices if native scan fails
-  }
+    if (resp && resp.activeCast) {
+      renderInlineRemote(resp.activeCast);
+    }
+  } catch (_) {}
   renderDevicePicker(false);
 }
 
@@ -112,7 +130,7 @@ async function loadSavedTVState() {
   discoverTVs();
 }
 
-async function castStream(stream) {
+async function openInCompanionApp(stream, forcedRouting) {
   const payload = {
     url: stream.url,
     title: stream.title,
@@ -121,7 +139,7 @@ async function castStream(stream) {
     userAgent: stream.userAgent,
     cookies: stream.cookies,
     subtitles: currentSubtitles.slice(0, 12),
-    routing: routingMode,
+    routing: forcedRouting || routingMode,
     duration: stream.duration || null,
     resolution: stream.resolution || null,
     deviceId: selectedDeviceId || null,
@@ -148,6 +166,87 @@ async function castStream(stream) {
   } catch (_) {
     showToast("Copy URL and paste inside SafariCast.");
   }
+}
+
+async function castStream(stream) {
+  lastCastStream = stream;
+
+  // Explicit Proxy mode -> go straight to companion app so local HTTP proxy stays alive
+  if (routingMode === "proxy") {
+    await openInCompanionApp(stream, "proxy");
+    return;
+  }
+
+  // Hybrid Auto & Direct modes -> try Direct Cast inside the Safari extension first (never leave Safari!)
+  // Note: If external subtitles exist, direct Chromecast playback often fails CORS on subtitles unless proxied;
+  // still attempt direct cast in Direct mode, or in Auto mode when no cookies/strict proxy signals require app proxy.
+  const btn = document.getElementById("heroCastBtn");
+  isCastingBusy = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = `Casting to ${selectedDeviceName || "TV"}…`;
+  }
+  showToast("Trying Direct Cast inside Safari…", 4000);
+
+  try {
+    const resp = await browser.runtime.sendNativeMessage("com.ankur.safaricast", {
+      action: "direct_cast",
+      deviceId: selectedDeviceId || "",
+      deviceName: selectedDeviceName || "",
+      url: stream.url,
+      contentType: stream.contentType || "",
+      title: stream.title || "Web Video",
+      subtitles: currentSubtitles.slice(0, 12)
+    });
+
+    isCastingBusy = false;
+    if (btn) btn.disabled = false;
+    updateCastButtonLabel();
+
+    if (resp && resp.ok) {
+      renderInlineRemote({
+        deviceName: resp.deviceName || selectedDeviceName,
+        title: resp.title || stream.title,
+        playerState: resp.status || "PLAYING"
+      });
+      showToast(`Playing directly on ${resp.deviceName || selectedDeviceName || "TV"}!`, 3000);
+      return;
+    }
+
+    // Direct cast failed! In Auto mode, seamlessly hand off to SafariCast app in Proxy mode!
+    if (routingMode === "auto") {
+      showToast("Direct blocked by CDN — switching to Proxy app…", 2000);
+      await openInCompanionApp(stream, "proxy");
+      return;
+    }
+
+    // In explicit Direct mode, stay in Safari and report reason
+    showToast(`Direct failed (${(resp && resp.reason) || "blocked"}). Switch to Proxy or Auto.`, 4000);
+  } catch (err) {
+    isCastingBusy = false;
+    if (btn) btn.disabled = false;
+    updateCastButtonLabel();
+    if (routingMode === "auto") {
+      await openInCompanionApp(stream, "proxy");
+    } else {
+      showToast("Direct cast unavailable — try Proxy mode.");
+    }
+  }
+}
+
+async function sendMediaControl(command) {
+  try {
+    const resp = await browser.runtime.sendNativeMessage("com.ankur.safaricast", {
+      action: "media_control",
+      command
+    });
+    if (command === "stop") {
+      renderInlineRemote(null);
+      showToast("Playback stopped");
+    } else if (resp && resp.activeCast) {
+      renderInlineRemote(resp.activeCast);
+    }
+  } catch (_) {}
 }
 
 function renderStreams(data) {
@@ -303,6 +402,7 @@ document.querySelectorAll("#routeSeg .seg-btn").forEach((btn) => {
     document.querySelectorAll("#routeSeg .seg-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     routingMode = btn.dataset.mode;
+    updateCastButtonLabel();
   });
 });
 
@@ -325,6 +425,15 @@ document.getElementById("shieldBtn").addEventListener("click", async () => {
 
 document.getElementById("rescanBtn").addEventListener("click", triggerRescan);
 document.getElementById("emptyRescanBtn").addEventListener("click", triggerRescan);
+
+document.getElementById("remBack15").addEventListener("click", () => sendMediaControl("back15"));
+document.getElementById("remPlayPause").addEventListener("click", () => sendMediaControl("toggle"));
+document.getElementById("remFwd15").addEventListener("click", () => sendMediaControl("fwd15"));
+document.getElementById("remStop").addEventListener("click", () => sendMediaControl("stop"));
+document.getElementById("openAppBtn").addEventListener("click", () => {
+  const target = lastCastStream || currentStreams[0];
+  if (target) openInCompanionApp(target, routingMode);
+});
 
 loadSavedTVState();
 loadPopup();

@@ -171,6 +171,72 @@ body {
   flex-shrink: 0;
 }
 
+.inline-remote {
+  border: 1px solid rgba(34, 197, 94, 0.35);
+  background: rgba(34, 197, 94, 0.10);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.remote-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.remote-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.remote-kicker {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--success);
+}
+
+.remote-title {
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.remote-controls {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr 1fr 0.9fr;
+  gap: 6px;
+}
+
+.r-btn {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  border-radius: 9px;
+  padding: 7px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.r-btn.primary {
+  border: none;
+  background: var(--primary);
+  color: var(--primary-fg);
+}
+
+.r-btn.danger {
+  border-color: transparent;
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+
 .empty-card {
   border: 1px solid var(--border);
   background: var(--card);
