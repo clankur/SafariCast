@@ -9,6 +9,7 @@ struct RootView: View {
     @State private var scrubPosition: Double = 0
     @State private var showSubtitleSheet: Bool = false
     @State private var showSetupSheet: Bool = false
+    @State private var copiedLogs: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -54,16 +55,51 @@ struct RootView: View {
                     }
 
                     if !controller.debugLogs.isEmpty {
-                        DisclosureGroup("Diagnostics (\(controller.debugLogs.count))") {
-                            VStack(alignment: .leading, spacing: 4) {
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Button {
+                                        var lines: [String] = []
+                                        if let p = controller.currentPayload {
+                                            lines.append("URL: \(p.url)")
+                                            if let r = p.referer, !r.isEmpty { lines.append("Referer: \(r)") }
+                                            lines.append("InlineM3U8: \(p.inlineManifest?.count ?? 0)B, Subs: \(p.subtitles?.count ?? 0)")
+                                        }
+                                        lines.append(contentsOf: controller.debugLogs)
+                                        UIPasteboard.general.string = lines.joined(separator: "\n")
+                                        copiedLogs = true
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                            copiedLogs = false
+                                        }
+                                    } label: {
+                                        Label(copiedLogs ? "Copied!" : "Copy Logs", systemImage: copiedLogs ? "checkmark" : "doc.on.doc")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Spacer()
+
+                                    Button("Clear") {
+                                        controller.debugLogs.removeAll()
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                }
+                                .padding(.top, 4)
+
                                 ForEach(Array(controller.debugLogs.enumerated()), id: \.offset) { _, line in
                                     Text(line)
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
-                            .padding(.top, 6)
+                            .padding(.top, 4)
+                        } label: {
+                            Text("Diagnostics (\(controller.debugLogs.count))")
+                                .font(.subheadline.weight(.semibold))
                         }
                         .padding(14)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))

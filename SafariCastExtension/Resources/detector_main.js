@@ -10,6 +10,8 @@
   const origVideoSrcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
   const origCreateObjectURL = URL.createObjectURL ? URL.createObjectURL.bind(URL) : null;
   const origTextDecode = typeof TextDecoder !== "undefined" ? TextDecoder.prototype.decode : null;
+  const origAtob = window.atob ? window.atob.bind(window) : null;
+  const origDecodeURIComponent = window.decodeURIComponent;
 
   let lastEncryptedManifestUrl = "";
   const seenDecryptedHashes = new Set();
@@ -266,7 +268,26 @@
     }
   }
 
+  function maybeDecodeDataURI(raw) {
+    if (!raw || typeof raw !== "string" || !raw.startsWith("data:")) return false;
+    const commaIdx = raw.indexOf(",");
+    if (commaIdx === -1) return false;
+    const header = raw.slice(5, commaIdx).toLowerCase();
+    const body = raw.slice(commaIdx + 1);
+    try {
+      const decoded = header.includes(";base64")
+        ? (origAtob ? origAtob(body) : atob(body))
+        : origDecodeURIComponent(body);
+      if (decoded && decoded.indexOf("#EXTM3U") !== -1) {
+        handleDecryptedManifest(decoded);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function reportCandidate(rawUrl, meta = {}) {
+    if (maybeDecodeDataURI(rawUrl)) return;
     const url = toAbsURL(rawUrl);
     if (!url) return;
     if (SEGMENT_EXT_RE.test(url)) return;
@@ -353,6 +374,30 @@
     } catch (_) {}
   }
 
+  if (origAtob) {
+    try {
+      window.atob = function (s) {
+        const out = origAtob(s);
+        if (typeof out === "string" && out.length >= 20 && out.length <= 90000 && out.indexOf("#EXTM3U") !== -1) {
+          handleDecryptedManifest(out);
+        }
+        return out;
+      };
+    } catch (_) {}
+  }
+
+  if (origDecodeURIComponent) {
+    try {
+      window.decodeURIComponent = function (s) {
+        const out = origDecodeURIComponent(s);
+        if (typeof out === "string" && out.length >= 20 && out.length <= 90000 && out.indexOf("#EXTM3U") !== -1) {
+          handleDecryptedManifest(out);
+        }
+        return out;
+      };
+    } catch (_) {}
+  }
+
   if (origCreateObjectURL) {
     try {
       URL.createObjectURL = function (obj) {
@@ -407,16 +452,34 @@
             }).catch(() => {});
           } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
             reportCandidate(finalUrl, { contentType: ct, source: "fetch" });
-          } else if (ct.toLowerCase().includes("json") || ct.toLowerCase().includes("text/plain")) {
-            resp.clone().text().then((text) => {
-              if (!text) return;
-              const trimmed = text.trimStart();
-              if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
-                reportSubtitle(finalUrl, "", "");
-              } else {
-                extractSubtitlesFromJSON(text, finalUrl);
-              }
-            }).catch(() => {});
+          } else if (
+            !SEGMENT_EXT_RE.test(finalUrl) &&
+            (ct.toLowerCase().includes("json") ||
+              ct.toLowerCase().includes("text/plain") ||
+              ct.toLowerCase().includes("octet-stream") ||
+              ct === "")
+          ) {
+            const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
+            if (!cl || cl <= 300000) {
+              resp.clone().text().then((text) => {
+                if (!text || text.length > 300000) return;
+                const trimmed = text.trimStart();
+                if (trimmed.startsWith("#EXTM3U")) {
+                  const parsed = parseM3U8(text, finalUrl);
+                  if (parsed) {
+                    reportCandidate(finalUrl, {
+                      contentType: "application/x-mpegurl",
+                      source: "fetch_sniff",
+                      ...parsed
+                    });
+                  }
+                } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+                  reportSubtitle(finalUrl, "", "");
+                } else {
+                  extractSubtitlesFromJSON(text, finalUrl);
+                }
+              }).catch(() => {});
+            }
           }
         } catch (_) {}
       }).catch(() => {});
@@ -456,7 +519,16 @@
           reportCandidate(finalUrl, { contentType: ct, source: "xhr" });
         } else if (typeof this.responseText === "string" && this.responseText.length > 0 && this.responseText.length < 300000) {
           const trimmed = this.responseText.trimStart();
-          if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+          if (trimmed.startsWith("#EXTM3U")) {
+            const parsed = parseM3U8(this.responseText, finalUrl);
+            if (parsed) {
+              reportCandidate(finalUrl, {
+                contentType: "application/x-mpegurl",
+                source: "xhr_sniff",
+                ...parsed
+              });
+            }
+          } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
             reportSubtitle(finalUrl, "", "");
           } else if (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
             extractSubtitlesFromJSON(this.responseText, finalUrl);
