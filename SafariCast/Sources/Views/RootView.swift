@@ -52,6 +52,22 @@ struct RootView: View {
                     if !controller.history.isEmpty {
                         recentHistorySection
                     }
+
+                    if !controller.debugLogs.isEmpty {
+                        DisclosureGroup("Diagnostics (\(controller.debugLogs.count))") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(controller.debugLogs.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                    }
                 }
                 .padding()
                 .frame(maxWidth: 680)

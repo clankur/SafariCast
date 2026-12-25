@@ -13,6 +13,7 @@ final class CastController: ObservableObject {
     @Published var statusBanner: String?
     @Published var activeSubtitleTrackId: Int?
     @Published var history: [CastHistoryItem] = []
+    @Published var debugLogs: [String] = []
 
     let discovery = CastDiscovery()
     private let client = CastClient()
@@ -32,11 +33,22 @@ final class CastController: ObservableObject {
         discovery.start()
     }
 
+    private func appendLog(_ line: String) {
+        let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        debugLogs.insert("\(ts) \(line)", at: 0)
+        if debugLogs.count > 25 { debugLogs = Array(debugLogs.prefix(25)) }
+    }
+
     private func wireCallbacks() {
+        proxy.onLog = { [weak self] msg in
+            Task { @MainActor in self?.appendLog(msg) }
+        }
+
         client.onConnectionStateChange = { [weak self] connected, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.isConnected = connected
+                self.appendLog("[Cast] \(connected ? "Connected" : "Disconnected")\(error.map { " (\($0))" } ?? "")")
                 if let error {
                     self.errorMessage = "Cast connection error: \(error)"
                 }
@@ -77,6 +89,7 @@ final class CastController: ObservableObject {
         client.onLoadError = { [weak self] reason in
             Task { @MainActor in
                 guard let self else { return }
+                self.appendLog("[Cast] ERROR: \(reason)")
                 // If direct casting failed, automatically retry once via Local Proxy!
                 if !self.useLocalProxy && !self.hasRetriedWithProxy, let payload = self.currentPayload {
                     self.hasRetriedWithProxy = true

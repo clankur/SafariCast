@@ -3,27 +3,46 @@ import Network
 import Darwin
 
 /// Lightweight local HTTP/1.1 reverse proxy on the device's Wi-Fi LAN IP.
-/// Rewrites HLS (.m3u8) playlists & keys, converts .srt -> .vtt, injects Referer/Origin/Cookie/User-Agent,
-/// adds permissive CORS headers, and streams binary media chunks without buffering full files in RAM.
+/// - Rewrites HLS (.m3u8) master & media playlists (even when child playlists or segments use disguised extensions like .jpg/.html or no extension)
+/// - Rewrites #EXT-X-KEY, #EXT-X-MAP, and #EXT-X-MEDIA URIs
+/// - Auto-retries upstream 403/401 with fallback Referer/Origin header strategies and remembers the winning strategy per session
+/// - Forces proper video/mp2t or video/iso.segment MIME types on disguised/encrypted HLS segments
+/// - Converts .srt -> .vtt on the fly and injects permissive CORS headers
 final class LocalMediaProxy {
-    struct SessionHeaders {
+    enum HeaderStrategy: Int, CaseIterable {
+        case full = 0            // Referer + Origin + Cookie + UA
+        case noOrigin = 1        // Referer + Cookie + UA
+        case refererOnly = 2     // Referer + UA
+        case bareUA = 3          // UA only
+    }
+
+    struct SessionConfig {
         let referer: String?
         let origin: String?
         let userAgent: String?
         let cookies: String?
+        var winningStrategy: HeaderStrategy = .full
     }
 
     private let queue = DispatchQueue(label: "com.ankur.safaricast.proxy", attributes: .concurrent)
     private let stateLock = NSLock()
     private var listener: NWListener?
-    private var sessions: [String: SessionHeaders] = [:]
+    private var sessions: [String: SessionConfig] = [:]
 
     private(set) var port: UInt16 = 0
     private(set) var lanIP: String?
 
+    var onLog: ((String) -> Void)?
+
     var baseURLString: String? {
         guard let ip = lanIP, port > 0 else { return nil }
         return "http://\(ip):\(port)"
+    }
+
+    private func log(_ msg: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onLog?("[Proxy] \(msg)")
+        }
     }
 
     func startIfNeeded() -> Bool {
@@ -36,7 +55,10 @@ final class LocalMediaProxy {
         stateLock.unlock()
 
         stop()
-        guard let ip = Self.currentWiFiIPv4() else { return false }
+        guard let ip = Self.currentWiFiIPv4() else {
+            log("No Wi-Fi IPv4 address available")
+            return false
+        }
 
         do {
             let params = NWParameters.tcp
@@ -80,8 +102,10 @@ final class LocalMediaProxy {
             self.port = startedPort
             self.lanIP = ip
             stateLock.unlock()
+            log("Listening on \(ip):\(startedPort)")
             return true
         } catch {
+            log("Listener error: \(error.localizedDescription)")
             return false
         }
     }
@@ -105,25 +129,40 @@ final class LocalMediaProxy {
             }
         }
         stateLock.lock()
-        sessions[sid] = SessionHeaders(referer: referer, origin: origin, userAgent: userAgent, cookies: cookies)
+        sessions[sid] = SessionConfig(referer: referer, origin: origin, userAgent: userAgent, cookies: cookies)
         stateLock.unlock()
         return sid
     }
 
-    func proxiedURL(for upstreamURL: String, sessionId: String, forceExtension: String? = nil) -> String? {
+    /// `kind`: "m3u8" | "seg_ts" | "seg_fmp4" | "key" | "map" | "vtt" | "media"
+    func proxiedURL(for upstreamURL: String, sessionId: String, kind: String = "media") -> String? {
         guard let base = baseURLString else { return nil }
         let encoded = Self.base64URLEncode(Data(upstreamURL.utf8))
-        let suffix: String
-        if let ext = forceExtension {
-            suffix = "/stream.\(ext)"
-        } else if upstreamURL.lowercased().contains(".m3u8") {
-            suffix = "/playlist.m3u8"
-        } else if upstreamURL.lowercased().contains(".vtt") || upstreamURL.lowercased().contains(".srt") {
-            suffix = "/subtitles.vtt"
-        } else {
-            suffix = "/media"
+        let path: String
+        switch kind {
+        case "m3u8": path = "/playlist.m3u8"
+        case "seg_ts": path = "/segment.ts"
+        case "seg_fmp4": path = "/segment.m4s"
+        case "key": path = "/key.bin"
+        case "map": path = "/init.mp4"
+        case "vtt": path = "/subtitles.vtt"
+        default:
+            let lower = upstreamURL.lowercased()
+            if lower.contains(".m3u8") { path = "/playlist.m3u8" }
+            else if lower.contains(".vtt") || lower.contains(".srt") { path = "/subtitles.vtt" }
+            else if lower.contains(".mp4") { path = "/video.mp4" }
+            else { path = "/media" }
         }
-        return "\(base)\(suffix)?s=\(sessionId)&u=\(encoded)"
+        return "\(base)\(path)?s=\(sessionId)&k=\(kind)&u=\(encoded)"
+    }
+
+    // Backwards-compatible helper
+    func proxiedURL(for upstreamURL: String, sessionId: String, forceExtension: String?) -> String? {
+        if let ext = forceExtension {
+            if ext == "m3u8" { return proxiedURL(for: upstreamURL, sessionId: sessionId, kind: "m3u8") }
+            if ext == "vtt" { return proxiedURL(for: upstreamURL, sessionId: sessionId, kind: "vtt") }
+        }
+        return proxiedURL(for: upstreamURL, sessionId: sessionId, kind: "media")
     }
 
     // MARK: - Connection Handling
@@ -206,73 +245,126 @@ final class LocalMediaProxy {
             return
         }
 
-        stateLock.lock()
-        let session = sessions[sid]
-        stateLock.unlock()
-
-        var request = URLRequest(url: upstreamURL)
-        request.httpMethod = (method == "HEAD") ? "HEAD" : "GET"
-        request.timeoutInterval = 30
-        if let range = reqHeaders["range"] {
-            request.setValue(range, forHTTPHeaderField: "Range")
-        }
-        if let ua = session?.userAgent, !ua.isEmpty {
-            request.setValue(ua, forHTTPHeaderField: "User-Agent")
-        } else {
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        }
-        if let ref = session?.referer, !ref.isEmpty {
-            request.setValue(ref, forHTTPHeaderField: "Referer")
-        }
-        if let orig = session?.origin, !orig.isEmpty {
-            request.setValue(orig, forHTTPHeaderField: "Origin")
-        }
-        if let ck = session?.cookies, !ck.isEmpty {
-            request.setValue(ck, forHTTPHeaderField: "Cookie")
-        }
-
+        let kind = qItems.first(where: { $0.name == "k" })?.value ?? "media"
         let pathLower = comps.path.lowercased()
         let urlLower = uString.lowercased()
-        let isPlaylist = pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8")
-        let isSubtitle = pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt")
+        let isPlaylist = (kind == "m3u8") || pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8")
+        let isSubtitle = (kind == "vtt") || pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt")
+
+        let rangeHeader = reqHeaders["range"]
 
         if isPlaylist && method != "HEAD" {
-            proxyPlaylist(request: request, sessionId: sid, conn: conn)
+            proxyPlaylistWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
         } else if isSubtitle && method != "HEAD" {
-            proxySubtitle(request: request, isSRT: urlLower.contains(".srt"), conn: conn)
+            let req = makeRequest(url: upstreamURL, method: "GET", sessionId: sid, strategy: currentStrategy(for: sid), range: nil)
+            proxySubtitle(request: req, isSRT: urlLower.contains(".srt"), conn: conn)
         } else {
-            streamBinary(request: request, conn: conn)
+            let req = makeRequest(url: upstreamURL, method: method == "HEAD" ? "HEAD" : "GET", sessionId: sid, strategy: currentStrategy(for: sid), range: rangeHeader)
+            streamBinary(request: req, kind: kind, conn: conn)
         }
     }
 
-    private func proxyPlaylist(request: URLRequest, sessionId: String, conn: NWConnection) {
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+    private func currentStrategy(for sid: String) -> HeaderStrategy {
+        stateLock.lock()
+        let s = sessions[sid]?.winningStrategy ?? .full
+        stateLock.unlock()
+        return s
+    }
+
+    private func setWinningStrategy(_ strategy: HeaderStrategy, for sid: String) {
+        stateLock.lock()
+        sessions[sid]?.winningStrategy = strategy
+        stateLock.unlock()
+    }
+
+    private func makeRequest(url: URL, method: String, sessionId: String, strategy: HeaderStrategy, range: String?) -> URLRequest {
+        stateLock.lock()
+        let session = sessions[sessionId]
+        stateLock.unlock()
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 25
+        if let range {
+            request.setValue(range, forHTTPHeaderField: "Range")
+        }
+        let ua = (session?.userAgent?.isEmpty == false)
+            ? session!.userAgent!
+            : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        request.setValue(ua, forHTTPHeaderField: "User-Agent")
+
+        switch strategy {
+        case .full:
+            if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
+            if let orig = session?.origin, !orig.isEmpty { request.setValue(orig, forHTTPHeaderField: "Origin") }
+            if let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
+        case .noOrigin:
+            if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
+            if let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
+        case .refererOnly:
+            if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
+        case .bareUA:
+            break
+        }
+        return request
+    }
+
+    /// Tries header strategies in order starting from the session's winning strategy so strict CDNs don't 403.
+    private func proxyPlaylistWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection) {
+        let baseStrategy = currentStrategy(for: sessionId)
+        var order: [HeaderStrategy] = [baseStrategy]
+        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+
+        guard attemptIdx < order.count else {
+            sendSimple(conn: conn, status: "502 Bad Gateway", body: "All upstream playlist header strategies failed")
+            return
+        }
+
+        let strategy = order[attemptIdx]
+        let req = makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil)
+
+        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             guard let self else { return }
-            guard error == nil, let data, let http = response as? HTTPURLResponse,
-                  let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Upstream playlist fetch failed")
-                return
+            if let http = response as? HTTPURLResponse {
+                if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
+                    self.log("m3u8 HTTP \(http.statusCode) with \(strategy) -> retrying \(order[attemptIdx + 1])")
+                    self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn)
+                    return
+                }
+                guard http.statusCode >= 200 && http.statusCode < 300,
+                      let data,
+                      let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                    self.log("m3u8 upstream failed: HTTP \(http.statusCode) (\(url.host ?? ""))")
+                    self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Upstream returned HTTP \(http.statusCode)")
+                    return
+                }
+
+                self.setWinningStrategy(strategy, for: sessionId)
+                let baseURL = http.url ?? url
+                let isMaster = text.contains("#EXT-X-STREAM-INF")
+                let rewritten = self.rewriteM3U8(text, baseURL: baseURL, sessionId: sessionId)
+                self.log("Served \(isMaster ? "master" : "media") m3u8 (\(http.statusCode), \(strategy), \(rewritten.count)B)")
+
+                let bodyData = Data(rewritten.utf8)
+                let headers = [
+                    "HTTP/1.1 200 OK",
+                    "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
+                    "Content-Length: \(bodyData.count)",
+                    "Access-Control-Allow-Origin: *",
+                    "Access-Control-Allow-Headers: *",
+                    "Access-Control-Expose-Headers: *",
+                    "Cache-Control: no-cache",
+                    "Connection: close",
+                    "", ""
+                ].joined(separator: "\r\n")
+
+                var payload = Data(headers.utf8)
+                payload.append(bodyData)
+                conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+            } else {
+                self.log("m3u8 network error: \(error?.localizedDescription ?? "unknown")")
+                self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Upstream fetch error")
             }
-
-            let baseURL = http.url ?? request.url!
-            let rewritten = self.rewriteM3U8(text, baseURL: baseURL, sessionId: sessionId)
-            let bodyData = Data(rewritten.utf8)
-
-            let headers = [
-                "HTTP/1.1 200 OK",
-                "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
-                "Content-Length: \(bodyData.count)",
-                "Access-Control-Allow-Origin: *",
-                "Access-Control-Allow-Headers: *",
-                "Access-Control-Expose-Headers: *",
-                "Cache-Control: no-cache",
-                "Connection: close",
-                "", ""
-            ].joined(separator: "\r\n")
-
-            var payload = Data(headers.utf8)
-            payload.append(bodyData)
-            conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
         }
         task.resume()
     }
@@ -280,13 +372,39 @@ final class LocalMediaProxy {
     private func rewriteM3U8(_ content: String, baseURL: URL, sessionId: String) -> String {
         let lines = content.components(separatedBy: .newlines)
         let uriRegex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#, options: [])
+        let usesFMP4 = content.contains("#EXT-X-MAP:")
+
+        var expectVariantPlaylist = false
+        var expectMediaSegment = false
 
         let out: [String] = lines.map { rawLine in
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return rawLine }
 
             if trimmed.hasPrefix("#") {
-                // Rewrite URI="..." inside #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA, #EXT-X-I-FRAME-STREAM-INF
+                if trimmed.hasPrefix("#EXT-X-STREAM-INF:") {
+                    expectVariantPlaylist = true
+                    expectMediaSegment = false
+                    return rawLine
+                }
+                if trimmed.hasPrefix("#EXTINF:") {
+                    expectMediaSegment = true
+                    expectVariantPlaylist = false
+                    return rawLine
+                }
+
+                // Determine URI kind for tags containing URI="..."
+                let tagKind: String
+                if trimmed.hasPrefix("#EXT-X-KEY:") {
+                    tagKind = "key"
+                } else if trimmed.hasPrefix("#EXT-X-MAP:") {
+                    tagKind = "map"
+                } else if trimmed.hasPrefix("#EXT-X-MEDIA:") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") {
+                    tagKind = "m3u8"
+                } else {
+                    tagKind = "media"
+                }
+
                 guard let regex = uriRegex else { return rawLine }
                 let nsLine = rawLine as NSString
                 let matches = regex.matches(in: rawLine, range: NSRange(location: 0, length: nsLine.length))
@@ -297,7 +415,7 @@ final class LocalMediaProxy {
                     let uriRange = match.range(at: 1)
                     let rawURI = nsLine.substring(with: uriRange)
                     if let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL.absoluteString,
-                       let proxied = self.proxiedURL(for: resolved, sessionId: sessionId) {
+                       let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: tagKind) {
                         if let swiftRange = Range(uriRange, in: mutable) {
                             mutable.replaceSubrange(swiftRange, with: proxied)
                         }
@@ -305,9 +423,22 @@ final class LocalMediaProxy {
                 }
                 return mutable
             } else {
-                // Direct segment or child playlist URI line
+                // Non-comment URI line: child variant playlist or media segment!
+                let lineKind: String
+                if expectVariantPlaylist {
+                    lineKind = "m3u8"
+                    expectVariantPlaylist = false
+                } else if expectMediaSegment {
+                    lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
+                    expectMediaSegment = false
+                } else if trimmed.lowercased().contains(".m3u8") {
+                    lineKind = "m3u8"
+                } else {
+                    lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
+                }
+
                 if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL.absoluteString,
-                   let proxied = self.proxiedURL(for: resolved, sessionId: sessionId) {
+                   let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: lineKind) {
                     return proxied
                 }
                 return rawLine
@@ -347,8 +478,10 @@ final class LocalMediaProxy {
         task.resume()
     }
 
-    private func streamBinary(request: URLRequest, conn: NWConnection) {
-        let delegate = StreamingRelayDelegate(connection: conn)
+    private func streamBinary(request: URLRequest, kind: String, conn: NWConnection) {
+        let delegate = StreamingRelayDelegate(connection: conn, kind: kind) { [weak self] msg in
+            self?.log(msg)
+        }
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
@@ -434,12 +567,16 @@ final class LocalMediaProxy {
 
 private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
     let connection: NWConnection
+    let kind: String
+    let log: (String) -> Void
     var session: URLSession?
     private var sentHeaders = false
     private var pendingResponse: HTTPURLResponse?
 
-    init(connection: NWConnection) {
+    init(connection: NWConnection, kind: String, log: @escaping (String) -> Void) {
         self.connection = connection
+        self.kind = kind
+        self.log = log
     }
 
     func urlSession(
@@ -452,6 +589,9 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
             completionHandler(.cancel)
             connection.cancel()
             return
+        }
+        if http.statusCode >= 400 {
+            log("\(kind) upstream HTTP \(http.statusCode)")
         }
         pendingResponse = http
         if dataTask.originalRequest?.httpMethod == "HEAD" {
@@ -502,18 +642,25 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
         default: reason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
         }
 
-        // Fix disguised streaming CDN MIME types (e.g. .ts segments served as image/jpeg or octet-stream)
-        var contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream")
+        // Always normalize disguised streaming CDN MIME types for HLS segments (even when AES-128 encrypted!)
+        var contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
         let ctLower = contentType.lowercased()
-        if let chunk = firstChunk, chunk.count >= 4 {
-            let isDisguised = ctLower.hasPrefix("image/") || ctLower.contains("octet-stream") || ctLower.hasPrefix("text/plain")
-            if isDisguised {
-                let b = [UInt8](chunk.prefix(8))
-                if b[0] == 0x47 && (chunk.count < 189 || chunk[188] == 0x47) {
-                    contentType = "video/mp2t"
-                } else if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 {
-                    contentType = "video/mp4"
-                }
+        let isDisguised = ctLower.hasPrefix("image/") || ctLower.hasPrefix("text/") || ctLower.contains("octet-stream") || ctLower.isEmpty
+
+        if kind == "seg_ts" && isDisguised {
+            contentType = "video/mp2t"
+        } else if kind == "seg_fmp4" && isDisguised {
+            contentType = "video/iso.segment"
+        } else if kind == "map" && isDisguised {
+            contentType = "video/mp4"
+        } else if kind == "key" {
+            contentType = "application/octet-stream"
+        } else if isDisguised, let chunk = firstChunk, chunk.count >= 4 {
+            let b = [UInt8](chunk.prefix(8))
+            if b[0] == 0x47 && (chunk.count < 189 || chunk[188] == 0x47) {
+                contentType = "video/mp2t"
+            } else if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 {
+                contentType = "video/mp4"
             }
         }
 
