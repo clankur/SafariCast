@@ -15,6 +15,7 @@ final class CastClient {
     private let queue = DispatchQueue(label: "com.ankur.safaricast.castclient")
 
     private var connection: NWConnection?
+    private var connectionGeneration: UInt64 = 0
     private var receiveBuffer = Data()
     private var heartbeatTimer: DispatchSourceTimer?
     private var statusPollTimer: DispatchSourceTimer?
@@ -32,71 +33,92 @@ final class CastClient {
     private var latestStatus = CastMediaStatus()
 
     func connect(to device: CastDevice) {
-        disconnect()
-
-        let tlsOptions = NWProtocolTLS.Options()
-        sec_protocol_options_set_verify_block(
-            tlsOptions.securityProtocolOptions,
-            { _, _, completion in
-                // Chromecast uses a self-signed device certificate on LAN port 8009.
-                completion(true)
-            },
-            queue
-        )
-
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.enableKeepalive = true
-        tcpOptions.keepaliveIdle = 10
-
-        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-        let conn = NWConnection(to: device.endpoint, using: params)
-        self.connection = conn
-
-        conn.stateUpdateHandler = { [weak self] state in
+        queue.async { [weak self] in
             guard let self else { return }
-            switch state {
-            case .ready:
-                self.sendJSON(namespace: self.nsConnection, destination: "receiver-0", payload: ["type": "CONNECT"])
-                self.startHeartbeat()
-                self.requestReceiverStatus()
-                self.receiveLoop()
-                DispatchQueue.main.async {
-                    self.onConnectionStateChange?(true, nil)
-                }
-            case .failed(let error):
-                self.cleanupTimers()
-                DispatchQueue.main.async {
-                    self.onConnectionStateChange?(false, error.localizedDescription)
-                }
-            case .cancelled:
-                self.cleanupTimers()
-                DispatchQueue.main.async {
-                    self.onConnectionStateChange?(false, nil)
-                }
-            default:
-                break
-            }
-        }
+            self.teardownLocked(sendClose: true)
 
-        conn.start(queue: queue)
+            self.connectionGeneration &+= 1
+            let gen = self.connectionGeneration
+
+            let tlsOptions = NWProtocolTLS.Options()
+            sec_protocol_options_set_verify_block(
+                tlsOptions.securityProtocolOptions,
+                { _, _, completion in
+                    // Chromecast uses a self-signed device certificate on LAN port 8009.
+                    completion(true)
+                },
+                self.queue
+            )
+
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.enableKeepalive = true
+            tcpOptions.keepaliveIdle = 10
+
+            let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+            let conn = NWConnection(to: device.endpoint, using: params)
+            self.connection = conn
+
+            conn.stateUpdateHandler = { [weak self] state in
+                guard let self, self.connectionGeneration == gen else { return }
+                switch state {
+                case .ready:
+                    self.sendJSON(namespace: self.nsConnection, destination: "receiver-0", payload: ["type": "CONNECT"])
+                    self.startHeartbeat(gen: gen)
+                    self.requestReceiverStatus()
+                    self.receiveLoop(conn: conn, gen: gen)
+                    DispatchQueue.main.async {
+                        self.onConnectionStateChange?(true, nil)
+                    }
+                case .failed(let error):
+                    self.cleanupTimers()
+                    self.connection = nil
+                    DispatchQueue.main.async {
+                        self.onConnectionStateChange?(false, error.localizedDescription)
+                    }
+                case .waiting(let error):
+                    DispatchQueue.main.async {
+                        self.onConnectionStateChange?(false, "Waiting on network: \(error.localizedDescription)")
+                    }
+                case .cancelled:
+                    self.cleanupTimers()
+                    DispatchQueue.main.async {
+                        self.onConnectionStateChange?(false, nil)
+                    }
+                default:
+                    break
+                }
+            }
+
+            conn.start(queue: self.queue)
+        }
     }
 
     func disconnect() {
         queue.async { [weak self] in
-            guard let self else { return }
-            if let tid = self.appTransportId {
-                self.sendJSON(namespace: self.nsConnection, destination: tid, payload: ["type": "CLOSE"])
-            }
-            self.sendJSON(namespace: self.nsConnection, destination: "receiver-0", payload: ["type": "CLOSE"])
-            self.cleanupTimers()
-            self.connection?.cancel()
-            self.connection = nil
-            self.appTransportId = nil
-            self.appSessionId = nil
-            self.currentMediaSessionId = 0
-            self.pendingLoad = nil
-            self.receiveBuffer.removeAll()
+            self?.teardownLocked(sendClose: true)
         }
+    }
+
+    private func teardownLocked(sendClose: Bool) {
+        connectionGeneration &+= 1
+        if sendClose, let conn = connection {
+            if let tid = appTransportId {
+                sendJSON(on: conn, namespace: nsConnection, destination: tid, payload: ["type": "CLOSE"])
+            }
+            sendJSON(on: conn, namespace: nsConnection, destination: "receiver-0", payload: ["type": "CLOSE"])
+        }
+        cleanupTimers()
+        if let conn = connection {
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            connection = nil
+        }
+        appTransportId = nil
+        appSessionId = nil
+        currentMediaSessionId = 0
+        pendingLoad = nil
+        receiveBuffer.removeAll()
+        latestStatus = CastMediaStatus()
     }
 
     func loadMedia(
@@ -108,8 +130,9 @@ final class CastClient {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+            let gen = self.connectionGeneration
             let performLoad = { [weak self] in
-                guard let self, let tid = self.appTransportId else { return }
+                guard let self, self.connectionGeneration == gen, let tid = self.appTransportId else { return }
                 var media: [String: Any] = [
                     "contentId": contentURL,
                     "contentType": contentType,
@@ -154,7 +177,7 @@ final class CastClient {
                     payload["activeTrackIds"] = activeIds
                 }
                 self.sendJSON(namespace: self.nsMedia, destination: tid, payload: payload)
-                self.startStatusPolling()
+                self.startStatusPolling(gen: gen)
             }
 
             if self.appTransportId != nil {
@@ -174,13 +197,8 @@ final class CastClient {
         }
     }
 
-    func play() {
-        sendMediaCommand(type: "PLAY")
-    }
-
-    func pause() {
-        sendMediaCommand(type: "PAUSE")
-    }
+    func play() { sendMediaCommand(type: "PLAY") }
+    func pause() { sendMediaCommand(type: "PAUSE") }
 
     func stop() {
         queue.async { [weak self] in
@@ -314,8 +332,12 @@ final class CastClient {
     }
 
     private func sendJSON(namespace: String, destination: String, payload: [String: Any]) {
-        guard let conn = connection,
-              let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+        guard let conn = connection else { return }
+        sendJSON(on: conn, namespace: namespace, destination: destination, payload: payload)
+    }
+
+    private func sendJSON(on conn: NWConnection, namespace: String, destination: String, payload: [String: Any]) {
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
               let jsonStr = String(data: jsonData, encoding: .utf8) else { return }
         let msg = CastMessage(
             sourceId: senderId,
@@ -327,24 +349,25 @@ final class CastClient {
         conn.send(content: msg.framed(), completion: .contentProcessed { _ in })
     }
 
-    private func startHeartbeat() {
+    private func startHeartbeat(gen: UInt64) {
         heartbeatTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 5, repeating: 5)
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, self.connectionGeneration == gen else { return }
             self.sendJSON(namespace: self.nsHeartbeat, destination: "receiver-0", payload: ["type": "PING"])
         }
         heartbeatTimer = timer
         timer.resume()
     }
 
-    private func startStatusPolling() {
+    private func startStatusPolling(gen: UInt64) {
         statusPollTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1.5, repeating: 2.0)
         timer.setEventHandler { [weak self] in
-            self?.requestMediaStatus()
+            guard let self, self.connectionGeneration == gen else { return }
+            self.requestMediaStatus()
         }
         statusPollTimer = timer
         timer.resume()
@@ -357,21 +380,21 @@ final class CastClient {
         statusPollTimer = nil
     }
 
-    private func receiveLoop() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+    private func receiveLoop(conn: NWConnection, gen: UInt64) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self, self.connectionGeneration == gen else { return }
             if let data, !data.isEmpty {
                 self.receiveBuffer.append(data)
-                self.drainFrames()
+                self.drainFrames(gen: gen)
             }
             if isComplete || error != nil {
                 return
             }
-            self.receiveLoop()
+            self.receiveLoop(conn: conn, gen: gen)
         }
     }
 
-    private func drainFrames() {
+    private func drainFrames(gen: UInt64) {
         while receiveBuffer.count >= 4 {
             let len = receiveBuffer.prefix(4).withUnsafeBytes { ptr -> Int in
                 Int(UInt32(bigEndian: ptr.load(as: UInt32.self)))
@@ -384,13 +407,14 @@ final class CastClient {
             let body = receiveBuffer.subdata(in: 4..<(4 + len))
             receiveBuffer.removeSubrange(0..<(4 + len))
             if let message = CastMessage.decode(body) {
-                handleMessage(message)
+                handleMessage(message, gen: gen)
             }
         }
     }
 
-    private func handleMessage(_ msg: CastMessage) {
-        guard let utf8 = msg.payloadUtf8,
+    private func handleMessage(_ msg: CastMessage, gen: UInt64) {
+        guard connectionGeneration == gen,
+              let utf8 = msg.payloadUtf8,
               let data = utf8.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else { return }
@@ -415,7 +439,7 @@ final class CastClient {
                     appSessionId = app["sessionId"] as? String
                     if isNew {
                         sendJSON(namespace: nsConnection, destination: tid, payload: ["type": "CONNECT"])
-                        startStatusPolling()
+                        startStatusPolling(gen: gen)
                     }
                     if let load = pendingLoad {
                         pendingLoad = nil

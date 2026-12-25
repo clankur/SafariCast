@@ -35,6 +35,8 @@ struct CastPayload: Codable, Hashable {
     let routing: RoutingMode?
     let duration: Double?
     let resolution: String?
+    let deviceId: String?
+    let deviceName: String?
 
     var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {

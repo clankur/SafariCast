@@ -3,6 +3,12 @@ let activeHost = "";
 let routingMode = "auto";
 let currentStreams = [];
 let currentSubtitles = [];
+let discoveredDevices = [];
+let selectedDeviceId = "";
+let selectedDeviceName = "";
+
+const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
+const CACHED_DEVICES_KEY = "safaricast_cached_tvs";
 
 function formatDuration(sec) {
   if (!sec || !Number.isFinite(sec) || sec <= 0) return "";
@@ -27,6 +33,85 @@ function showToast(msg) {
   setTimeout(() => el.classList.add("hidden"), 2200);
 }
 
+function updateCastButtonLabel() {
+  const btn = document.getElementById("heroCastBtn");
+  if (!btn) return;
+  btn.textContent = selectedDeviceName ? `Cast to ${selectedDeviceName}` : "Cast to TV";
+}
+
+function renderDevicePicker(scanning = false) {
+  const select = document.getElementById("tvSelect");
+  const dot = document.getElementById("tvDot");
+  select.innerHTML = "";
+
+  if (!discoveredDevices.length) {
+    dot.className = scanning ? "tv-dot scanning" : "tv-dot";
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = scanning ? "Searching for TVs…" : "No TVs found — tap ↻ to rescan";
+    select.appendChild(opt);
+    selectedDeviceId = "";
+    selectedDeviceName = "";
+    updateCastButtonLabel();
+    return;
+  }
+
+  dot.className = "tv-dot ready";
+
+  // Ensure a valid device is selected
+  const hasMatch = discoveredDevices.some((d) => d.id === selectedDeviceId);
+  if (!hasMatch) {
+    selectedDeviceId = discoveredDevices[0].id;
+    selectedDeviceName = discoveredDevices[0].name;
+  } else {
+    const found = discoveredDevices.find((d) => d.id === selectedDeviceId);
+    if (found) selectedDeviceName = found.name;
+  }
+
+  for (const d of discoveredDevices) {
+    const opt = document.createElement("option");
+    opt.value = d.id;
+    opt.textContent = d.model ? `${d.name} (${d.model})` : d.name;
+    if (d.id === selectedDeviceId) opt.selected = true;
+    select.appendChild(opt);
+  }
+
+  updateCastButtonLabel();
+}
+
+async function discoverTVs() {
+  renderDevicePicker(true);
+  try {
+    const resp = await browser.runtime.sendNativeMessage("com.ankur.safaricast", {
+      action: "discover_devices"
+    });
+    if (resp && Array.isArray(resp.devices) && resp.devices.length > 0) {
+      discoveredDevices = resp.devices;
+      await browser.storage.local.set({ [CACHED_DEVICES_KEY]: discoveredDevices });
+    } else if (resp && resp.error && !discoveredDevices.length) {
+      showToast("Open SafariCast once to allow Local Network");
+    }
+  } catch (_) {
+    // Keep any cached devices if native scan fails
+  }
+  renderDevicePicker(false);
+}
+
+async function loadSavedTVState() {
+  try {
+    const saved = await browser.storage.local.get([DEVICE_STORAGE_KEY, CACHED_DEVICES_KEY]);
+    if (Array.isArray(saved[CACHED_DEVICES_KEY]) && saved[CACHED_DEVICES_KEY].length > 0) {
+      discoveredDevices = saved[CACHED_DEVICES_KEY];
+    }
+    if (saved[DEVICE_STORAGE_KEY] && saved[DEVICE_STORAGE_KEY].id) {
+      selectedDeviceId = saved[DEVICE_STORAGE_KEY].id;
+      selectedDeviceName = saved[DEVICE_STORAGE_KEY].name || "";
+    }
+  } catch (_) {}
+  renderDevicePicker(true);
+  discoverTVs();
+}
+
 async function castStream(stream) {
   const payload = {
     url: stream.url,
@@ -38,7 +123,9 @@ async function castStream(stream) {
     subtitles: currentSubtitles.slice(0, 6),
     routing: routingMode,
     duration: stream.duration || null,
-    resolution: stream.resolution || null
+    resolution: stream.resolution || null,
+    deviceId: selectedDeviceId || null,
+    deviceName: selectedDeviceName || null
   };
 
   const encoded = base64URLEncodeUTF8(JSON.stringify(payload));
@@ -47,12 +134,11 @@ async function castStream(stream) {
   try {
     if (activeTabId != null) {
       await browser.tabs.sendMessage(activeTabId, { type: "OPEN_SAFARICAST", url: deepLink });
-      showToast("Opening SafariCast…");
+      showToast(selectedDeviceName ? `Casting to ${selectedDeviceName}…` : "Opening SafariCast…");
       return;
     }
   } catch (_) {}
 
-  // Fallback if content script isn't reachable on the active tab
   try {
     window.open(deepLink, "_blank");
   } catch (_) {
@@ -108,6 +194,7 @@ function renderStreams(data) {
     metaEl.appendChild(span);
   }
 
+  updateCastButtonLabel();
   document.getElementById("heroCastBtn").onclick = () => castStream(top);
   document.getElementById("heroCopyBtn").onclick = async () => {
     try {
@@ -192,6 +279,21 @@ async function triggerRescan() {
   setTimeout(loadPopup, 300);
 }
 
+document.getElementById("tvSelect").addEventListener("change", async (e) => {
+  const id = e.target.value;
+  const match = discoveredDevices.find((d) => d.id === id);
+  if (match) {
+    selectedDeviceId = match.id;
+    selectedDeviceName = match.name;
+    updateCastButtonLabel();
+    try {
+      await browser.storage.local.set({ [DEVICE_STORAGE_KEY]: { id: match.id, name: match.name } });
+    } catch (_) {}
+  }
+});
+
+document.getElementById("tvScanBtn").addEventListener("click", discoverTVs);
+
 document.querySelectorAll("#routeSeg .seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll("#routeSeg .seg-btn").forEach((b) => b.classList.remove("active"));
@@ -220,4 +322,5 @@ document.getElementById("shieldBtn").addEventListener("click", async () => {
 document.getElementById("rescanBtn").addEventListener("click", triggerRescan);
 document.getElementById("emptyRescanBtn").addEventListener("click", triggerRescan);
 
+loadSavedTVState();
 loadPopup();

@@ -22,6 +22,8 @@ final class CastController: ObservableObject {
     private let lastDeviceKey = "SafariCast.lastDeviceId"
     private let historyKey = "SafariCast.history"
     private var pendingAutoCastAfterConnect = false
+    private var pendingRequestedDeviceId: String?
+    private var pendingRequestedDeviceName: String?
     private var hasRetriedWithProxy = false
 
     init() {
@@ -113,7 +115,9 @@ final class CastController: ObservableObject {
                 subtitles: nil,
                 routing: .auto,
                 duration: nil,
-                resolution: nil
+                resolution: nil,
+                deviceId: comps.queryItems?.first(where: { $0.name == "deviceId" })?.value,
+                deviceName: comps.queryItems?.first(where: { $0.name == "deviceName" })?.value
             )
         }
 
@@ -126,15 +130,45 @@ final class CastController: ObservableObject {
     }
 
     func selectDevice(_ device: CastDevice) {
+        let switchingDevice = (selectedDevice?.id != device.id)
         UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
         selectedDevice = device
+        isConnected = false
+        mediaStatus = CastMediaStatus()
         errorMessage = nil
         statusBanner = "Connecting to \(device.name)..."
+        if switchingDevice && currentPayload != nil {
+            pendingAutoCastAfterConnect = true
+            hasRetriedWithProxy = false
+        }
         client.connect(to: device)
     }
 
+    func retryCurrentCast() {
+        guard let payload = currentPayload else { return }
+        hasRetriedWithProxy = false
+        startCasting(payload: payload, startTime: mediaStatus.currentTime)
+    }
+
     func autoSelectPreferredDeviceIfNeeded() {
-        guard selectedDevice == nil, !discovery.devices.isEmpty else { return }
+        guard !discovery.devices.isEmpty else { return }
+
+        // If Safari requested a specific TV, switch to it as soon as Bonjour discovers it.
+        if let reqId = pendingRequestedDeviceId,
+           let requested = discovery.devices.first(where: { $0.id == reqId })
+            ?? discovery.devices.first(where: {
+                guard let name = pendingRequestedDeviceName else { return false }
+                return $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) {
+            pendingRequestedDeviceId = nil
+            pendingRequestedDeviceName = nil
+            if selectedDevice?.id != requested.id || !isConnected {
+                selectDevice(requested)
+            }
+            return
+        }
+
+        guard selectedDevice == nil else { return }
         let lastId = UserDefaults.standard.string(forKey: lastDeviceKey)
         let match = discovery.devices.first(where: { $0.id == lastId }) ?? discovery.devices.first
         if let match {
@@ -148,6 +182,32 @@ final class CastController: ObservableObject {
         hasRetriedWithProxy = false
         errorMessage = nil
         saveToHistory(payload)
+
+        // Honor a specific TV chosen inside the Safari extension popup
+        if let reqId = payload.deviceId, !reqId.isEmpty {
+            UserDefaults.standard.set(reqId, forKey: lastDeviceKey)
+            if let match = discovery.devices.first(where: { $0.id == reqId })
+                ?? discovery.devices.first(where: {
+                    guard let name = payload.deviceName else { return false }
+                    return $0.name.caseInsensitiveCompare(name) == .orderedSame
+                }) {
+                pendingRequestedDeviceId = nil
+                pendingRequestedDeviceName = nil
+                if selectedDevice?.id != match.id {
+                    pendingAutoCastAfterConnect = true
+                    selectDevice(match)
+                    return
+                }
+            } else {
+                pendingRequestedDeviceId = reqId
+                pendingRequestedDeviceName = payload.deviceName
+                pendingAutoCastAfterConnect = true
+                let label = payload.deviceName ?? "selected TV"
+                statusBanner = "Finding \(label) on Wi-Fi..."
+                discovery.start()
+                return
+            }
+        }
 
         if selectedDevice == nil {
             autoSelectPreferredDeviceIfNeeded()

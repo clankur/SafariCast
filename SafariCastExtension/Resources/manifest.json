@@ -27,6 +27,7 @@
     "activeTab",
     "tabs",
     "storage",
+    "nativeMessaging",
     "declarativeNetRequest",
     "declarativeNetRequestFeedback"
   ],

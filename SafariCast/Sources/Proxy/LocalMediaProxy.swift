@@ -45,12 +45,18 @@ final class LocalMediaProxy {
             let sem = DispatchSemaphore(value: 0)
             var startedPort: UInt16 = 0
 
-            listener.stateUpdateHandler = { state in
+            listener.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
                     startedPort = listener.port?.rawValue ?? 0
                     sem.signal()
                 case .failed, .cancelled:
+                    self?.stateLock.lock()
+                    if self?.listener === listener {
+                        self?.listener = nil
+                        self?.port = 0
+                    }
+                    self?.stateLock.unlock()
                     sem.signal()
                 default:
                     break
@@ -430,6 +436,7 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
     let connection: NWConnection
     var session: URLSession?
     private var sentHeaders = false
+    private var pendingResponse: HTTPURLResponse?
 
     init(connection: NWConnection) {
         self.connection = connection
@@ -446,46 +453,89 @@ private final class StreamingRelayDelegate: NSObject, URLSessionDataDelegate {
             connection.cancel()
             return
         }
-        let statusText = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-        var lines = [
-            "HTTP/1.1 \(http.statusCode) \(statusText)",
-            "Access-Control-Allow-Origin: *",
-            "Access-Control-Allow-Headers: *",
-            "Access-Control-Expose-Headers: *",
-            "Accept-Ranges: bytes",
-            "Connection: close"
-        ]
-        let passthrough = ["content-type", "content-length", "content-range"]
-        for (k, v) in http.allHeaderFields {
-            let kl = "\(k)".lowercased()
-            if passthrough.contains(kl) {
-                lines.append("\(k): \(v)")
-            }
+        pendingResponse = http
+        if dataTask.originalRequest?.httpMethod == "HEAD" {
+            sendHeaders(http: http, firstChunk: nil)
         }
-        lines.append("")
-        lines.append("")
-
-        sentHeaders = true
-        let headerData = Data(lines.joined(separator: "\r\n").utf8)
-        connection.send(content: headerData, completion: .contentProcessed { _ in })
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if !sentHeaders, let http = pendingResponse {
+            sendHeaders(http: http, firstChunk: data)
+        }
         connection.send(content: data, completion: .contentProcessed { _ in })
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if !sentHeaders {
-            let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            connection.send(content: Data(errResp.utf8), completion: .contentProcessed { [weak self] _ in
-                self?.connection.cancel()
-            })
+            if let http = pendingResponse, error == nil {
+                sendHeaders(http: http, firstChunk: nil)
+                connection.send(content: nil, isComplete: true, completion: .contentProcessed { [weak self] _ in
+                    self?.connection.cancel()
+                })
+            } else {
+                let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(errResp.utf8), completion: .contentProcessed { [weak self] _ in
+                    self?.connection.cancel()
+                })
+            }
         } else {
             connection.send(content: nil, isComplete: true, completion: .contentProcessed { [weak self] _ in
                 self?.connection.cancel()
             })
         }
         session.finishTasksAndInvalidate()
+    }
+
+    private func sendHeaders(http: HTTPURLResponse, firstChunk: Data?) {
+        guard !sentHeaders else { return }
+        sentHeaders = true
+
+        let reason: String
+        switch http.statusCode {
+        case 200: reason = "OK"
+        case 206: reason = "Partial Content"
+        case 304: reason = "Not Modified"
+        case 403: reason = "Forbidden"
+        case 404: reason = "Not Found"
+        default: reason = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+        }
+
+        // Fix disguised streaming CDN MIME types (e.g. .ts segments served as image/jpeg or octet-stream)
+        var contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream")
+        let ctLower = contentType.lowercased()
+        if let chunk = firstChunk, chunk.count >= 4 {
+            let isDisguised = ctLower.hasPrefix("image/") || ctLower.contains("octet-stream") || ctLower.hasPrefix("text/plain")
+            if isDisguised {
+                let b = [UInt8](chunk.prefix(8))
+                if b[0] == 0x47 && (chunk.count < 189 || chunk[188] == 0x47) {
+                    contentType = "video/mp2t"
+                } else if b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 {
+                    contentType = "video/mp4"
+                }
+            }
+        }
+
+        var lines = [
+            "HTTP/1.1 \(http.statusCode) \(reason)",
+            "Content-Type: \(contentType)",
+            "Access-Control-Allow-Origin: *",
+            "Access-Control-Allow-Headers: *",
+            "Access-Control-Expose-Headers: *",
+            "Accept-Ranges: bytes",
+            "Connection: close"
+        ]
+        if let cl = http.value(forHTTPHeaderField: "Content-Length") {
+            lines.append("Content-Length: \(cl)")
+        }
+        if let cr = http.value(forHTTPHeaderField: "Content-Range") {
+            lines.append("Content-Range: \(cr)")
+        }
+        lines.append("")
+        lines.append("")
+
+        let headerData = Data(lines.joined(separator: "\r\n").utf8)
+        connection.send(content: headerData, completion: .contentProcessed { _ in })
     }
 }

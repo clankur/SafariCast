@@ -17,7 +17,24 @@ struct RootView: View {
                     devicePickerCard
 
                     if let error = controller.errorMessage {
-                        bannerView(text: error, tint: .red, icon: "exclamationmark.triangle.fill")
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if controller.currentPayload != nil {
+                                Button("Retry") {
+                                    controller.retryCurrentCast()
+                                }
+                                .font(.caption.weight(.bold))
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(12)
+                        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                     } else if let info = controller.statusBanner {
                         bannerView(text: info, tint: .blue, icon: "info.circle.fill")
                     }
@@ -364,7 +381,9 @@ struct RootView: View {
                         subtitles: nil,
                         routing: .auto,
                         duration: nil,
-                        resolution: nil
+                        resolution: nil,
+                        deviceId: nil,
+                        deviceName: nil
                     )
                     controller.startCasting(payload: payload)
                 }
