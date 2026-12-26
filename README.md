@@ -1,22 +1,165 @@
 # SafariCast
 
-An iOS & iPadOS Safari Web Extension + Companion App for discovering, ad-filtering, ranking, and casting web videos (`.m3u8`, `.mp4`, `.mpd`, subtitles) directly to Chromecast and Google TV devices.
+An open-source **iOS & iPadOS Safari Web Extension + Companion App** for detecting, ad-filtering, and casting web videos (`.m3u8` HLS, `.mp4`, `.webm`, subtitles) to **Chromecast** and **Google TV** devices.
+
+SafariCast runs completely locally on your iPhone or iPad with zero external servers—combining a `MAIN`-world Safari stream sniffer, a uBlock-style ad & pop-under shield, a pure-Swift CastV2 TLS client, and a local HTTP/2 reverse proxy with 5-segment lookahead prefetching.
+
+---
 
 ## Features
 
-1. **Safari Web Extension (`SafariCastExtension`)**
-   - **`MAIN`-world stream sniffer:** Hooks `fetch`, `XMLHttpRequest`, `PerformanceObserver`, and `<video>`/`<source>`/`<track>` across all frames (`all_frames: true`).
-   - **Smart video ranking:** Parses `.m3u8` master & media playlists for resolution and duration, collapses redundant HLS variants under their master playlist, demotes short pre-roll ads and decorative muted loops, and prioritizes the actively playing video on screen.
-   - **Built-in uBO-style Ad & Pop-up Shield:** Bundles 110 curated `declarativeNetRequest` ad/VAST/pop-under rules, cosmetic CSS ad-hiding, pop-under `window.open` blocking, and invisible clickjack overlay removal—with a 1-tap per-site toggle in the Safari popup.
+### Safari Web Extension (`SafariCastExtension`)
+- **Generic Stream & Subtitle Sniffer**: Hooks `fetch`, `XMLHttpRequest`, `PerformanceObserver`, `<video>`/`<source>`/`<track>`, and client-side manifest decoding (`TextDecoder`, `atob`, `Blob`/`data:` URIs) across all frames.
+- **Smart Video Ranking & Ad Filtering**: Parses HLS master & media playlists, collapses child variants under their master, demotes short pre-roll ads and decorative loops, excludes `/audio/`-only playlists from the video picker, and prioritizes actively playing media.
+- **Separate A+V HLS Pairing & Ephemeral Token Caching**: Automatically pairs separate `#EXT-X-MEDIA:TYPE=AUDIO` renditions onto video playlists (synthesizing a clean A+V master) and inline-caches decrypted or short-lived JWT playlists so iCloud Private Relay IP mismatches and token expirations don't break casting.
+- **Built-in Ad & Pop-up Shield**: 110 curated `declarativeNetRequest` ad/VAST/pop-under rules, cosmetic CSS hiding, `window.open` pop-under blocking, and invisible clickjack overlay removal—with a 1-tap per-site toggle right in the popup.
+- **Hybrid Casting & TV Picker**: Pick your TV right inside the Safari popup. Supports Direct Cast (with inline play/pause/±15s remote without leaving Safari) and automatic handoff to the companion app's Local Proxy when headers, CORS, or manifest rewriting are needed.
 
-2. **Companion iOS & iPadOS App (`SafariCast`)**
-   - **Pure-Swift CastV2 client:** Bonjour (`_googlecast._tcp`) discovery and TLS port `8009` CastV2 protocol targeting the Default Media Receiver (`CC1AD845`).
-   - **Local HTTP Reverse Proxy (`LocalMediaProxy`):** Rewrites `.m3u8` playlists (including `#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-MEDIA`), converts `.srt` → `.vtt` on the fly, injects `Referer`/`Origin`/`Cookie`/`User-Agent`, adds permissive CORS headers, and streams binary chunks with HTTP `Range` support.
-   - **Background keep-alive & Lock Screen remote:** Keeps the local proxy alive while locked and exposes Play/Pause/±15s/Seek controls via `MPNowPlayingInfoCenter`.
+### Companion iOS & iPadOS App (`SafariCast`)
+- **Pure-Swift CastV2 Client**: Native Bonjour (`_googlecast._tcp`) discovery and TLS port `8009` CastV2 protocol targeting the Default Media Receiver (`CC1AD845`).
+- **Local HTTP/2 Reverse Proxy (`LocalMediaProxy`)**:
+  - Single persistent HTTP/2 `URLSession` pool (`TCP_NODELAY`, `.interactiveVideo` QoS) with a **5-segment lookahead prefetcher** (32 MB LRU cache, up to 48 MB single-segment delivery).
+  - Rewrites HLS playlists (`#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-MEDIA`, `#EXT-X-PLAYLIST-TYPE:VOD`), retries `403/401/400` header fallbacks and transient `5xx/429`/truncations automatically, and strips disguised image/HTML headers before MPEG-TS sync bytes.
+  - Converts `.srt` and `.ass`/`.ssa` (stripping bloated vector-drawing typesetting) to `.vtt` on the fly with permissive CORS headers.
+- **TV Remote & Quality-of-Life Controls**:
+  - Tap-and-drag timeline scrubber, tappable **Jump to Timestamp** (`MM:SS`), customizable **Quick Skip** button (default `+85s`, configurable in Settings), and safe discrete **Mute / − / +** volume buttons (5% step).
+  - Clean **Cinema** sans-serif subtitles (no monospace box) with live **Cinema / Yellow / Soft Box** and **Small / Medium / Large** presets in Settings.
+  - Poster/artwork previews in **Now Casting**, **Recent Casts**, **iOS Lock Screen / Control Center**, and Chromecast's TV screen.
+  - **Automatic Resume Playback**: Remembers where you left off per video/episode and auto-resumes when replaying from Safari or Recent Casts (with a 1-tap **Restart** option).
+  - **Lock Screen & Background Keep-Alive**: Keeps the local proxy alive while your screen is locked with native Play/Pause, ±15s skip, and scrubber controls on the Lock Screen and Control Center.
 
-## Build
+---
 
+## Option 1: Install the Prebuilt `.ipa` Release
+
+Prebuilt **unsigned** `.ipa` files are published on the [GitHub Releases](https://github.com/clankur/SafariCast/releases) page. Because the `.ipa` is unsigned, it contains no private certificates or provisioning profiles—sign it with your own Apple ID using your preferred sideloading tool:
+
+1. Download `SafariCast-vX.Y.Z-unsigned.ipa` from [Releases](https://github.com/clankur/SafariCast/releases).
+2. Sideload it onto your iPhone or iPad using **AltStore**, **SideStore**, **Sideloadly**, **Feather**, or **TrollStore**.
+   - **Important (App Extensions)**: Make sure your sideloader signs **both** the main app (`SafariCast.app`) and the embedded Safari extension (`PlugIns/SafariCastExtension.appex`). AltStore, SideStore, and Sideloadly handle embedded extensions automatically when using a paid Apple Developer account (or free Apple ID with available App ID slots—SafariCast uses 2 App IDs: app + extension).
+3. Complete the [iOS / iPadOS Setup](#ios--ipados-setup) steps below.
+
+---
+
+## Option 2: Build from Source (Xcode)
+
+### Prerequisites
+- macOS with **Xcode 16+** (iOS 17.0+ deployment target)
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`) — optional if using the committed `SafariCast.xcodeproj`
+- An Apple Developer account (free personal team works for 7-day signing; paid Apple Developer account signs for 1 year and supports multiple devices)
+
+### 1. Clone & Generate Project
 ```bash
+git clone https://github.com/clankur/SafariCast.git
+cd SafariCast
 xcodegen generate
-xcodebuild -project SafariCast.xcodeproj -scheme SafariCast -configuration Release -destination "generic/platform=iOS" -allowProvisioningUpdates build
 ```
+
+### 2. Configure Signing & Bundle Identifiers
+
+**Via Xcode (GUI):**
+1. Open `SafariCast.xcodeproj` in Xcode.
+2. Select the **SafariCast** target → **Signing & Capabilities** → choose your **Team** and change the **Bundle Identifier** to something unique (e.g., `com.yourname.safaricast`).
+3. Select the **SafariCastExtension** target → **Signing & Capabilities** → choose the **same Team** and set its **Bundle Identifier** to match as a child of the app ID (e.g., `com.yourname.safaricast.extension`).
+4. Connect your iPhone or iPad, select it as the run destination, and press **⌘R** (Run).
+
+**Via Command Line (`xcodebuild` + `devicectl`):**
+```bash
+# Replace YOUR_TEAM_ID and com.yourname with your Apple Developer Team ID and bundle prefix
+xcodebuild \
+  -project SafariCast.xcodeproj \
+  -scheme SafariCast \
+  -configuration Release \
+  -destination "generic/platform=iOS" \
+  -derivedDataPath build/DerivedData \
+  DEVELOPMENT_TEAM=YOUR_TEAM_ID \
+  PRODUCT_BUNDLE_IDENTIFIER=com.yourname.safaricast \
+  -allowProvisioningUpdates \
+  build
+
+# Find your connected device identifier
+xcrun devicectl list devices
+
+# Install onto your iPhone / iPad
+xcrun devicectl device install app \
+  --device YOUR_DEVICE_ID \
+  build/DerivedData/Build/Products/Release-iphoneos/SafariCast.app
+```
+
+> **Note:** If you customize `PRODUCT_BUNDLE_IDENTIFIER` permanently, update both `SafariCast` and `SafariCastExtension` in `project.yml` (keeping the extension ID as `<app-bundle-id>.extension`) and re-run `xcodegen generate`.
+
+### 3. Build an Unsigned `.ipa` (for Sideloading / Distribution)
+```bash
+xcodebuild \
+  -project SafariCast.xcodeproj \
+  -scheme SafariCast \
+  -configuration Release \
+  -destination "generic/platform=iOS" \
+  -derivedDataPath build/Unsigned \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  build
+
+mkdir -p build/Payload
+cp -R build/Unsigned/Build/Products/Release-iphoneos/SafariCast.app build/Payload/
+(cd build && zip -qry SafariCast-unsigned.ipa Payload)
+```
+
+---
+
+## iOS / iPadOS Setup
+
+1. **Trust Developer Certificate** *(first-time sideloads only)*:
+   - Open **Settings → General → VPN & Device Management** and trust your developer profile.
+2. **Allow Local Network Access**:
+   - Open **SafariCast** once and tap **Allow** when prompted for Local Network access so it can discover Chromecasts/Google TVs via Bonjour and run the local proxy on Wi-Fi.
+3. **Enable the Safari Extension**:
+   - Open **Settings → Apps → Safari → Extensions → SafariCast**.
+   - Toggle **Allow Extension** **ON**.
+   - Under **Permissions**, set **All Websites** to **Allow** (required so the extension can detect streams inside cross-origin video iframes and block pop-unders).
+4. **Cast from Safari**:
+   - Open any page with a video in Safari, tap the **SafariCast** extension icon in the address bar, select your TV, and tap **Cast**.
+
+---
+
+## Architecture
+
+```text
+SafariCast/
+├── project.yml                         # XcodeGen project specification (iOS/iPadOS)
+├── SafariCast/                         # Companion SwiftUI App
+│   ├── Info.plist                      # safaricast:// URL scheme, Bonjour, background audio
+│   └── Sources/
+│       ├── SafariCastApp.swift         # App lifecycle, deep links, progress flush
+│       ├── Models/CastModels.swift     # CastPayload (deflate-raw decode), SubtitleStylePreset
+│       ├── Cast/
+│       │   ├── CastDiscovery.swift     # NWBrowser _googlecast._tcp Bonjour discovery
+│       │   ├── CastProtobuf.swift      # Zero-dependency CastV2 protobuf encoder/decoder
+│       │   └── CastClient.swift        # TLS port 8009 CastV2 client (CC1AD845)
+│       ├── Proxy/LocalMediaProxy.swift # Local HTTP/2 pooled reverse proxy + 5-seg prefetch
+│       ├── Audio/BackgroundKeepAlive.swift # Background keep-alive + Lock Screen / Artwork
+│       ├── ViewModels/CastController.swift # State machine, auto-recovery, resume progress
+│       └── Views/RootView.swift        # Remote UI, scrubber, Settings, Diagnostics
+└── SafariCastExtension/                # Safari Web Extension
+    ├── SafariWebExtensionHandler.swift # Native messaging: Bonjour discovery + Direct Cast
+    └── Resources/
+        ├── manifest.json               # MV3 manifest + DNR ad ruleset
+        ├── rules/ubo_ads.json          # 110 curated ad/VAST/pop-under DNR rules
+        ├── detector_main.js            # MAIN-world fetch/XHR/manifest/decrypt sniffer
+        ├── bridge.js                   # Isolated content script, cosmetic CSS, poster meta
+        ├── background.js               # Stream scoring, A+V pairing, SPA reset
+        └── popup.{html,css,js}         # TV picker, stream selector, Shield toggle, inline remote
+```
+
+---
+
+## Troubleshooting
+
+- **No TVs found**: Make sure your iPhone/iPad and Chromecast/Google TV are on the same Wi-Fi subnet and **Settings → Privacy & Security → Local Network → SafariCast** is enabled.
+- **Stream doesn't show up**: Tap **Rescan** in the Safari extension popup, or press Play briefly on the webpage so the player fetches its media/audio playlists.
+- **Diagnostics**: Expand the **Diagnostics** panel at the bottom of the SafariCast app and tap **Copy Logs** to see exact Cast receiver error codes, proxy header fallbacks, and subtitle fetches.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -253,11 +253,11 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					D3CD8F666AC62AE7BC88B08A = {
-						DevelopmentTeam = KT8HK5ATG9;
+						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 					F65134A63F610A6B90A0FDA7 = {
-						DevelopmentTeam = KT8HK5ATG9;
+						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -403,7 +403,7 @@
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = KT8HK5ATG9;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -471,7 +471,7 @@
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = KT8HK5ATG9;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
