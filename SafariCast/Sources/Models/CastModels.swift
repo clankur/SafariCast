@@ -91,6 +91,8 @@ struct CastAudioTrack: Identifiable, Hashable {
 }
 
 struct CastPayload: Codable, Hashable {
+    static let localDeviceId = "__local__"
+
     let url: String
     let title: String?
     let artworkURL: String?
@@ -108,6 +110,10 @@ struct CastPayload: Codable, Hashable {
     let inlineAudioManifest: String?
     let audioBaseURL: String?
     let audioPlaylistURL: String?
+
+    var wantsLocalPlayback: Bool {
+        deviceId == Self.localDeviceId
+    }
 
     var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {

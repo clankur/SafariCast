@@ -29,6 +29,7 @@ final class CastController: ObservableObject {
     @Published var debugLogs: [String] = []
 
     let discovery = CastDiscovery()
+    let sharePlay: SharePlayCoordinator
     private let client = CastClient()
     private let proxy = LocalMediaProxy()
     private let keepAlive = BackgroundKeepAlive()
@@ -55,6 +56,7 @@ final class CastController: ObservableObject {
     private var lastPlayHealthyAt: Date = .distantPast
 
     init() {
+        self.sharePlay = SharePlayCoordinator(proxy: proxy)
         loadHistory()
         loadSavedProgress()
         if let rawStyle = UserDefaults.standard.string(forKey: subtitleStyleKey),
@@ -104,6 +106,32 @@ final class CastController: ObservableObject {
     private func wireCallbacks() {
         proxy.onLog = { [weak self] msg in
             Task { @MainActor in self?.appendLog(msg) }
+        }
+
+        proxy.onUpstreamAuthFailure = { [weak self] sid, statusCode in
+            Task { @MainActor in
+                self?.sharePlay.handleProxyAuthFailure(sessionId: sid, statusCode: statusCode)
+            }
+        }
+
+        sharePlay.onLog = { [weak self] msg in
+            Task { @MainActor in self?.appendLog(msg) }
+        }
+
+        sharePlay.onWillStartLocalPlayback = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.keepAlive.stop()
+                if self.isConnected && self.mediaStatus.playerState == .playing {
+                    self.pause()
+                }
+            }
+        }
+
+        sharePlay.onSaveProgress = { [weak self] payload, pos, dur in
+            Task { @MainActor in
+                self?.recordProgress(for: payload, position: pos, duration: dur, forcePersist: true)
+            }
         }
 
         client.onLog = { [weak self] msg in
@@ -280,7 +308,40 @@ final class CastController: ObservableObject {
 
         markExtensionSetupComplete()
         appendLog("[App] Deep link received (inlineV=\(payload.inlineManifest?.count ?? 0)B, inlineA=\(payload.inlineAudioManifest?.count ?? 0)B, subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
+
+        // If a SharePlay session is already active, handle refresh or live episode switch!
+        if sharePlay.isSharePlayActive {
+            currentPayload = payload
+            saveToHistory(payload)
+            if sharePlay.needsSafariRefresh {
+                sharePlay.handleIncomingRefreshPayload(payload)
+            } else {
+                sharePlay.startSharePlay(payload: payload)
+            }
+            return
+        }
+
+        // If the user picked "SharePlay" in Safari, open straight into the SharePlay player!
+        if payload.wantsLocalPlayback {
+            startSharePlay(payload: payload)
+            return
+        }
+
         startCasting(payload: payload)
+    }
+
+    func watchLocally(payload: CastPayload, startTime: Double? = nil) {
+        currentPayload = payload
+        saveToHistory(payload)
+        let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
+        sharePlay.watchLocally(payload: payload, startTime: resumeStart)
+    }
+
+    func startSharePlay(payload: CastPayload, startTime: Double? = nil) {
+        currentPayload = payload
+        saveToHistory(payload)
+        let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
+        sharePlay.startSharePlay(payload: payload, startTime: resumeStart)
     }
 
     func selectDevice(_ device: CastDevice) {
@@ -334,6 +395,9 @@ final class CastController: ObservableObject {
     }
 
     func startCasting(payload: CastPayload, startTime: Double? = nil) {
+        if sharePlay.isLocalModeActive {
+            sharePlay.exitLocalMode()
+        }
         // Persist the outgoing video's progress before switching to another item
         if let prev = currentPayload,
            Self.progressKey(for: prev) != Self.progressKey(for: payload),

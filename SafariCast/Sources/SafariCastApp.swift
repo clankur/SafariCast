@@ -7,7 +7,7 @@ struct SafariCastApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(controller: controller, discovery: controller.discovery)
+            RootView(controller: controller, discovery: controller.discovery, sharePlay: controller.sharePlay)
                 .onOpenURL { url in
                     controller.handleIncomingURL(url)
                 }

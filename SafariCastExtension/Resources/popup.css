@@ -235,6 +235,10 @@ body {
   cursor: pointer;
 }
 
+.btn-primary.local-mode {
+  background: var(--success);
+}
+
 .btn-secondary {
   border: 1px solid var(--border);
   border-radius: 10px;

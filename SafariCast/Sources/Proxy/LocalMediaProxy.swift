@@ -27,6 +27,8 @@ final class LocalMediaProxy {
         let inlineAudioBaseURL: URL?
         let audioPlaylistURL: String?
         let audioTracks: [(label: String, language: String, url: String, inlineManifest: String?)]
+        let subtitles: [(label: String, language: String, url: String)]
+        let useLoopback: Bool
         var winningStrategy: HeaderStrategy = .full
         var playlists: [[(url: String, kind: String)]] = []
         var segmentIndexByURL: [String: (playlistIdx: Int, segIdx: Int)] = [:]
@@ -67,10 +69,29 @@ final class LocalMediaProxy {
     private(set) var lanIP: String?
 
     var onLog: ((String) -> Void)?
+    var onUpstreamAuthFailure: ((String, Int) -> Void)?
 
     var baseURLString: String? {
         guard let ip = lanIP, port > 0 else { return nil }
         return "http://\(ip):\(port)"
+    }
+
+    var loopbackBaseURLString: String? {
+        guard port > 0 else { return nil }
+        return "http://127.0.0.1:\(port)"
+    }
+
+    private func sessionBaseURLString(for sessionId: String) -> String? {
+        stateLock.lock()
+        let loopback = sessions[sessionId]?.useLoopback ?? false
+        stateLock.unlock()
+        return loopback ? loopbackBaseURLString : baseURLString
+    }
+
+    private func notifyAuthFailure(sessionId: String, statusCode: Int) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onUpstreamAuthFailure?(sessionId, statusCode)
+        }
     }
 
     private func log(_ msg: String) {
@@ -79,17 +100,24 @@ final class LocalMediaProxy {
         }
     }
 
-    func startIfNeeded() -> Bool {
+    func startIfNeeded(allowLoopbackFallback: Bool = false) -> Bool {
         stateLock.lock()
-        if listener != nil, port > 0, let ip = Self.currentWiFiIPv4() {
-            lanIP = ip
-            stateLock.unlock()
-            return true
+        if listener != nil, port > 0 {
+            if let ip = Self.currentWiFiIPv4() {
+                lanIP = ip
+                stateLock.unlock()
+                return true
+            } else if allowLoopbackFallback {
+                lanIP = "127.0.0.1"
+                stateLock.unlock()
+                return true
+            }
         }
         stateLock.unlock()
 
         stop()
-        guard let ip = Self.currentWiFiIPv4() else {
+        let resolvedIP = Self.currentWiFiIPv4() ?? (allowLoopbackFallback ? "127.0.0.1" : nil)
+        guard let ip = resolvedIP else {
             log("No Wi-Fi IPv4 address available")
             return false
         }
@@ -174,7 +202,9 @@ final class LocalMediaProxy {
         inlineAudioManifest: String? = nil,
         inlineAudioBaseURL: String? = nil,
         audioPlaylistURL: String? = nil,
-        audioTracks: [(label: String, language: String, url: String, inlineManifest: String?)] = []
+        audioTracks: [(label: String, language: String, url: String, inlineManifest: String?)] = [],
+        subtitles: [(label: String, language: String, url: String)] = [],
+        useLoopback: Bool = false
     ) -> String {
         let sid = UUID().uuidString.prefix(8).lowercased()
         var origin: String?
@@ -198,7 +228,9 @@ final class LocalMediaProxy {
             inlineAudioManifest: inlineAudioManifest,
             inlineAudioBaseURL: audioBase,
             audioPlaylistURL: audioPlaylistURL,
-            audioTracks: audioTracks
+            audioTracks: audioTracks,
+            subtitles: subtitles,
+            useLoopback: useLoopback
         )
         stateLock.unlock()
         clearSegmentCache()
@@ -206,13 +238,63 @@ final class LocalMediaProxy {
     }
 
     func inlinePlaylistURL(sessionId: String) -> String? {
-        guard let base = baseURLString else { return nil }
+        guard let base = sessionBaseURLString(for: sessionId) else { return nil }
         return "\(base)/inline.m3u8?s=\(sessionId)"
+    }
+
+    /// Builds a loopback (`127.0.0.1`) playback URL for in-app `AVPlayer` / SharePlay (works on Wi-Fi and 5G).
+    func localPlaybackURL(for payload: CastPayload) -> (url: URL, sessionId: String)? {
+        guard startIfNeeded(allowLoopbackFallback: true), let base = loopbackBaseURLString else { return nil }
+        let cleanBaseURL = payload.url.components(separatedBy: "#").first ?? payload.url
+        let proxyAudioTracks: [(label: String, language: String, url: String, inlineManifest: String?)] = (payload.audioTracks ?? []).map {
+            (label: $0.label, language: $0.language ?? "und", url: $0.url, inlineManifest: $0.inlineManifest)
+        }
+        let proxySubs: [(label: String, language: String, url: String)] = (payload.subtitles ?? []).map {
+            (label: $0.label, language: $0.language ?? "en", url: $0.url)
+        }
+        let sid = registerSession(
+            referer: payload.referer,
+            userAgent: payload.userAgent,
+            cookies: payload.cookies,
+            inlineManifest: payload.inlineManifest,
+            inlineBaseURL: cleanBaseURL,
+            inlineAudioManifest: payload.inlineAudioManifest,
+            inlineAudioBaseURL: payload.audioBaseURL,
+            audioPlaylistURL: payload.audioPlaylistURL,
+            audioTracks: proxyAudioTracks,
+            subtitles: proxySubs,
+            useLoopback: true
+        )
+
+        if let inline = payload.inlineManifest, !inline.isEmpty,
+           let inlineStr = inlinePlaylistURL(sessionId: sid),
+           let u = URL(string: inlineStr) {
+            return (u, sid)
+        }
+
+        if payload.isHLS {
+            if !proxySubs.isEmpty {
+                let encoded = Self.base64URLEncode(Data(payload.url.utf8))
+                if let u = URL(string: "\(base)/local_master.m3u8?s=\(sid)&u=\(encoded)") {
+                    return (u, sid)
+                }
+            }
+            if let proxied = proxiedURL(for: payload.url, sessionId: sid, kind: "m3u8"),
+               let u = URL(string: proxied) {
+                return (u, sid)
+            }
+        }
+
+        if let proxied = proxiedURL(for: payload.url, sessionId: sid, kind: "media"),
+           let u = URL(string: proxied) {
+            return (u, sid)
+        }
+        return nil
     }
 
     /// `kind`: "m3u8" | "seg_ts" | "seg_fmp4" | "key" | "map" | "vtt" | "media"
     func proxiedURL(for upstreamURL: String, sessionId: String, kind: String = "media") -> String? {
-        guard let base = baseURLString else { return nil }
+        guard let base = sessionBaseURLString(for: sessionId) else { return nil }
         let encoded = Self.base64URLEncode(Data(upstreamURL.utf8))
         let path: String
         switch kind {
@@ -317,8 +399,81 @@ final class LocalMediaProxy {
             return
         }
 
-        // Serve client-side decrypted inline M3U8 playlists captured from Safari
+        // Serve client-side decrypted inline M3U8 playlists and AVPlayer subtitle/master wrappers
         let lowerPath = comps.path.lowercased()
+        if lowerPath == "/sub_playlist.m3u8" {
+            stateLock.lock()
+            let session = sessions[sid]
+            stateLock.unlock()
+            guard let session,
+                  let idx = qItems.first(where: { $0.name == "i" })?.value.flatMap(Int.init),
+                  idx >= 0, idx < session.subtitles.count,
+                  let vttURL = proxiedURL(for: session.subtitles[idx].url, sessionId: sid, kind: "vtt") else {
+                sendSimple(conn: conn, status: "404 Not Found", body: "Subtitle playlist not found")
+                return
+            }
+            let body = [
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                "#EXT-X-TARGETDURATION:14400",
+                "#EXT-X-MEDIA-SEQUENCE:0",
+                "#EXT-X-PLAYLIST-TYPE:VOD",
+                "#EXTINF:14400.0,",
+                vttURL,
+                "#EXT-X-ENDLIST"
+            ].joined(separator: "\n")
+            let bodyData = Data(body.utf8)
+            let headers = [
+                "HTTP/1.1 200 OK",
+                "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
+                "Content-Length: \(bodyData.count)",
+                "Access-Control-Allow-Origin: *",
+                "Cache-Control: no-cache",
+                "Connection: close",
+                "", ""
+            ].joined(separator: "\r\n")
+            var resp = Data(headers.utf8)
+            if method != "HEAD" { resp.append(bodyData) }
+            sendAndClose(conn: conn, data: resp)
+            return
+        }
+
+        if lowerPath == "/local_master.m3u8" {
+            stateLock.lock()
+            let session = sessions[sid]
+            stateLock.unlock()
+            guard let session,
+                  let proxyBase = sessionBaseURLString(for: sid),
+                  let uEncoded = qItems.first(where: { $0.name == "u" })?.value,
+                  let uData = Self.base64URLDecode(uEncoded),
+                  let uString = String(data: uData, encoding: .utf8),
+                  let videoURI = proxiedURL(for: uString, sessionId: sid, kind: "m3u8") else {
+                sendSimple(conn: conn, status: "404 Not Found", body: "Local master not found")
+                return
+            }
+            var lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
+            let subLines = Self.subtitleMediaLines(for: session, sid: sid, proxyBase: proxyBase)
+            lines.append(contentsOf: subLines)
+            let subAttr = subLines.isEmpty ? "" : ",SUBTITLES=\"sc-subs\""
+            lines.append("#EXT-X-STREAM-INF:BANDWIDTH=4500000\(subAttr)")
+            lines.append(videoURI)
+            let body = lines.joined(separator: "\n")
+            let bodyData = Data(body.utf8)
+            let headers = [
+                "HTTP/1.1 200 OK",
+                "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
+                "Content-Length: \(bodyData.count)",
+                "Access-Control-Allow-Origin: *",
+                "Cache-Control: no-cache",
+                "Connection: close",
+                "", ""
+            ].joined(separator: "\r\n")
+            var resp = Data(headers.utf8)
+            if method != "HEAD" { resp.append(bodyData) }
+            sendAndClose(conn: conn, data: resp)
+            return
+        }
+
         if lowerPath == "/inline.m3u8" || lowerPath == "/inline_video.m3u8" || lowerPath == "/inline_audio.m3u8" {
             stateLock.lock()
             let session = sessions[sid]
@@ -375,7 +530,8 @@ final class LocalMediaProxy {
                     return
                 }
                 let hasSeparateAudio = (session.inlineAudioManifest?.isEmpty == false) || (session.audioPlaylistURL?.isEmpty == false) || !session.audioTracks.isEmpty
-                if hasSeparateAudio, !manifest.contains("#EXT-X-STREAM-INF"), let proxyBase = baseURLString {
+                let hasLocalSubs = session.useLoopback && !session.subtitles.isEmpty
+                if (hasSeparateAudio || hasLocalSubs), !manifest.contains("#EXT-X-STREAM-INF"), let proxyBase = sessionBaseURLString(for: sid) {
                     var mediaLines: [String] = []
                     if !session.audioTracks.isEmpty {
                         for (idx, trk) in session.audioTracks.enumerated() {
@@ -393,7 +549,7 @@ final class LocalMediaProxy {
                             mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"\(safeName.isEmpty ? "Audio \(idx + 1)" : safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=YES,URI=\"\(uri)\"")
                         }
                     }
-                    if mediaLines.isEmpty {
+                    if mediaLines.isEmpty && hasSeparateAudio {
                         let audioURI: String
                         if session.inlineAudioManifest?.isEmpty == false {
                             audioURI = "\(proxyBase)/inline_audio.m3u8?s=\(sid)"
@@ -407,18 +563,22 @@ final class LocalMediaProxy {
                             mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"Audio\",LANGUAGE=\"und\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioURI)\"")
                         }
                     }
+                    let subLines = hasLocalSubs ? Self.subtitleMediaLines(for: session, sid: sid, proxyBase: proxyBase) : []
                     let videoURI = "\(proxyBase)/inline_video.m3u8?s=\(sid)"
-                    if !mediaLines.isEmpty {
+                    if !mediaLines.isEmpty || !subLines.isEmpty {
                         var lines = [
                             "#EXTM3U",
                             "#EXT-X-VERSION:6",
                             "#EXT-X-INDEPENDENT-SEGMENTS"
                         ]
                         lines.append(contentsOf: mediaLines)
-                        lines.append("#EXT-X-STREAM-INF:BANDWIDTH=4500000,AUDIO=\"sc-audio\"")
+                        lines.append(contentsOf: subLines)
+                        let audioAttr = mediaLines.isEmpty ? "" : ",AUDIO=\"sc-audio\""
+                        let subAttr = subLines.isEmpty ? "" : ",SUBTITLES=\"sc-subs\""
+                        lines.append("#EXT-X-STREAM-INF:BANDWIDTH=4500000\(audioAttr)\(subAttr)")
                         lines.append(videoURI)
                         rewritten = lines.joined(separator: "\n")
-                        label = "synthesized A+V master m3u8 (\(rewritten.count)B, \(mediaLines.count) audio)"
+                        label = "synthesized master m3u8 (\(rewritten.count)B, \(mediaLines.count) audio, \(subLines.count) sub)"
                     } else {
                         let base = session.inlineBaseURL ?? URL(string: "https://localhost/")!
                         rewritten = rewriteM3U8(manifest, baseURL: base, sessionId: sid)
@@ -589,6 +749,9 @@ final class LocalMediaProxy {
                       let data,
                       let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
                     self.log("m3u8 upstream failed: HTTP \(http.statusCode) (\(url.host ?? ""))")
+                    if http.statusCode == 401 || http.statusCode == 403 {
+                        self.notifyAuthFailure(sessionId: sessionId, statusCode: http.statusCode)
+                    }
                     self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Upstream returned HTTP \(http.statusCode)")
                     return
                 }
@@ -1043,6 +1206,16 @@ final class LocalMediaProxy {
     }
 
     // MARK: - Helpers
+
+    private static func subtitleMediaLines(for session: SessionConfig, sid: String, proxyBase: String) -> [String] {
+        session.subtitles.enumerated().map { idx, sub in
+            let safeName = sub.label.replacingOccurrences(of: "\"", with: "")
+            let safeLang = sub.language.isEmpty ? "en" : sub.language.replacingOccurrences(of: "\"", with: "")
+            let defFlag = idx == 0 ? "YES" : "NO"
+            let uri = "\(proxyBase)/sub_playlist.m3u8?s=\(sid)&i=\(idx)"
+            return "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"sc-subs\",NAME=\"\(safeName.isEmpty ? "Subtitles \(idx + 1)" : safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=YES,URI=\"\(uri)\""
+        }
+    }
 
     static func convertSRTToVTT(_ srt: String) -> String {
         let normalized = srt

@@ -3,6 +3,7 @@ import SwiftUI
 struct RootView: View {
     @ObservedObject var controller: CastController
     @ObservedObject var discovery: CastDiscovery
+    @ObservedObject var sharePlay: SharePlayCoordinator
 
     @State private var isScrubbing: Bool = false
     @State private var scrubPosition: Double = 0
@@ -13,132 +14,686 @@ struct RootView: View {
     @State private var showCastLinkSheet: Bool = false
     @State private var showJumpAlert: Bool = false
     @State private var jumpTimeInput: String = ""
+    @State private var doubleTapFeedback: String? = nil
     @AppStorage("SafariCast.quickSkipSeconds") private var quickSkipSeconds: Int = 85
+    @Environment(\.openURL) private var openURL
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var activePayload: CastPayload? {
+        sharePlay.isLocalModeActive ? (sharePlay.activePayload ?? controller.currentPayload) : controller.currentPayload
+    }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    devicePickerCard
+        let isLandscapeVideo = (verticalSizeClass == .compact && sharePlay.isLocalModeActive)
 
-                    if let error = controller.errorMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
-                            Text(error)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if controller.currentPayload != nil {
-                                Button("Retry") {
-                                    controller.retryCurrentCast()
-                                }
-                                .font(.caption.weight(.bold))
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+        if isLandscapeVideo {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                EmbeddedAVPlayerView(player: sharePlay.player)
+                    .ignoresSafeArea()
+                if sharePlay.isWaitingForHostStream {
+                    waitingOverlay
+                }
+            }
+            .sheet(item: $sharePlay.shareSheetActivity) { activity in
+                GroupActivitySharingSheet(activity: activity)
+            }
+        } else {
+            NavigationStack {
+                VStack(spacing: 0) {
+                    // Unified YouTube-style 16:9 top stage when a video is active
+                    if let payload = activePayload {
+                        unifiedStage(payload)
+                            .frame(maxWidth: 780)
+                    }
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            statusAndErrorBanners
+
+                            if let payload = activePayload {
+                                unifiedMetadataAndControls(payload)
+                            } else {
+                                devicePickerCard
+                                emptyCastCard
+                            }
+
+                            if !controller.history.isEmpty {
+                                recentHistorySection
                             }
                         }
-                        .padding(12)
-                        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                    } else if let info = controller.statusBanner {
-                        bannerView(
-                            text: info,
-                            tint: controller.statusBannerIsSuccess ? .green : .blue,
-                            icon: controller.statusBannerIsSuccess ? "checkmark.circle.fill" : "info.circle.fill",
-                            actionTitle: controller.showRestartInBanner ? "Restart" : nil,
-                            onAction: controller.showRestartInBanner ? { controller.restartFromBeginning() } : nil,
-                            onDismiss: { controller.dismissStatusBanner() }
-                        )
+                        .padding()
+                        .frame(maxWidth: 680)
+                        .frame(maxWidth: .infinity)
                     }
-
-                    if let payload = controller.currentPayload {
-                        nowCastingCard(payload)
-                        remoteControlCard(payload)
-                    } else {
-                        emptyCastCard
-                    }
-
-                    if !controller.history.isEmpty {
-                        recentHistorySection
+                    .refreshable {
+                        controller.refreshDevices()
                     }
                 }
-                .padding()
-                .frame(maxWidth: 680)
-                .frame(maxWidth: .infinity)
-            }
-            .refreshable {
-                controller.refreshDevices()
-            }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("SafariCast")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showCastLinkSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("Cast a Video Link")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showSettingsSheet = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("Settings")
-                }
-            }
-            .sheet(isPresented: $showCastLinkSheet) {
-                CastLinkSheet(controller: controller)
-            }
-            .sheet(isPresented: $showSettingsSheet) {
-                SettingsSheet(
-                    controller: controller,
-                    quickSkipSeconds: $quickSkipSeconds,
-                    isExtensionEnabled: controller.isExtensionSetupComplete,
-                    onOpenSetupGuide: {
-                        showSettingsSheet = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            showSetupSheet = true
+                .background(Color(.systemGroupedBackground))
+                .navigationTitle("SafariCast")
+                .navigationBarTitleDisplayMode(activePayload != nil ? .inline : .large)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showCastLinkSheet = true
+                        } label: {
+                            Image(systemName: "plus")
                         }
+                        .accessibilityLabel("Cast a Video Link")
                     }
-                )
-            }
-            .sheet(isPresented: $showSetupSheet) {
-                SafariSetupSheet(
-                    isAlreadyEnabled: controller.isExtensionSetupComplete,
-                    onMarkComplete: { controller.markExtensionSetupComplete() }
-                )
-            }
-            .sheet(isPresented: $showSubtitleSheet) {
-                SubtitlePickerSheet(controller: controller)
-            }
-            .sheet(isPresented: $showAudioSheet) {
-                AudioTrackPickerSheet(controller: controller)
-            }
-            .alert("Jump to Timestamp", isPresented: $showJumpAlert) {
-                TextField("e.g. 12:30 or 1:05:00", text: $jumpTimeInput)
-                    .keyboardType(.numbersAndPunctuation)
-                Button("Jump") {
-                    if let secs = Self.parseTimestamp(jumpTimeInput) {
-                        controller.seek(to: secs)
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showSettingsSheet = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                        }
+                        .accessibilityLabel("Settings")
                     }
-                    jumpTimeInput = ""
                 }
-                Button("Cancel", role: .cancel) {
-                    jumpTimeInput = ""
+                .sheet(isPresented: $showCastLinkSheet) {
+                    CastLinkSheet(controller: controller)
                 }
-            } message: {
-                Text("Enter MM:SS or HH:MM:SS to jump directly to that time.")
-            }
-            .onChange(of: discovery.devices) { _, _ in
-                controller.autoSelectPreferredDeviceIfNeeded()
+                .sheet(isPresented: $showSettingsSheet) {
+                    SettingsSheet(
+                        controller: controller,
+                        quickSkipSeconds: $quickSkipSeconds,
+                        isExtensionEnabled: controller.isExtensionSetupComplete,
+                        onOpenSetupGuide: {
+                            showSettingsSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                showSetupSheet = true
+                            }
+                        }
+                    )
+                }
+                .sheet(isPresented: $showSetupSheet) {
+                    SafariSetupSheet(
+                        isAlreadyEnabled: controller.isExtensionSetupComplete,
+                        onMarkComplete: { controller.markExtensionSetupComplete() }
+                    )
+                }
+                .sheet(isPresented: $showSubtitleSheet) {
+                    SubtitlePickerSheet(controller: controller)
+                }
+                .sheet(isPresented: $showAudioSheet) {
+                    AudioTrackPickerSheet(controller: controller)
+                }
+                .sheet(item: $sharePlay.shareSheetActivity) { activity in
+                    GroupActivitySharingSheet(activity: activity)
+                }
+                .alert("Jump to Timestamp", isPresented: $showJumpAlert) {
+                    TextField("e.g. 12:30 or 1:05:00", text: $jumpTimeInput)
+                        .keyboardType(.numbersAndPunctuation)
+                    Button("Jump") {
+                        if let secs = Self.parseTimestamp(jumpTimeInput) {
+                            controller.seek(to: secs)
+                        }
+                        jumpTimeInput = ""
+                    }
+                    Button("Cancel", role: .cancel) {
+                        jumpTimeInput = ""
+                    }
+                } message: {
+                    Text("Enter MM:SS or HH:MM:SS to jump directly to that time.")
+                }
+                .onChange(of: discovery.devices) { _, _ in
+                    controller.autoSelectPreferredDeviceIfNeeded()
+                }
             }
         }
     }
 
-    // MARK: - Device Picker
+    // MARK: - Unified 16:9 Top Stage (SharePlay AVPlayer OR YouTube-Style Cast Canvas)
+
+    @ViewBuilder
+    private func unifiedStage(_ payload: CastPayload) -> some View {
+        if sharePlay.isLocalModeActive {
+            ZStack {
+                Color.black
+                EmbeddedAVPlayerView(player: sharePlay.player)
+                if sharePlay.isWaitingForHostStream {
+                    waitingOverlay
+                }
+            }
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .background(Color.black)
+        } else {
+            castCanvasStage(payload)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// YouTube-style 16:9 cast canvas: poster backdrop, double-tap left/right ±15s,
+    /// tap Play/Pause, stop button, and bottom interactive scrubber.
+    private func castCanvasStage(_ payload: CastPayload) -> some View {
+        let duration = max(1, controller.mediaStatus.duration > 0 ? controller.mediaStatus.duration : (payload.duration ?? 0))
+        let displayTime = isScrubbing ? scrubPosition : controller.mediaStatus.currentTime
+        let progress = min(1, max(0, displayTime / duration))
+
+        return ZStack {
+            // Backdrop artwork with dark scrim
+            if let artStr = payload.artworkURL, let artURL = URL(string: artStr) {
+                AsyncImage(url: artURL) { phase in
+                    switch phase {
+                    case .success(let img):
+                        img
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .blur(radius: 14)
+                            .overlay(Color.black.opacity(0.55))
+                    default:
+                        LinearGradient(
+                            colors: [Color(red: 0.08, green: 0.14, blue: 0.28), Color.black],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    }
+                }
+            } else {
+                LinearGradient(
+                    colors: [Color(red: 0.08, green: 0.14, blue: 0.28), Color.black],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+
+            // Double-tap left (-15s) & right (+15s) gesture zones (YouTube-style)
+            HStack(spacing: 0) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        controller.seekRelative(-15)
+                        flashGesture("-15s")
+                    }
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        controller.seekRelative(15)
+                        flashGesture("+15s")
+                    }
+            }
+
+            VStack(spacing: 0) {
+                // Top row: Casting status badge + Stop button
+                HStack {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(controller.isConnected ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(controller.selectedDevice.map { "Casting • \($0.name)" } ?? "Select Output Below")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+
+                    Spacer()
+
+                    Button {
+                        controller.stopCasting()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.red)
+                            .frame(width: 30, height: 30)
+                            .background(Color.black.opacity(0.55), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop Casting")
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+
+                Spacer()
+
+                // Center transport controls (tap buttons OR double-tap sides)
+                HStack(spacing: 34) {
+                    Button {
+                        controller.seekRelative(-15)
+                        flashGesture("-15s")
+                    } label: {
+                        Image(systemName: "gobackward.15")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.38), in: Circle())
+                    }
+
+                    Button {
+                        controller.togglePlayPause()
+                    } label: {
+                        Image(systemName: controller.mediaStatus.playerState == .playing ? "pause.fill" : "play.fill")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 58, height: 58)
+                            .background(Color.accentColor.opacity(0.95), in: Circle())
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                    }
+
+                    Button {
+                        controller.seekRelative(15)
+                        flashGesture("+15s")
+                    } label: {
+                        Image(systemName: "goforward.15")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.38), in: Circle())
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                // Bottom interactive scrubber + timestamps
+                VStack(spacing: 4) {
+                    GeometryReader { geo in
+                        let width = max(1, geo.size.width)
+                        let thumbX = width * progress
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.28))
+                                .frame(height: 4)
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: thumbX, height: 4)
+                            Circle()
+                                .fill(Color.white)
+                                .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                                .frame(width: isScrubbing ? 20 : 14, height: isScrubbing ? 20 : 14)
+                                .offset(x: min(max(0, thumbX - (isScrubbing ? 10 : 7)), width - (isScrubbing ? 20 : 14)))
+                        }
+                        .frame(height: 24)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let frac = min(1, max(0, value.location.x / width))
+                                    scrubPosition = frac * duration
+                                    if !isScrubbing { isScrubbing = true }
+                                }
+                                .onEnded { value in
+                                    let frac = min(1, max(0, value.location.x / width))
+                                    let target = frac * duration
+                                    scrubPosition = target
+                                    isScrubbing = false
+                                    controller.seek(to: target)
+                                }
+                        )
+                    }
+                    .frame(height: 24)
+
+                    HStack {
+                        Button {
+                            jumpTimeInput = Self.formatTime(displayTime)
+                            showJumpAlert = true
+                        } label: {
+                            Text(Self.formatTime(displayTime))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Elapsed time \(Self.formatTime(displayTime)). Tap to jump.")
+
+                        Spacer()
+
+                        Text(duration > 1 ? Self.formatTime(duration) : "--:--")
+                    }
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
+
+            if let feedback = doubleTapFeedback {
+                Text(feedback)
+                    .font(.headline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .transition(.opacity)
+            }
+        }
+        .clipped()
+    }
+
+    private func flashGesture(_ label: String) {
+        withAnimation(.easeOut(duration: 0.12)) {
+            doubleTapFeedback = label
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+            withAnimation(.easeIn(duration: 0.2)) {
+                if doubleTapFeedback == label {
+                    doubleTapFeedback = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Unified Metadata, Action Pills & TV Volume Strip
+
+    private func unifiedMetadataAndControls(_ payload: CastPayload) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Title + clean metadata line
+            VStack(alignment: .leading, spacing: 4) {
+                Text(payload.displayTitle)
+                    .font(.title3.weight(.bold))
+                    .lineLimit(2)
+
+                HStack(spacing: 6) {
+                    if sharePlay.isSharePlayActive {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text("SharePlay • \(max(1, sharePlay.participantCount)) watching")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                        Text("•").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let res = payload.resolution, !res.isEmpty {
+                        Text(res)
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text("•").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(payload.isHLS ? "HLS" : "MP4")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    if !payload.hostDomain.isEmpty {
+                        Text("•").font(.caption).foregroundStyle(.secondary)
+                        Text(payload.hostDomain)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            // Single YouTube-style horizontal control pill bar
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    outputDestinationMenu(for: payload)
+
+                    if quickSkipSeconds > 0 {
+                        Button {
+                            if sharePlay.isLocalModeActive {
+                                sharePlay.seekRelative(Double(quickSkipSeconds))
+                            } else {
+                                controller.seekRelative(Double(quickSkipSeconds))
+                            }
+                        } label: {
+                            Label("+\(quickSkipSeconds)s", systemImage: "goforward")
+                                .font(.subheadline.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 8)
+                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !sharePlay.isLocalModeActive {
+                        let subCount = payload.subtitles?.count ?? 0
+                        if subCount > 0 {
+                            Button {
+                                showSubtitleSheet = true
+                            } label: {
+                                Label(
+                                    controller.activeSubtitleTrackId == nil ? "CC (\(subCount))" : "CC On",
+                                    systemImage: controller.activeSubtitleTrackId == nil ? "captions.bubble" : "captions.bubble.fill"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(controller.activeSubtitleTrackId == nil ? Color.primary : Color.accentColor)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 8)
+                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        let audioTracks = controller.mediaStatus.audioTracks
+                        if audioTracks.count > 1 {
+                            Button {
+                                showAudioSheet = true
+                            } label: {
+                                let activeName = audioTracks.first(where: { $0.id == controller.activeAudioTrackId })?.displayLabel
+                                Label(activeName ?? "Audio", systemImage: "waveform")
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 8)
+                                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            // Safe stepped TV Volume strip (shown only when casting to a TV)
+            if !sharePlay.isLocalModeActive {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("Volume")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(controller.mediaStatus.isMuted ? "Muted" : "\(Int((controller.mediaStatus.volumeLevel * 100).rounded()))%")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.secondary.opacity(0.22))
+                                Capsule()
+                                    .fill(controller.mediaStatus.isMuted ? Color.orange.opacity(0.45) : Color.accentColor)
+                                    .frame(width: geo.size.width * min(1, max(0, controller.mediaStatus.volumeLevel)))
+                            }
+                        }
+                        .frame(height: 5)
+                    }
+                    .allowsHitTesting(false)
+
+                    HStack(spacing: 8) {
+                        Button { controller.toggleMute() } label: {
+                            Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                                .frame(width: 40, height: 36)
+                                .background(
+                                    (controller.mediaStatus.isMuted ? Color.orange.opacity(0.18) : Color(.tertiarySystemGroupedBackground)),
+                                    in: RoundedRectangle(cornerRadius: 10)
+                                )
+                        }
+                        .accessibilityLabel(controller.mediaStatus.isMuted ? "Unmute" : "Mute")
+
+                        Button { controller.stepVolume(-0.05) } label: {
+                            Image(systemName: "minus")
+                                .font(.subheadline.weight(.bold))
+                                .frame(width: 40, height: 36)
+                                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityLabel("Volume Down")
+
+                        Button { controller.stepVolume(0.05) } label: {
+                            Image(systemName: "plus")
+                                .font(.subheadline.weight(.bold))
+                                .frame(width: 40, height: 36)
+                                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityLabel("Volume Up")
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+    }
+
+    /// Single unified destination pill: switch seamlessly between Chromecast TVs and SharePlay / This Device!
+    private func outputDestinationMenu(for payload: CastPayload) -> some View {
+        let isLocal = sharePlay.isLocalModeActive
+        let isSP = sharePlay.isSharePlayActive
+        let labelText: String = {
+            if isSP { return "SharePlay (\(max(1, sharePlay.participantCount)))" }
+            if isLocal { return "This Device" }
+            return controller.selectedDevice?.name ?? "Select Output"
+        }()
+        let iconName = isSP ? "shareplay" : (isLocal ? "iphone" : "tv.and.mediabox")
+        let tint: Color = isSP ? .green : .accentColor
+
+        return Menu {
+            Section("Watch on This Device") {
+                Button {
+                    let cur = isLocal ? sharePlay.player.currentTime().seconds : controller.mediaStatus.currentTime
+                    let start = cur.isFinite && cur >= 10 ? cur : nil
+                    controller.startSharePlay(payload: payload, startTime: start)
+                } label: {
+                    Label(isSP ? "Invite / SharePlay Active" : "Watch with SharePlay", systemImage: "shareplay")
+                }
+
+                if isSP {
+                    Button {
+                        sharePlay.leaveSharePlay()
+                    } label: {
+                        Label("Leave SharePlay", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                    Button(role: .destructive) {
+                        sharePlay.endSharePlay()
+                    } label: {
+                        Label("End SharePlay for Everyone", systemImage: "xmark.circle")
+                    }
+                }
+            }
+
+            Section("Cast to TV") {
+                if discovery.devices.isEmpty {
+                    Text("No Chromecasts found on Wi-Fi")
+                } else {
+                    ForEach(discovery.devices) { device in
+                        Button {
+                            let cur = isLocal ? sharePlay.player.currentTime().seconds : controller.mediaStatus.currentTime
+                            let start = cur.isFinite && cur >= 5 ? cur : nil
+                            let needsCast = isLocal || controller.selectedDevice?.id != device.id
+                            controller.selectDevice(device)
+                            if needsCast {
+                                controller.startCasting(payload: payload, startTime: start)
+                            }
+                        } label: {
+                            HStack {
+                                Text("\(device.name) (\(device.model))")
+                                if !isLocal && controller.selectedDevice?.id == device.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Button {
+                    controller.refreshDevices()
+                } label: {
+                    Label("Rescan Wi-Fi", systemImage: "arrow.clockwise")
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                Text(labelText)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .background(tint.opacity(0.16), in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.4), lineWidth: 1))
+        }
+    }
+
+    // MARK: - Banners & Empty State
+
+    @ViewBuilder
+    private var statusAndErrorBanners: some View {
+        if sharePlay.isLocalModeActive && sharePlay.needsSafariRefresh,
+           let refStr = activePayload?.referer,
+           let refURL = URL(string: refStr) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Stream expired or IP-locked")
+                        .font(.caption.weight(.bold))
+                    Text("Open in Safari to grab your own token while staying synced.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Refresh") {
+                    openURL(refURL)
+                }
+                .font(.caption.weight(.bold))
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+        } else if sharePlay.isLocalModeActive, let spErr = sharePlay.playbackError {
+            bannerView(text: spErr, tint: .red, icon: "exclamationmark.triangle.fill")
+        } else if sharePlay.isLocalModeActive, let spStatus = sharePlay.statusMessage, !sharePlay.isWaitingForHostStream {
+            bannerView(text: spStatus, tint: .blue, icon: "info.circle.fill", onDismiss: { sharePlay.statusMessage = nil })
+        } else if !sharePlay.isLocalModeActive, let error = controller.errorMessage {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                Spacer()
+                if controller.currentPayload != nil {
+                    Button("Retry") {
+                        controller.retryCurrentCast()
+                    }
+                    .font(.caption.weight(.bold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            .padding(12)
+            .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        } else if !sharePlay.isLocalModeActive, let info = controller.statusBanner {
+            bannerView(
+                text: info,
+                tint: controller.statusBannerIsSuccess ? .green : .blue,
+                icon: controller.statusBannerIsSuccess ? "checkmark.circle.fill" : "info.circle.fill",
+                actionTitle: controller.showRestartInBanner ? "Restart" : nil,
+                onAction: controller.showRestartInBanner ? { controller.restartFromBeginning() } : nil,
+                onDismiss: { controller.dismissStatusBanner() }
+            )
+        }
+    }
+
+    private var waitingOverlay: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .tint(.white)
+            Text(sharePlay.statusMessage ?? "Syncing stream with SharePlay…")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+        }
+        .padding(16)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
 
     private var devicePickerCard: some View {
         HStack(spacing: 12) {
@@ -191,305 +746,14 @@ struct RootView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    // MARK: - Now Casting Hero
-
-    private func nowCastingCard(_ payload: CastPayload) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            if let artStr = payload.artworkURL, let artURL = URL(string: artStr) {
-                AsyncImage(url: artURL) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    default:
-                        ZStack {
-                            Color.blue.opacity(0.18)
-                            Image(systemName: "play.tv.fill")
-                                .font(.title3)
-                                .foregroundStyle(Color.accentColor.opacity(0.7))
-                        }
-                    }
-                }
-                .frame(width: 64, height: 84)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                )
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("CASTING • \(controller.mediaStatus.playerState.displayLabel.uppercased())")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if let res = payload.resolution, !res.isEmpty {
-                        Text(res)
-                            .font(.caption2.monospaced().weight(.bold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.16), in: Capsule())
-                    }
-                    Text(payload.isHLS ? "HLS" : "MP4")
-                        .font(.caption2.monospaced().weight(.bold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.16), in: Capsule())
-                }
-
-                Text(payload.displayTitle)
-                    .font(.title3.weight(.bold))
-                    .lineLimit(2)
-
-                Text(payload.hostDomain)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(
-                colors: [Color.blue.opacity(0.18), Color.indigo.opacity(0.10)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 16)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.blue.opacity(0.25), lineWidth: 1)
-        )
-    }
-
-    // MARK: - Playback Controls
-
-    private func remoteControlCard(_ payload: CastPayload) -> some View {
-        let duration = max(1, controller.mediaStatus.duration > 0 ? controller.mediaStatus.duration : (payload.duration ?? 0))
-        let displayTime = isScrubbing ? scrubPosition : controller.mediaStatus.currentTime
-        let progress = min(1, max(0, displayTime / duration))
-
-        return VStack(spacing: 16) {
-            VStack(spacing: 8) {
-                // Custom interactive scrubber: supports BOTH tap-anywhere and smooth drag (unlike stock SwiftUI Slider)
-                GeometryReader { geo in
-                    let width = max(1, geo.size.width)
-                    let thumbX = width * progress
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.secondary.opacity(0.25))
-                            .frame(height: 6)
-                        Capsule()
-                            .fill(Color.accentColor)
-                            .frame(width: thumbX, height: 6)
-                        Circle()
-                            .fill(Color.white)
-                            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
-                            .frame(width: isScrubbing ? 24 : 18, height: isScrubbing ? 24 : 18)
-                            .offset(x: min(max(0, thumbX - (isScrubbing ? 12 : 9)), width - (isScrubbing ? 24 : 18)))
-                    }
-                    .frame(height: 32)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                let frac = min(1, max(0, value.location.x / width))
-                                scrubPosition = frac * duration
-                                if !isScrubbing { isScrubbing = true }
-                            }
-                            .onEnded { value in
-                                let frac = min(1, max(0, value.location.x / width))
-                                let target = frac * duration
-                                scrubPosition = target
-                                isScrubbing = false
-                                controller.seek(to: target)
-                            }
-                    )
-                }
-                .frame(height: 32)
-
-                HStack {
-                    Button {
-                        jumpTimeInput = Self.formatTime(displayTime)
-                        showJumpAlert = true
-                    } label: {
-                        Text(Self.formatTime(displayTime))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Elapsed time \(Self.formatTime(displayTime)). Tap to jump to timestamp.")
-
-                    Spacer()
-
-                    Text(duration > 1 ? Self.formatTime(duration) : "--:--")
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-
-            HStack(spacing: 14) {
-                Button { controller.seekRelative(-15) } label: {
-                    Image(systemName: "gobackward.15")
-                        .font(.title3.weight(.semibold))
-                        .frame(width: 48, height: 48)
-                        .background(Color(.tertiarySystemGroupedBackground), in: Circle())
-                }
-
-                Button { controller.togglePlayPause() } label: {
-                    Image(systemName: controller.mediaStatus.playerState == .playing ? "pause.fill" : "play.fill")
-                        .font(.title2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 64, height: 64)
-                        .background(Color.accentColor, in: Circle())
-                }
-
-                Button { controller.seekRelative(15) } label: {
-                    Image(systemName: "goforward.15")
-                        .font(.title3.weight(.semibold))
-                        .frame(width: 48, height: 48)
-                        .background(Color(.tertiarySystemGroupedBackground), in: Circle())
-                }
-
-                if quickSkipSeconds > 0 {
-                    Button { controller.seekRelative(Double(quickSkipSeconds)) } label: {
-                        Text("+\(quickSkipSeconds)s")
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(minWidth: 52, minHeight: 48)
-                            .padding(.horizontal, 6)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    }
-                    .accessibilityLabel("Skip forward \(quickSkipSeconds) seconds")
-                }
-
-                Button { controller.stopCasting() } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.headline)
-                        .foregroundStyle(.red)
-                        .frame(width: 48, height: 48)
-                        .background(Color.red.opacity(0.14), in: Circle())
-                }
-            }
-            .buttonStyle(.plain)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text("Volume")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(controller.mediaStatus.isMuted ? "Muted" : "\(Int((controller.mediaStatus.volumeLevel * 100).rounded()))%")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
-                    }
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.secondary.opacity(0.22))
-                            Capsule()
-                                .fill(controller.mediaStatus.isMuted ? Color.orange.opacity(0.45) : Color.accentColor)
-                                .frame(width: geo.size.width * min(1, max(0, controller.mediaStatus.volumeLevel)))
-                        }
-                    }
-                    .frame(height: 5)
-                }
-                .allowsHitTesting(false)
-
-                HStack(spacing: 8) {
-                    Button { controller.toggleMute() } label: {
-                        Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
-                            .frame(width: 40, height: 36)
-                            .background(
-                                (controller.mediaStatus.isMuted ? Color.orange.opacity(0.18) : Color(.secondarySystemGroupedBackground)),
-                                in: RoundedRectangle(cornerRadius: 10)
-                            )
-                    }
-                    .accessibilityLabel(controller.mediaStatus.isMuted ? "Unmute" : "Mute")
-
-                    Button { controller.stepVolume(-0.05) } label: {
-                        Image(systemName: "minus")
-                            .font(.subheadline.weight(.bold))
-                            .frame(width: 40, height: 36)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .accessibilityLabel("Volume Down")
-
-                    Button { controller.stepVolume(0.05) } label: {
-                        Image(systemName: "plus")
-                            .font(.subheadline.weight(.bold))
-                            .frame(width: 40, height: 36)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .accessibilityLabel("Volume Up")
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-
-            let subCount = payload.subtitles?.count ?? 0
-            let audioTracks = controller.mediaStatus.audioTracks
-            if subCount > 0 || audioTracks.count > 1 {
-                HStack(spacing: 10) {
-                    if subCount > 0 {
-                        Button {
-                            showSubtitleSheet = true
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Subtitles")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(controller.activeSubtitleTrackId == nil ? "Off (\(subCount) avail)" : "On (.vtt)")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(11)
-                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if audioTracks.count > 1 {
-                        Button {
-                            showAudioSheet = true
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Audio Track")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                let activeName = audioTracks.first(where: { $0.id == controller.activeAudioTrackId })?.displayLabel
-                                Text("\(activeName ?? "Default") (\(audioTracks.count))")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(11)
-                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    // MARK: - Empty / Setup / History
-
     private var emptyCastCard: some View {
         VStack(spacing: 10) {
             Image(systemName: "play.tv.fill")
                 .font(.system(size: 38))
                 .foregroundStyle(Color.accentColor)
-            Text("Ready to Cast from Safari")
+            Text("Ready to Cast or SharePlay")
                 .font(.headline)
-            Text("Play any video in Safari, tap the floating Cast button on the video or open the SafariCast extension, and tap Cast to TV.")
+            Text("Play any video in Safari, tap the floating Cast button or SafariCast extension, and pick a TV or SharePlay.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -506,15 +770,23 @@ struct RootView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
+    // MARK: - Recent Videos Queue
+
     private var recentHistorySection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Recent Casts")
+            Text("Recent")
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 4)
             ForEach(controller.history) { item in
                 let saved = controller.savedProgress(for: item.payload)
                 Button {
-                    controller.startCasting(payload: item.payload)
+                    if sharePlay.isSharePlayActive {
+                        controller.startSharePlay(payload: item.payload)
+                    } else if sharePlay.isLocalModeActive {
+                        controller.watchLocally(payload: item.payload)
+                    } else {
+                        controller.startCasting(payload: item.payload)
+                    }
                 } label: {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 12) {
@@ -534,7 +806,7 @@ struct RootView: View {
                                         }
                                     }
                                 }
-                                .frame(width: 40, height: 50)
+                                .frame(width: 56, height: 36)
                                 .clipShape(RoundedRectangle(cornerRadius: 7))
                             }
 
@@ -557,7 +829,7 @@ struct RootView: View {
                             }
                             Spacer()
                             Image(systemName: "play.circle.fill")
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(sharePlay.isSharePlayActive ? Color.green : Color.accentColor)
                         }
                         if let saved, saved.duration > 0 {
                             GeometryReader { geo in
@@ -581,13 +853,19 @@ struct RootView: View {
                         Button {
                             controller.startCasting(payload: item.payload, startTime: saved.position)
                         } label: {
-                            Label("Resume from \(Self.formatTime(saved.position))", systemImage: "play.fill")
+                            Label("Resume on TV from \(Self.formatTime(saved.position))", systemImage: "tv")
                         }
                     }
                     Button {
                         controller.startCasting(payload: item.payload, startTime: 0)
                     } label: {
-                        Label("Play from Beginning", systemImage: "backward.end.fill")
+                        Label("Cast from Beginning", systemImage: "backward.end.fill")
+                    }
+                    Divider()
+                    Button {
+                        controller.startSharePlay(payload: item.payload)
+                    } label: {
+                        Label("Watch with SharePlay", systemImage: "shareplay")
                     }
                 }
             }
@@ -779,14 +1057,14 @@ struct CastLinkSheet: View {
                     Button {
                         castLink(urlText)
                     } label: {
-                        Text("Cast to TV")
+                        Text("Open in SafariCast")
                             .font(.headline)
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
                     .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .navigationTitle("Cast a Link")
+            .navigationTitle("Open a Link")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -830,7 +1108,11 @@ struct CastLinkSheet: View {
             audioBaseURL: nil,
             audioPlaylistURL: nil
         )
-        controller.startCasting(payload: payload)
+        if controller.discovery.devices.isEmpty {
+            controller.watchLocally(payload: payload)
+        } else {
+            controller.startCasting(payload: payload)
+        }
         dismiss()
     }
 }

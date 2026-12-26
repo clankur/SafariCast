@@ -20,12 +20,15 @@
 		661E7BEE8E1A31FCDB71F551 /* BackgroundKeepAlive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E402B774F86A958E2D1591D /* BackgroundKeepAlive.swift */; };
 		6B42EB7D286C55D9E1C8D819 /* background.js in Resources */ = {isa = PBXBuildFile; fileRef = 627865BD59A24A49011C5971 /* background.js */; };
 		7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */; };
+		9875301B2A6C63DFCF835FDC /* WatchTogetherPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DC27D3E6B548EF0667655BE /* WatchTogetherPlayerView.swift */; };
 		A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B693A398846ECF001C24152 /* SafariCastApp.swift */; };
 		B538FBB486E0A6C295C8BEE6 /* popup.css in Resources */ = {isa = PBXBuildFile; fileRef = 94767542F473745B25E34371 /* popup.css */; };
+		C7AE84877C0E6B6802A8C2E1 /* SharePlayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA6A88E0142B2A284CE6BC83 /* SharePlayCoordinator.swift */; };
 		C91C615F7ECA77D5D9D92FE2 /* popup.html in Resources */ = {isa = PBXBuildFile; fileRef = 1266364C3F61D9B6D1D11C80 /* popup.html */; };
 		CF503F568662B69ED9AF2E5C /* CastDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23D89274AF678C5249F55D50 /* CastDiscovery.swift */; };
 		DC6714FD9C46B6CF35B87228 /* bridge.js in Resources */ = {isa = PBXBuildFile; fileRef = 14BD896186D4D52F47A6D774 /* bridge.js */; };
 		E0002A7A51B32B7910D46AFA /* CastController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE5DF87E15472D9C130ACB65 /* CastController.swift */; };
+		E301709AE2F25F9BC7DE26DD /* WatchTogetherActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65165B77CAC7586D0514355D /* WatchTogetherActivity.swift */; };
 		E3032037FCC86F93BA8AD8E3 /* manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = A525D1B60643428F26255903 /* manifest.json */; };
 		EB21A0F41ACD89DD5532C865 /* CastProtobuf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */; };
 /* End PBXBuildFile section */
@@ -65,6 +68,8 @@
 		34A67431C7C1A5F4AAAA15D1 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		3B693A398846ECF001C24152 /* SafariCastApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariCastApp.swift; sourceTree = "<group>"; };
 		627865BD59A24A49011C5971 /* background.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = background.js; sourceTree = "<group>"; };
+		65165B77CAC7586D0514355D /* WatchTogetherActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTogetherActivity.swift; sourceTree = "<group>"; };
+		6DC27D3E6B548EF0667655BE /* WatchTogetherPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTogetherPlayerView.swift; sourceTree = "<group>"; };
 		77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastProtobuf.swift; sourceTree = "<group>"; };
 		7E86EB0FEE747E47FAE03CA7 /* detector_main.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = detector_main.js; sourceTree = "<group>"; };
 		83F9D1772297BCD33BB0F3A7 /* images */ = {isa = PBXFileReference; lastKnownFileType = folder; name = images; path = SafariCastExtension/Resources/images; sourceTree = SOURCE_ROOT; };
@@ -76,6 +81,7 @@
 		D3AFA2F4A49FEF32193F84F8 /* popup.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = popup.js; sourceTree = "<group>"; };
 		DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastModels.swift; sourceTree = "<group>"; };
 		DE5DF87E15472D9C130ACB65 /* CastController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastController.swift; sourceTree = "<group>"; };
+		EA6A88E0142B2A284CE6BC83 /* SharePlayCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharePlayCoordinator.swift; sourceTree = "<group>"; };
 		EC30EB857C81C0B5FD2D9CB3 /* SafariCast.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SafariCast.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -103,6 +109,15 @@
 			path = Proxy;
 			sourceTree = "<group>";
 		};
+		275A1FDF2F5120CC092539B4 /* SharePlay */ = {
+			isa = PBXGroup;
+			children = (
+				EA6A88E0142B2A284CE6BC83 /* SharePlayCoordinator.swift */,
+				65165B77CAC7586D0514355D /* WatchTogetherActivity.swift */,
+			);
+			path = SharePlay;
+			sourceTree = "<group>";
+		};
 		45A51DCB9FCAA6AF88BE8606 = {
 			isa = PBXGroup;
 			children = (
@@ -128,6 +143,7 @@
 			isa = PBXGroup;
 			children = (
 				34A67431C7C1A5F4AAAA15D1 /* RootView.swift */,
+				6DC27D3E6B548EF0667655BE /* WatchTogetherPlayerView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -184,6 +200,7 @@
 				CD7736FA0A16018372B7C277 /* Cast */,
 				F1E6291A35D7BD38DE10FCB3 /* Models */,
 				10081D80B88853C797EB8B19 /* Proxy */,
+				275A1FDF2F5120CC092539B4 /* SharePlay */,
 				A07883AA34FA8A6C72C587AD /* ViewModels */,
 				9237287B0A64ACAB8D1B611D /* Views */,
 			);
@@ -328,6 +345,9 @@
 				7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */,
 				08856B66C66AA629E2514FCA /* RootView.swift in Sources */,
 				A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */,
+				C7AE84877C0E6B6802A8C2E1 /* SharePlayCoordinator.swift in Sources */,
+				E301709AE2F25F9BC7DE26DD /* WatchTogetherActivity.swift in Sources */,
+				9875301B2A6C63DFCF835FDC /* WatchTogetherPlayerView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -346,6 +366,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = SafariCast/SafariCast.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SafariCast/Info.plist;
@@ -529,6 +550,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = SafariCast/SafariCast.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SafariCast/Info.plist;

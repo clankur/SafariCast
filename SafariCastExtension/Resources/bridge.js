@@ -508,10 +508,15 @@
     ensureOverlayMounted();
     if (!overlayBtnEl) return;
 
+    const isLocalMode = overlayState.device && overlayState.device.id === "__local__";
     const devName = overlayState.device && overlayState.device.name ? overlayState.device.name : "";
     const shortDev = devName.length > 14 ? `${devName.slice(0, 13)}…` : devName;
     if (overlayLabelEl) {
-      overlayLabelEl.textContent = (rect.width >= 380 && shortDev) ? `Cast · ${shortDev}` : "Cast";
+      if (isLocalMode) {
+        overlayLabelEl.textContent = "SharePlay";
+      } else {
+        overlayLabelEl.textContent = (rect.width >= 380 && shortDev) ? `Cast · ${shortDev}` : "Cast";
+      }
     }
 
     const wasVisible = overlayBtnEl.classList.contains("visible");
