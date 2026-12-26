@@ -840,9 +840,9 @@ struct SettingsSheet: View {
     ]
 
     private let sizePresets: [(label: String, scale: Double)] = [
-        ("Small", 0.95),
-        ("Medium", 1.15),
-        ("Large", 1.35)
+        ("Small", 0.78),
+        ("Medium", 0.95),
+        ("Large", 1.15)
     ]
 
     var body: some View {

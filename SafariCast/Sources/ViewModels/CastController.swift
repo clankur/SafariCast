@@ -22,7 +22,7 @@ final class CastController: ObservableObject {
     @Published var isExtensionSetupComplete: Bool = false
     @Published var activeSubtitleTrackId: Int?
     @Published var subtitleStylePreset: SubtitleStylePreset = .cinema
-    @Published var subtitleFontScale: Double = 1.15
+    @Published var subtitleFontScale: Double = 0.95
     @Published var history: [CastHistoryItem] = []
     @Published var savedProgress: [String: SavedPlaybackProgress] = [:]
     @Published var debugLogs: [String] = []
@@ -60,8 +60,11 @@ final class CastController: ObservableObject {
             subtitleStylePreset = parsed
         }
         let savedScale = UserDefaults.standard.double(forKey: subtitleScaleKey)
-        if savedScale >= 0.8 && savedScale <= 1.6 {
+        if savedScale >= 0.6 && savedScale <= 1.2 {
             subtitleFontScale = savedScale
+        } else if savedScale > 1.2 {
+            subtitleFontScale = 1.15
+            UserDefaults.standard.set(1.15, forKey: subtitleScaleKey)
         }
         isExtensionSetupComplete = UserDefaults.standard.bool(forKey: extensionSetupKey) || !history.isEmpty
         if isExtensionSetupComplete {

@@ -17,7 +17,7 @@ enum SubtitleStylePreset: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    func castTextTrackStyle(fontScale: Double = 1.15) -> [String: Any] {
+    func castTextTrackStyle(fontScale: Double = 0.95) -> [String: Any] {
         switch self {
         case .cinema:
             return [
