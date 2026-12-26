@@ -2,6 +2,64 @@ import Foundation
 import Network
 import Compression
 
+enum SubtitleStylePreset: String, Codable, CaseIterable, Identifiable {
+    case cinema       // Clean white bold sans-serif + crisp black outline, no box (Crunchyroll/Netflix style)
+    case yellowCinema // Warm cinema yellow bold sans-serif + crisp black outline, no box
+    case classicBox   // Clean white sans-serif with subtle translucent pill background
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .cinema: return "Cinema"
+        case .yellowCinema: return "Yellow"
+        case .classicBox: return "Soft Box"
+        }
+    }
+
+    func castTextTrackStyle(fontScale: Double = 1.15) -> [String: Any] {
+        switch self {
+        case .cinema:
+            return [
+                "backgroundColor": "#00000000",
+                "windowType": "NONE",
+                "foregroundColor": "#FFFFFFFF",
+                "edgeType": "OUTLINE",
+                "edgeColor": "#000000FF",
+                "fontGenericFamily": "SANS_SERIF",
+                "fontFamily": "Roboto, Helvetica Neue, Arial, sans-serif",
+                "fontStyle": "BOLD",
+                "fontScale": fontScale
+            ]
+        case .yellowCinema:
+            return [
+                "backgroundColor": "#00000000",
+                "windowType": "NONE",
+                "foregroundColor": "#FFF066FF",
+                "edgeType": "OUTLINE",
+                "edgeColor": "#000000FF",
+                "fontGenericFamily": "SANS_SERIF",
+                "fontFamily": "Roboto, Helvetica Neue, Arial, sans-serif",
+                "fontStyle": "BOLD",
+                "fontScale": fontScale
+            ]
+        case .classicBox:
+            return [
+                "backgroundColor": "#00000088",
+                "windowType": "ROUNDED_CORNERS",
+                "windowColor": "#00000000",
+                "foregroundColor": "#FFFFFFFF",
+                "edgeType": "DROP_SHADOW",
+                "edgeColor": "#000000CC",
+                "fontGenericFamily": "SANS_SERIF",
+                "fontFamily": "Roboto, Helvetica Neue, Arial, sans-serif",
+                "fontStyle": "NORMAL",
+                "fontScale": fontScale
+            ]
+        }
+    }
+}
+
 enum RoutingMode: String, Codable, CaseIterable, Identifiable {
     case auto
     case proxy

@@ -142,6 +142,7 @@ struct RootView: View {
             }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheet(
+                    controller: controller,
                     quickSkipSeconds: $quickSkipSeconds,
                     isExtensionEnabled: controller.isExtensionSetupComplete,
                     onOpenSetupGuide: {
@@ -823,6 +824,7 @@ struct SubtitlePickerSheet: View {
 }
 
 struct SettingsSheet: View {
+    @ObservedObject var controller: CastController
     @Binding var quickSkipSeconds: Int
     var isExtensionEnabled: Bool
     var onOpenSetupGuide: () -> Void
@@ -837,9 +839,59 @@ struct SettingsSheet: View {
         ("120s", 120)
     ]
 
+    private let sizePresets: [(label: String, scale: Double)] = [
+        ("Small", 0.95),
+        ("Medium", 1.15),
+        ("Large", 1.35)
+    ]
+
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    HStack(spacing: 8) {
+                        ForEach(SubtitleStylePreset.allCases) { preset in
+                            let selected = controller.subtitleStylePreset == preset
+                            Button(preset.label) {
+                                controller.setSubtitleStyle(preset)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(selected ? .white : .primary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                selected ? Color.accentColor : Color(.tertiarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    HStack(spacing: 8) {
+                        ForEach(sizePresets, id: \.scale) { item in
+                            let selected = abs(controller.subtitleFontScale - item.scale) < 0.05
+                            Button(item.label) {
+                                controller.setSubtitleStyle(controller.subtitleStylePreset, fontScale: item.scale)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(selected ? .white : .primary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                selected ? Color.accentColor : Color(.tertiarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("Subtitle Appearance")
+                } footer: {
+                    Text("Uses a clean sans-serif font with no dark box by default. Changes apply live to your TV.")
+                }
+
                 Section {
                     HStack(spacing: 8) {
                         ForEach(presets, id: \.seconds) { preset in

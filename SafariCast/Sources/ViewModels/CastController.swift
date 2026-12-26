@@ -21,6 +21,8 @@ final class CastController: ObservableObject {
     @Published var showRestartInBanner: Bool = false
     @Published var isExtensionSetupComplete: Bool = false
     @Published var activeSubtitleTrackId: Int?
+    @Published var subtitleStylePreset: SubtitleStylePreset = .cinema
+    @Published var subtitleFontScale: Double = 1.15
     @Published var history: [CastHistoryItem] = []
     @Published var savedProgress: [String: SavedPlaybackProgress] = [:]
     @Published var debugLogs: [String] = []
@@ -34,6 +36,8 @@ final class CastController: ObservableObject {
     private let historyKey = "SafariCast.history"
     private let progressKey = "SafariCast.savedProgress"
     private let extensionSetupKey = "SafariCast.extensionSetupComplete"
+    private let subtitleStyleKey = "SafariCast.subtitleStyle"
+    private let subtitleScaleKey = "SafariCast.subtitleScale"
     private var pendingAutoCastAfterConnect = false
     private var pendingStartTime: Double = 0
     private var pendingAutoResumed: Bool = false
@@ -51,6 +55,14 @@ final class CastController: ObservableObject {
     init() {
         loadHistory()
         loadSavedProgress()
+        if let rawStyle = UserDefaults.standard.string(forKey: subtitleStyleKey),
+           let parsed = SubtitleStylePreset(rawValue: rawStyle) {
+            subtitleStylePreset = parsed
+        }
+        let savedScale = UserDefaults.standard.double(forKey: subtitleScaleKey)
+        if savedScale >= 0.8 && savedScale <= 1.6 {
+            subtitleFontScale = savedScale
+        }
         isExtensionSetupComplete = UserDefaults.standard.bool(forKey: extensionSetupKey) || !history.isEmpty
         if isExtensionSetupComplete {
             UserDefaults.standard.set(true, forKey: extensionSetupKey)
@@ -488,6 +500,7 @@ final class CastController: ObservableObject {
             title: payload.displayTitle,
             artworkURL: payload.artworkURL,
             subtitles: resolvedSubs,
+            subtitleStyle: subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale),
             startTime: startTime
         )
 
@@ -586,11 +599,22 @@ final class CastController: ObservableObject {
 
     func selectSubtitle(trackId: Int?) {
         activeSubtitleTrackId = trackId
+        let style = subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale)
         if let id = trackId {
-            client.setActiveSubtitles([id])
+            client.setActiveSubtitles([id], style: style)
         } else {
             client.setActiveSubtitles([])
         }
+    }
+
+    func setSubtitleStyle(_ preset: SubtitleStylePreset, fontScale: Double? = nil) {
+        subtitleStylePreset = preset
+        UserDefaults.standard.set(preset.rawValue, forKey: subtitleStyleKey)
+        if let fontScale {
+            subtitleFontScale = fontScale
+            UserDefaults.standard.set(fontScale, forKey: subtitleScaleKey)
+        }
+        client.updateSubtitleStyle(subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale))
     }
 
     func stopCasting() {

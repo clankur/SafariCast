@@ -130,6 +130,7 @@ final class CastClient {
         title: String,
         artworkURL: String? = nil,
         subtitles: [(id: Int, url: String, label: String, language: String)],
+        subtitleStyle: [String: Any]? = nil,
         startTime: Double = 0
     ) {
         queue.async { [weak self] in
@@ -167,13 +168,7 @@ final class CastClient {
                         ]
                     }
                     media["tracks"] = tracks
-                    media["textTrackStyle"] = [
-                        "backgroundColor": "#00000099",
-                        "foregroundColor": "#FFFFFFFF",
-                        "edgeType": "OUTLINE",
-                        "edgeColor": "#000000FF",
-                        "fontScale": 1.0
-                    ]
+                    media["textTrackStyle"] = subtitleStyle ?? SubtitleStylePreset.cinema.castTextTrackStyle()
                     activeIds = [subtitles[0].id]
                 }
 
@@ -311,7 +306,27 @@ final class CastClient {
         }
     }
 
-    func setActiveSubtitles(_ trackIds: [Int]) {
+    func setActiveSubtitles(_ trackIds: [Int], style: [String: Any]? = nil) {
+        queue.async { [weak self] in
+            guard let self, let tid = self.appTransportId, self.currentMediaSessionId != 0 else { return }
+            var payload: [String: Any] = [
+                "type": "EDIT_TRACKS_INFO",
+                "mediaSessionId": self.currentMediaSessionId,
+                "activeTrackIds": trackIds,
+                "requestId": self.takeRequestId()
+            ]
+            if let style {
+                payload["textTrackStyle"] = style
+            }
+            self.sendJSON(
+                namespace: self.nsMedia,
+                destination: tid,
+                payload: payload
+            )
+        }
+    }
+
+    func updateSubtitleStyle(_ style: [String: Any]) {
         queue.async { [weak self] in
             guard let self, let tid = self.appTransportId, self.currentMediaSessionId != 0 else { return }
             self.sendJSON(
@@ -320,7 +335,7 @@ final class CastClient {
                 payload: [
                     "type": "EDIT_TRACKS_INFO",
                     "mediaSessionId": self.currentMediaSessionId,
-                    "activeTrackIds": trackIds,
+                    "textTrackStyle": style,
                     "requestId": self.takeRequestId()
                 ]
             )
