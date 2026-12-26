@@ -4,16 +4,15 @@ struct RootView: View {
     @ObservedObject var controller: CastController
     @ObservedObject var discovery: CastDiscovery
 
-    @State private var manualURLText: String = ""
     @State private var isScrubbing: Bool = false
     @State private var scrubPosition: Double = 0
     @State private var showSubtitleSheet: Bool = false
     @State private var showAudioSheet: Bool = false
     @State private var showSetupSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
+    @State private var showCastLinkSheet: Bool = false
     @State private var showJumpAlert: Bool = false
     @State private var jumpTimeInput: String = ""
-    @State private var copiedLogs: Bool = false
     @AppStorage("SafariCast.quickSkipSeconds") private var quickSkipSeconds: Int = 85
 
     var body: some View {
@@ -54,76 +53,33 @@ struct RootView: View {
 
                     if let payload = controller.currentPayload {
                         nowCastingCard(payload)
-                        proxyControlCard
                         remoteControlCard(payload)
                     } else {
                         emptyCastCard
                     }
 
-                    manualPasteCard
-
                     if !controller.history.isEmpty {
                         recentHistorySection
-                    }
-
-                    if !controller.debugLogs.isEmpty {
-                        DisclosureGroup {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Button {
-                                        var lines: [String] = []
-                                        if let p = controller.currentPayload {
-                                            lines.append("URL: \(p.url)")
-                                            if let r = p.referer, !r.isEmpty { lines.append("Referer: \(r)") }
-                                            lines.append("InlineV: \(p.inlineManifest?.count ?? 0)B, InlineA: \(p.inlineAudioManifest?.count ?? 0)B, Subs: \(p.subtitles?.count ?? 0)")
-                                        }
-                                        lines.append(contentsOf: controller.debugLogs)
-                                        UIPasteboard.general.string = lines.joined(separator: "\n")
-                                        copiedLogs = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                            copiedLogs = false
-                                        }
-                                    } label: {
-                                        Label(copiedLogs ? "Copied!" : "Copy Logs", systemImage: copiedLogs ? "checkmark" : "doc.on.doc")
-                                            .font(.caption.weight(.semibold))
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-
-                                    Spacer()
-
-                                    Button("Clear") {
-                                        controller.debugLogs.removeAll()
-                                    }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                }
-                                .padding(.top, 4)
-
-                                ForEach(Array(controller.debugLogs.enumerated()), id: \.offset) { _, line in
-                                    Text(line)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                            .padding(.top, 4)
-                        } label: {
-                            Text("Diagnostics (\(controller.debugLogs.count))")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .padding(14)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
                     }
                 }
                 .padding()
                 .frame(maxWidth: 680)
                 .frame(maxWidth: .infinity)
             }
+            .refreshable {
+                controller.refreshDevices()
+            }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("SafariCast")
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showCastLinkSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Cast a Video Link")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showSettingsSheet = true
@@ -132,14 +88,9 @@ struct RootView: View {
                     }
                     .accessibilityLabel("Settings")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        controller.refreshDevices()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .accessibilityLabel("Rescan TVs")
-                }
+            }
+            .sheet(isPresented: $showCastLinkSheet) {
+                CastLinkSheet(controller: controller)
             }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheet(
@@ -292,9 +243,7 @@ struct RootView: View {
                     .font(.title3.weight(.bold))
                     .lineLimit(2)
 
-                Text(controller.useLocalProxy && !controller.proxyAddressLabel.isEmpty
-                     ? "\(payload.hostDomain) → \(controller.proxyAddressLabel)"
-                     : payload.hostDomain)
+                Text(payload.hostDomain)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -314,33 +263,6 @@ struct RootView: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(Color.blue.opacity(0.25), lineWidth: 1)
         )
-    }
-
-    // MARK: - Proxy Toggle Strip
-
-    private var proxyControlCard: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(controller.useLocalProxy ? Color.green : Color.secondary)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(controller.useLocalProxy ? "Local Proxy Active" : "Direct Stream Mode")
-                    .font(.subheadline.weight(.semibold))
-                Text(controller.useLocalProxy
-                     ? "Rewriting HLS & injecting Referer, Cookie + CORS"
-                     : "TV fetches media URL directly (no phone relay)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Toggle("", isOn: Binding(
-                get: { controller.useLocalProxy },
-                set: { controller.toggleLocalProxy($0) }
-            ))
-            .labelsHidden()
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
     // MARK: - Playback Controls
@@ -394,16 +316,10 @@ struct RootView: View {
                         jumpTimeInput = Self.formatTime(displayTime)
                         showJumpAlert = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(Self.formatTime(displayTime))
-                            Image(systemName: "arrow.right.to.line")
-                                .font(.caption2)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                        Text(Self.formatTime(displayTime))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Elapsed time \(Self.formatTime(displayTime)). Tap to jump to timestamp.")
 
                     Spacer()
 
@@ -516,51 +432,55 @@ struct RootView: View {
             .padding(.vertical, 10)
             .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
-            HStack(spacing: 10) {
-                Button {
-                    showSubtitleSheet = true
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Subtitles")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        let subCount = payload.subtitles?.count ?? 0
-                        Text(subCount == 0 ? "None detected" : (controller.activeSubtitleTrackId == nil ? "Off (\(subCount) avail)" : "On (.vtt)"))
-                            .font(.subheadline.weight(.semibold))
+            let subCount = payload.subtitles?.count ?? 0
+            let audioTracks = controller.mediaStatus.audioTracks
+            if subCount > 0 || audioTracks.count > 1 {
+                HStack(spacing: 10) {
+                    if subCount > 0 {
+                        Button {
+                            showSubtitleSheet = true
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Subtitles")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(controller.activeSubtitleTrackId == nil ? "Off (\(subCount) avail)" : "On (.vtt)")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(11)
+                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(11)
-                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
 
-                Button {
-                    showAudioSheet = true
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Audio Track")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        let tracks = controller.mediaStatus.audioTracks
-                        let activeName = tracks.first(where: { $0.id == controller.activeAudioTrackId })?.displayLabel
-                        Text(tracks.isEmpty
-                             ? "Default"
-                             : (tracks.count > 1 ? "\(activeName ?? "Default") (\(tracks.count))" : (activeName ?? "Default")))
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
+                    if audioTracks.count > 1 {
+                        Button {
+                            showAudioSheet = true
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Audio Track")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                let activeName = audioTracks.first(where: { $0.id == controller.activeAudioTrackId })?.displayLabel
+                                Text("\(activeName ?? "Default") (\(audioTracks.count))")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(11)
+                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(11)
-                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    // MARK: - Empty / Setup / Manual Paste / History
+    // MARK: - Empty / Setup / History
 
     private var emptyCastCard: some View {
         VStack(spacing: 10) {
@@ -569,7 +489,7 @@ struct RootView: View {
                 .foregroundStyle(Color.accentColor)
             Text("Ready to Cast from Safari")
                 .font(.headline)
-            Text("Play any video in Safari, tap the SafariCast extension icon in the address bar, and tap Cast to TV. Ads and pop-unders are filtered automatically.")
+            Text("Play any video in Safari, tap the floating Cast button on the video or open the SafariCast extension, and tap Cast to TV.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -583,55 +503,6 @@ struct RootView: View {
         }
         .padding(20)
         .frame(maxWidth: .infinity)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    private var manualPasteCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Cast a Direct Video Link")
-                .font(.subheadline.weight(.semibold))
-            HStack(spacing: 8) {
-                TextField("https://.../playlist.m3u8 or .mp4", text: $manualURLText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .padding(10)
-                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-
-                Button("Cast") {
-                    let trimmed = manualURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    if trimmed.lowercased().hasPrefix("safaricast://"), let deep = URL(string: trimmed) {
-                        controller.handleIncomingURL(deep)
-                        return
-                    }
-                    let payload = CastPayload(
-                        url: trimmed,
-                        title: URL(string: trimmed)?.lastPathComponent,
-                        artworkURL: nil,
-                        contentType: nil,
-                        referer: nil,
-                        userAgent: nil,
-                        cookies: nil,
-                        subtitles: nil,
-                        audioTracks: nil,
-                        routing: .auto,
-                        duration: nil,
-                        resolution: nil,
-                        deviceId: nil,
-                        deviceName: nil,
-                        inlineManifest: nil,
-                        inlineAudioManifest: nil,
-                        audioBaseURL: nil,
-                        audioPlaylistURL: nil
-                    )
-                    controller.startCasting(payload: payload)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(manualURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(14)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
@@ -885,20 +756,98 @@ struct AudioTrackPickerSheet: View {
     }
 }
 
+struct CastLinkSheet: View {
+    @ObservedObject var controller: CastController
+    @Environment(\.dismiss) private var dismiss
+    @State private var urlText: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://.../playlist.m3u8 or safaricast://...", text: $urlText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                } header: {
+                    Text("Video or SafariCast Link")
+                } footer: {
+                    Text("Paste a direct .m3u8 / .mp4 stream URL or a link copied from the SafariCast extension.")
+                }
+
+                Section {
+                    Button {
+                        castLink(urlText)
+                    } label: {
+                        Text("Cast to TV")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                    .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .navigationTitle("Cast a Link")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Paste") {
+                        if let clip = UIPasteboard.general.string {
+                            urlText = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func castLink(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if trimmed.lowercased().hasPrefix("safaricast://"), let deep = URL(string: trimmed) {
+            controller.handleIncomingURL(deep)
+            dismiss()
+            return
+        }
+        let payload = CastPayload(
+            url: trimmed,
+            title: URL(string: trimmed)?.lastPathComponent,
+            artworkURL: nil,
+            contentType: nil,
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: nil,
+            resolution: nil,
+            deviceId: nil,
+            deviceName: nil,
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        controller.startCasting(payload: payload)
+        dismiss()
+    }
+}
+
 struct SettingsSheet: View {
     @ObservedObject var controller: CastController
     @Binding var quickSkipSeconds: Int
     var isExtensionEnabled: Bool
     var onOpenSetupGuide: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var copiedLogs: Bool = false
 
     private let presets: [(label: String, seconds: Int)] = [
         ("Off", 0),
         ("30s", 30),
-        ("60s", 60),
         ("85s", 85),
-        ("90s", 90),
-        ("120s", 120)
+        ("90s", 90)
     ]
 
     private let sizePresets: [(label: String, scale: Double)] = [
@@ -973,20 +922,6 @@ struct SettingsSheet: View {
                         }
                     }
                     .padding(.vertical, 4)
-
-                    Stepper(
-                        value: $quickSkipSeconds,
-                        in: 0...300,
-                        step: 5
-                    ) {
-                        HStack {
-                            Text("Custom Skip")
-                            Spacer()
-                            Text(quickSkipSeconds == 0 ? "Off" : "+\(quickSkipSeconds)s")
-                                .font(.body.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
                 } header: {
                     Text("Quick Skip Button")
                 } footer: {
@@ -1011,6 +946,54 @@ struct SettingsSheet: View {
                         }
                     }
                     .foregroundStyle(.primary)
+                }
+
+                Section("Troubleshooting") {
+                    if controller.debugLogs.isEmpty {
+                        Text("No diagnostic logs recorded yet.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        DisclosureGroup("Diagnostics (\(controller.debugLogs.count))") {
+                            HStack {
+                                Button {
+                                    var lines: [String] = []
+                                    if let p = controller.currentPayload {
+                                        lines.append("URL: \(p.url)")
+                                        if let r = p.referer, !r.isEmpty { lines.append("Referer: \(r)") }
+                                        lines.append("InlineV: \(p.inlineManifest?.count ?? 0)B, InlineA: \(p.inlineAudioManifest?.count ?? 0)B, Subs: \(p.subtitles?.count ?? 0)")
+                                    }
+                                    lines.append(contentsOf: controller.debugLogs)
+                                    UIPasteboard.general.string = lines.joined(separator: "\n")
+                                    copiedLogs = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                        copiedLogs = false
+                                    }
+                                } label: {
+                                    Label(copiedLogs ? "Copied!" : "Copy Logs", systemImage: copiedLogs ? "checkmark" : "doc.on.doc")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Spacer()
+
+                                Button("Clear") {
+                                    controller.debugLogs.removeAll()
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+
+                            ForEach(Array(controller.debugLogs.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("Settings")

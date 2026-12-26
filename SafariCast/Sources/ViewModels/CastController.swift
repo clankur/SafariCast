@@ -12,8 +12,6 @@ final class CastController: ObservableObject {
     @Published var selectedDevice: CastDevice?
     @Published var isConnected: Bool = false
     @Published var currentPayload: CastPayload?
-    @Published var useLocalProxy: Bool = true
-    @Published var proxyAddressLabel: String = ""
     @Published var mediaStatus = CastMediaStatus()
     @Published var errorMessage: String?
     @Published var statusBanner: String?
@@ -46,6 +44,7 @@ final class CastController: ObservableObject {
     private var pendingAutoResumed: Bool = false
     private var pendingRequestedDeviceId: String?
     private var pendingRequestedDeviceName: String?
+    private var useLocalProxy: Bool = true
     private var hasRetriedWithProxy = false
     private var seekHoldTarget: Double?
     private var seekHoldUntil: Date = .distantPast
@@ -229,7 +228,7 @@ final class CastController: ObservableObject {
                     self.statusBanner = "Direct playback failed (\(reason)) — retrying via Local Proxy..."
                     self.castCurrentPayload(payload)
                 } else {
-                    self.errorMessage = "TV failed to play stream (\(reason)). Try toggling Local Proxy or picking a fallback stream."
+                    self.errorMessage = "TV failed to play stream (\(reason)). Try retrying or picking another stream in Safari."
                 }
             }
         }
@@ -262,7 +261,6 @@ final class CastController: ObservableObject {
                 cookies: nil,
                 subtitles: nil,
                 audioTracks: nil,
-                routing: .auto,
                 duration: nil,
                 resolution: nil,
                 deviceId: comps.queryItems?.first(where: { $0.name == "deviceId" })?.value,
@@ -421,23 +419,15 @@ final class CastController: ObservableObject {
         }
     }
 
-    func toggleLocalProxy(_ enabled: Bool) {
-        useLocalProxy = enabled
-        guard let payload = currentPayload, isConnected else { return }
-        let resumeAt = mediaStatus.currentTime
-        castCurrentPayload(payload, startTime: resumeAt)
-    }
-
     private func castCurrentPayload(_ payload: CastPayload, startTime: Double = 0, isAutoResume: Bool = false) {
         let finalURL: String
         var resolvedSubs: [(id: Int, url: String, label: String, language: String)] = []
 
         if useLocalProxy {
-            guard proxy.startIfNeeded(), let base = proxy.baseURLString else {
+            guard proxy.startIfNeeded() else {
                 errorMessage = "Could not start local Wi-Fi proxy. Make sure Wi-Fi is connected."
                 return
             }
-            proxyAddressLabel = base.replacingOccurrences(of: "http://", with: "")
             let cleanBaseURL = payload.url.components(separatedBy: "#").first ?? payload.url
             let proxyAudioTracks: [(label: String, language: String, url: String, inlineManifest: String?)] = (payload.audioTracks ?? []).map {
                 (label: $0.label, language: $0.language ?? "und", url: $0.url, inlineManifest: $0.inlineManifest)
@@ -473,7 +463,6 @@ final class CastController: ObservableObject {
                 }
             }
         } else {
-            proxyAddressLabel = ""
             finalURL = payload.url
             if let subs = payload.subtitles, !subs.isEmpty {
                 // Always proxy subtitles for CORS + .srt/.ass -> .vtt conversion when LAN proxy is available

@@ -1,13 +1,10 @@
 let activeTabId = null;
 let activeHost = "";
-let routingMode = "auto";
 let currentStreams = [];
 let currentSubtitles = [];
 let discoveredDevices = [];
 let selectedDeviceId = "";
 let selectedDeviceName = "";
-let lastCastStream = null;
-let isCastingBusy = false;
 let preparedHeroDeepLink = "";
 let preparedHeroKey = "";
 
@@ -84,23 +81,8 @@ function showToast(msg, durationMs = 2600) {
 
 function updateCastButtonLabel() {
   const btn = document.getElementById("heroCastBtn");
-  if (!btn || isCastingBusy) return;
-  const suffix = routingMode === "proxy" ? " (Proxy)" : "";
-  btn.textContent = selectedDeviceName ? `Cast to ${selectedDeviceName}${suffix}` : `Cast to TV${suffix}`;
-}
-
-function renderInlineRemote(active) {
-  const panel = document.getElementById("inlineRemote");
-  if (!active || !active.playerState || active.playerState === "IDLE") {
-    panel.classList.add("hidden");
-    return;
-  }
-  panel.classList.remove("hidden");
-  const isPlaying = active.playerState === "PLAYING";
-  document.getElementById("remoteKicker").textContent =
-    `CASTING DIRECT • ${active.deviceName || selectedDeviceName || "TV"} (${active.playerState})`;
-  document.getElementById("remoteTitle").textContent = active.title || "Web Video";
-  document.getElementById("remPlayPause").textContent = isPlaying ? "❚❚" : "▶";
+  if (!btn) return;
+  btn.textContent = selectedDeviceName ? `Cast to ${selectedDeviceName}` : "Cast to TV";
 }
 
 function renderDevicePicker(scanning = false) {
@@ -154,9 +136,6 @@ async function discoverTVs() {
     } else if (resp && resp.error && !discoveredDevices.length) {
       showToast("Open SafariCast once to allow Local Network");
     }
-    if (resp && resp.activeCast) {
-      renderInlineRemote(resp.activeCast);
-    }
   } catch (_) {}
   renderDevicePicker(false);
 }
@@ -176,7 +155,7 @@ async function loadSavedTVState() {
   discoverTVs();
 }
 
-async function buildDeepLink(stream, forcedRouting) {
+async function buildDeepLink(stream) {
   const payload = {
     url: stream.url,
     title: stream.title,
@@ -187,7 +166,6 @@ async function buildDeepLink(stream, forcedRouting) {
     cookies: stream.cookies,
     subtitles: currentSubtitles.slice(0, 12),
     audioTracks: Array.isArray(stream.audioTracks) && stream.audioTracks.length ? stream.audioTracks.slice(0, 6) : null,
-    routing: forcedRouting || routingMode,
     duration: stream.duration || null,
     resolution: stream.resolution || null,
     deviceId: selectedDeviceId || null,
@@ -201,6 +179,10 @@ async function buildDeepLink(stream, forcedRouting) {
   return `safaricast://cast?${param}`;
 }
 
+function deepLinkCacheKey(stream) {
+  return `${stream.url}|${stream.title}|${selectedDeviceId}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}`;
+}
+
 async function prebuildHeroDeepLink() {
   const top = currentStreams && currentStreams[0];
   if (!top) {
@@ -208,11 +190,10 @@ async function prebuildHeroDeepLink() {
     preparedHeroKey = "";
     return;
   }
-  const forced = (routingMode === "proxy" || (top.inlineManifest && top.inlineManifest.length > 0)) ? "proxy" : routingMode;
-  const key = `${top.url}|${top.title}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(top.inlineManifest || "").length}|${(top.inlineAudioManifest || "").length}`;
+  const key = deepLinkCacheKey(top);
   if (key === preparedHeroKey && preparedHeroDeepLink) return;
   try {
-    preparedHeroDeepLink = await buildDeepLink(top, forced);
+    preparedHeroDeepLink = await buildDeepLink(top);
     preparedHeroKey = key;
   } catch (_) {
     preparedHeroDeepLink = "";
@@ -220,10 +201,9 @@ async function prebuildHeroDeepLink() {
   }
 }
 
-async function openInCompanionApp(stream, forcedRouting) {
+async function castStream(stream) {
   const isHero = currentStreams.length > 0 && currentStreams[0].url === stream.url;
-  const forced = forcedRouting || routingMode;
-  const key = `${stream.url}|${stream.title}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}`;
+  const key = deepLinkCacheKey(stream);
 
   let deepLink = (isHero && key === preparedHeroKey && preparedHeroDeepLink)
     ? preparedHeroDeepLink
@@ -231,17 +211,15 @@ async function openInCompanionApp(stream, forcedRouting) {
 
   if (!deepLink) {
     showToast("Preparing cast link…", 2000);
-    deepLink = await buildDeepLink(stream, forced);
+    deepLink = await buildDeepLink(stream);
   }
 
   if (activeTabId != null) {
     try {
-      // Fire synchronously to top frame (no delay) and immediately close popup so Safari's "Open in SafariCast?" prompt is focused on top
       const sendPromise = browser.tabs.sendMessage(activeTabId, {
         type: "OPEN_SAFARICAST",
         url: deepLink
       });
-      // Give message dispatch a tick before closing the popup
       sendPromise.then(() => {
         window.close();
       }).catch((err) => {
@@ -257,105 +235,6 @@ async function openInCompanionApp(stream, forcedRouting) {
   showToast("No active tab — tap Copy and paste inside SafariCast.", 3500);
 }
 
-async function castStream(stream) {
-  lastCastStream = stream;
-
-  // Explicit Proxy mode OR client-side decrypted inline manifest -> go straight to companion app proxy
-  if (routingMode === "proxy" || (stream.inlineManifest && stream.inlineManifest.length > 0)) {
-    await openInCompanionApp(stream, "proxy");
-    return;
-  }
-
-  // Hybrid Auto & Direct modes -> try Direct Cast inside the Safari extension first (never leave Safari!)
-  // Note: If external subtitles exist, direct Chromecast playback often fails CORS on subtitles unless proxied;
-  // still attempt direct cast in Direct mode, or in Auto mode when no cookies/strict proxy signals require app proxy.
-  const btn = document.getElementById("heroCastBtn");
-  isCastingBusy = true;
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = `Casting to ${selectedDeviceName || "TV"}…`;
-  }
-  showToast("Trying Direct Cast inside Safari…", 4000);
-
-  try {
-    const resp = await browser.runtime.sendNativeMessage("com.ankur.safaricast", {
-      action: "direct_cast",
-      deviceId: selectedDeviceId || "",
-      deviceName: selectedDeviceName || "",
-      url: stream.url,
-      contentType: stream.contentType || "",
-      title: stream.title || "Web Video",
-      subtitles: currentSubtitles.slice(0, 12)
-    });
-
-    isCastingBusy = false;
-    if (btn) btn.disabled = false;
-    updateCastButtonLabel();
-
-    if (resp && resp.ok) {
-      renderInlineRemote({
-        deviceName: resp.deviceName || selectedDeviceName,
-        title: resp.title || stream.title,
-        playerState: resp.status || "PLAYING"
-      });
-      showToast(`Playing directly on ${resp.deviceName || selectedDeviceName || "TV"}!`, 3000);
-      return;
-    }
-
-    // Direct cast failed! In Auto mode, seamlessly hand off to SafariCast app in Proxy mode!
-    if (routingMode === "auto") {
-      showToast("Direct blocked by CDN — switching to Proxy app…", 2000);
-      await openInCompanionApp(stream, "proxy");
-      return;
-    }
-
-    // In explicit Direct mode, stay in Safari and report reason
-    showToast(`Direct failed (${(resp && resp.reason) || "blocked"}). Switch to Proxy or Auto.`, 4000);
-  } catch (err) {
-    isCastingBusy = false;
-    if (btn) btn.disabled = false;
-    updateCastButtonLabel();
-    if (routingMode === "auto") {
-      await openInCompanionApp(stream, "proxy");
-    } else {
-      showToast("Direct cast unavailable — try Proxy mode.");
-    }
-  }
-}
-
-async function sendMediaControl(command) {
-  try {
-    const resp = await browser.runtime.sendNativeMessage("com.ankur.safaricast", {
-      action: "media_control",
-      command
-    });
-    if (command === "stop") {
-      renderInlineRemote(null);
-      showToast("Playback stopped");
-    } else if (resp && resp.activeCast) {
-      renderInlineRemote(resp.activeCast);
-    }
-  } catch (_) {}
-}
-
-function formatRelativeAge(ts) {
-  if (!ts) return "Updating…";
-  const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
-  if (mins < 1) return "Just now";
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return `${Math.floor(hrs / 24)}d ago`;
-}
-
-function renderFilterMeta(meta) {
-  const el = document.getElementById("filterMetaText");
-  if (!el || !meta) return;
-  const count = (meta.totalRuleCount || 110).toLocaleString();
-  const age = meta.lastUpdatedAt ? `• ${formatRelativeAge(meta.lastUpdatedAt)}` : "• Built-in";
-  el.textContent = `uBO Filters • ${count} rules ${age}`;
-}
-
 function renderStreams(data) {
   const shieldBtn = document.getElementById("shieldBtn");
   const shieldText = document.getElementById("shieldText");
@@ -365,18 +244,6 @@ function renderStreams(data) {
   shieldText.textContent = shieldOn
     ? (blocked > 0 ? `Shield • ${blocked}` : "Shield On")
     : "Shield Off";
-
-  const overlayBtn = document.getElementById("overlayBtn");
-  const overlayText = document.getElementById("overlayText");
-  if (overlayBtn && overlayText) {
-    const ovOn = data.overlayEnabled !== false;
-    overlayBtn.classList.toggle("on", ovOn);
-    overlayText.textContent = ovOn ? "Button On" : "Button Off";
-  }
-
-  if (data.filterMeta) {
-    renderFilterMeta(data.filterMeta);
-  }
 
   currentStreams = data.streams || [];
   currentSubtitles = data.subtitles || [];
@@ -404,16 +271,11 @@ function renderStreams(data) {
   const metaEl = document.getElementById("heroMeta");
   metaEl.innerHTML = "";
   const pills = [top.format];
-  if (top.inlineManifest) {
-    const tag = top.source === "decrypted_m3u8" ? "Decrypted" : "Cached";
-    if (top.inlineAudioManifest || top.audioPlaylistUrl) pills.push(`${tag} A+V`);
-    else if (top.needsAudioPlayHint) pills.push(`${tag} (Play for Audio)`);
-    else pills.push(tag);
-  }
   if (top.resolution) pills.push(top.resolution);
   const dur = formatDuration(top.duration);
   if (dur) pills.push(dur);
   if (currentSubtitles.length > 0) pills.push(`CC (${currentSubtitles.length})`);
+  if (top.needsAudioPlayHint) pills.push("Play for Audio");
 
   for (const label of pills) {
     const span = document.createElement("span");
@@ -428,29 +290,12 @@ function renderStreams(data) {
   document.getElementById("heroCopyBtn").onclick = async () => {
     try {
       if (top.inlineManifest) {
-        const payload = {
-          url: top.url,
-          title: top.title,
-          artworkURL: top.artworkUrl || null,
-          contentType: top.contentType,
-          referer: top.referer,
-          userAgent: top.userAgent,
-          cookies: top.cookies,
-          subtitles: currentSubtitles.slice(0, 12),
-          audioTracks: Array.isArray(top.audioTracks) && top.audioTracks.length ? top.audioTracks.slice(0, 6) : null,
-          routing: "proxy",
-          duration: top.duration || null,
-          resolution: top.resolution || null,
-          deviceId: selectedDeviceId || null,
-          deviceName: selectedDeviceName || null,
-          inlineManifest: top.inlineManifest,
-          inlineAudioManifest: top.inlineAudioManifest || null,
-          audioBaseURL: top.audioBaseUrl || null,
-          audioPlaylistURL: top.audioPlaylistUrl || null
-        };
-        const param = await encodePayloadParam(payload);
-        await navigator.clipboard.writeText(`safaricast://cast?${param}`);
-        showToast("Copied SafariCast link (with decrypted M3U8)");
+        const key = deepLinkCacheKey(top);
+        const link = (key === preparedHeroKey && preparedHeroDeepLink)
+          ? preparedHeroDeepLink
+          : await buildDeepLink(top);
+        await navigator.clipboard.writeText(link);
+        showToast("SafariCast link copied");
       } else {
         await navigator.clipboard.writeText(top.url);
         showToast("Video URL copied");
@@ -571,16 +416,6 @@ document.getElementById("tvSelect").addEventListener("change", async (e) => {
 
 document.getElementById("tvScanBtn").addEventListener("click", discoverTVs);
 
-document.querySelectorAll("#routeSeg .seg-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll("#routeSeg .seg-btn").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    routingMode = btn.dataset.mode;
-    updateCastButtonLabel();
-    prebuildHeroDeepLink();
-  });
-});
-
 document.getElementById("drawerToggle").addEventListener("click", () => {
   const list = document.getElementById("otherList");
   const arrow = document.getElementById("drawerArrow");
@@ -598,46 +433,7 @@ document.getElementById("shieldBtn").addEventListener("click", async () => {
   loadPopup();
 });
 
-document.getElementById("overlayBtn").addEventListener("click", async () => {
-  await browser.runtime.sendMessage({
-    type: "TOGGLE_OVERLAY",
-    tabId: activeTabId
-  });
-  loadPopup();
-});
-
-document.getElementById("updateFiltersBtn").addEventListener("click", async () => {
-  const btn = document.getElementById("updateFiltersBtn");
-  if (!btn || btn.disabled) return;
-  btn.disabled = true;
-  btn.textContent = "Updating…";
-  try {
-    const resp = await browser.runtime.sendMessage({ type: "UPDATE_FILTER_LISTS" });
-    if (resp && resp.ok) {
-      renderFilterMeta({ lastUpdatedAt: resp.lastUpdatedAt, totalRuleCount: resp.totalRuleCount });
-      showToast(`Updated ${(resp.totalRuleCount || 0).toLocaleString()} uBO filter rules!`);
-    } else {
-      showToast(`Filter update failed (${(resp && resp.error) || "offline"})`);
-    }
-  } catch (_) {
-    showToast("Filter update failed");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Update Filters";
-  }
-});
-
-document.getElementById("rescanBtn").addEventListener("click", triggerRescan);
 document.getElementById("emptyRescanBtn").addEventListener("click", triggerRescan);
-
-document.getElementById("remBack15").addEventListener("click", () => sendMediaControl("back15"));
-document.getElementById("remPlayPause").addEventListener("click", () => sendMediaControl("toggle"));
-document.getElementById("remFwd15").addEventListener("click", () => sendMediaControl("fwd15"));
-document.getElementById("remStop").addEventListener("click", () => sendMediaControl("stop"));
-document.getElementById("openAppBtn").addEventListener("click", () => {
-  const target = lastCastStream || currentStreams[0];
-  if (target) openInCompanionApp(target, routingMode);
-});
 
 loadSavedTVState();
 loadPopup();

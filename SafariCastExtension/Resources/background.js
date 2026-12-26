@@ -1,6 +1,5 @@
 const tabState = new Map();
 const PAUSED_HOSTS_KEY = "safaricast_paused_hosts";
-const OVERLAY_ENABLED_KEY = "safaricast_overlay_enabled";
 const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
 const FILTER_META_KEY = "safaricast_filter_meta";
 const overlayPushTimers = new Map();
@@ -681,25 +680,23 @@ function updateBadge(tabId) {
 
 async function getOverlayConfig() {
   try {
-    const res = await browser.storage.local.get([OVERLAY_ENABLED_KEY, DEVICE_STORAGE_KEY]);
-    const enabled = res[OVERLAY_ENABLED_KEY] !== false;
+    const res = await browser.storage.local.get(DEVICE_STORAGE_KEY);
     const device = (res[DEVICE_STORAGE_KEY] && res[DEVICE_STORAGE_KEY].id) ? res[DEVICE_STORAGE_KEY] : null;
-    return { enabled, device };
+    return { device };
   } catch (_) {
-    return { enabled: true, device: null };
+    return { device: null };
   }
 }
 
 function buildOverlayPayload(tabId, cfg) {
   const bucket = tabState.get(tabId);
   if (!bucket) {
-    return { type: "OVERLAY_STATE", enabled: cfg.enabled, topStream: null, subtitles: [], device: cfg.device };
+    return { type: "OVERLAY_STATE", topStream: null, subtitles: [], device: cfg.device };
   }
   const { streams, subtitles } = scoreAndRankTab(bucket);
   const topStream = streams.find((s) => !s.likelyAd) || null;
   return {
     type: "OVERLAY_STATE",
-    enabled: cfg.enabled,
     topStream,
     subtitles: subtitles.slice(0, 12),
     device: cfg.device
@@ -794,22 +791,6 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     });
   }
 
-  if (msg.type === "TOGGLE_OVERLAY") {
-    return getOverlayConfig().then(async (cfg) => {
-      const nextEnabled = !cfg.enabled;
-      await browser.storage.local.set({ [OVERLAY_ENABLED_KEY]: nextEnabled });
-      if (msg.tabId != null) {
-        const payload = buildOverlayPayload(msg.tabId, { enabled: nextEnabled, device: cfg.device });
-        browser.tabs.sendMessage(msg.tabId, payload).catch(() => {});
-      }
-      return { enabled: nextEnabled };
-    });
-  }
-
-  if (msg.type === "UPDATE_FILTER_LISTS") {
-    return updateFilterLists(true);
-  }
-
   if (msg.type === "TV_SELECTION_CHANGED") {
     const tid = msg.tabId ?? sender?.tab?.id;
     if (tid != null) scheduleOverlayPush(tid);
@@ -886,7 +867,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     if (typeof msg.artworkUrl === "string" && msg.artworkUrl.trim()) {
       bucket.artworkUrl = msg.artworkUrl.trim();
     }
-    return Promise.all([getPausedHosts(), getOverlayConfig(), getFilterMeta()]).then(([paused, overlayCfg, filterMeta]) => {
+    return Promise.all([getPausedHosts(), getFilterMeta()]).then(([paused, filterMeta]) => {
       // Trigger non-blocking 24h auto-refresh in background if stale
       if (!filterMeta.lastUpdatedAt || Date.now() - filterMeta.lastUpdatedAt >= FILTER_UPDATE_INTERVAL_MS) {
         maybeAutoUpdateFilters();
@@ -897,12 +878,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         ...ranked,
         host,
         shieldEnabled: !paused.includes(host),
-        shieldBlocked: bucket.shieldBlocked,
-        overlayEnabled: overlayCfg.enabled,
-        filterMeta: {
-          lastUpdatedAt: filterMeta.lastUpdatedAt || 0,
-          totalRuleCount: STATIC_CORE_RULE_COUNT + (filterMeta.dynamicRuleCount || 0)
-        }
+        shieldBlocked: bucket.shieldBlocked
       };
     });
   }

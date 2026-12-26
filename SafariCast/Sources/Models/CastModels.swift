@@ -60,22 +60,6 @@ enum SubtitleStylePreset: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum RoutingMode: String, Codable, CaseIterable, Identifiable {
-    case auto
-    case proxy
-    case direct
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .auto: return "Auto"
-        case .proxy: return "Proxy"
-        case .direct: return "Direct"
-        }
-    }
-}
-
 struct SubtitleTrack: Codable, Identifiable, Hashable {
     var id: String { url }
     let url: String
@@ -116,7 +100,6 @@ struct CastPayload: Codable, Hashable {
     let cookies: String?
     let subtitles: [SubtitleTrack]?
     let audioTracks: [AudioTrackSource]?
-    let routing: RoutingMode?
     let duration: Double?
     let resolution: String?
     let deviceId: String?
@@ -153,18 +136,10 @@ struct CastPayload: Codable, Hashable {
 
     var shouldUseProxyByDefault: Bool {
         if let inline = inlineManifest, !inline.isEmpty { return true }
-        switch routing ?? .auto {
-        case .proxy:
-            return true
-        case .direct:
-            return false
-        case .auto:
-            // Auto-enable local proxy for HLS streams or whenever Referer/cookies are present
-            if isHLS { return true }
-            if let ref = referer, !ref.isEmpty { return true }
-            if let ck = cookies, !ck.isEmpty { return true }
-            return false
-        }
+        if isHLS { return true }
+        if let ref = referer, !ref.isEmpty { return true }
+        if let ck = cookies, !ck.isEmpty { return true }
+        return false
     }
 
     static func decodeBase64URL(_ encoded: String) -> CastPayload? {

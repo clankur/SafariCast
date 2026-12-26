@@ -19,12 +19,12 @@ SafariCast runs completely locally on your iPhone or iPad with zero external ser
 ## Features
 
 ### Safari Web Extension (`SafariCastExtension`)
-- **1-Tap Floating Cast Button on Videos**: Floats a translucent **`Cast · <TV>`** pill in the top-left corner of webpage videos and embedded iframes—one tap straight to your TV with no Safari menu diving (auto-dims while watching, dismissible per page, or toggleable in the popup).
+- **1-Tap Floating Cast Button on Videos**: Floats a translucent **`Cast · <TV>`** pill in the top-left corner of webpage videos and embedded iframes—one tap straight to your TV with no Safari menu diving (auto-dims while watching and dismissible per page).
 - **Generic Stream & Subtitle Sniffer**: Hooks `fetch`, `XMLHttpRequest`, `PerformanceObserver`, `<video>`/`<source>`/`<track>`, and client-side manifest decoding (`TextDecoder`, `atob`, `Blob`/`data:` URIs) across all frames.
 - **Smart Video Ranking & Ad Filtering**: Parses HLS master & media playlists, collapses child variants under their master, demotes short pre-roll ads and decorative loops, excludes `/audio/`-only playlists from the video picker, and prioritizes actively playing media.
 - **Separate A+V HLS Pairing & Ephemeral Token Caching**: Automatically pairs separate `#EXT-X-MEDIA:TYPE=AUDIO` renditions onto video playlists (synthesizing a clean A+V master) and inline-caches decrypted or short-lived JWT playlists so iCloud Private Relay IP mismatches and token expirations don't break casting.
-- **Auto-Updating uBlock Origin Ad & Pop-up Shield**: Bundles 110 core `declarativeNetRequest` rules and automatically fetches & compiles fresh **uBlock Origin** (`filters`, `badware`, `quick-fixes`) + **Peter Lowe** ad/tracking lists (up to ~4,600 rules) every 24 hours—with a 1-tap **Update Filters** button and per-site Shield toggle right in the popup, plus cosmetic CSS hiding, `window.open` pop-under blocking, and clickjack overlay removal.
-- **Hybrid Casting & TV Picker**: Pick your TV right inside the Safari popup. Supports Direct Cast (with inline play/pause/±15s remote without leaving Safari) and automatic handoff to the companion app's Local Proxy when headers, CORS, or manifest rewriting are needed.
+- **Auto-Updating uBlock Origin Ad & Pop-up Shield**: Bundles 110 core `declarativeNetRequest` rules and silently fetches & compiles fresh **uBlock Origin** (`filters`, `badware`, `quick-fixes`) + **Peter Lowe** ad/tracking lists (up to ~4,600 rules) every 24 hours—with a per-site Shield toggle right in the popup, plus cosmetic CSS hiding, `window.open` pop-under blocking, and clickjack overlay removal.
+- **In-Popup TV Picker & Automatic Routing**: Pick your TV right inside the Safari popup, copy stream links, or tap **Cast** to hand off straight to the companion app—automatically choosing local proxy vs. direct streaming with zero manual configuration.
 
 ### Companion iOS & iPadOS App (`SafariCast`)
 - **Pure-Swift CastV2 Client**: Native Bonjour (`_googlecast._tcp`) discovery and TLS port `8009` CastV2 protocol targeting the Default Media Receiver (`CC1AD845`).
@@ -160,14 +160,14 @@ SafariCast/
 │       ├── ViewModels/CastController.swift # State machine, auto-recovery, resume progress
 │       └── Views/RootView.swift        # Remote UI, scrubber, Settings, Diagnostics
 └── SafariCastExtension/                # Safari Web Extension
-    ├── SafariWebExtensionHandler.swift # Native messaging: Bonjour discovery + Direct Cast
+    ├── SafariWebExtensionHandler.swift # Native messaging: Bonjour TV discovery
     └── Resources/
         ├── manifest.json               # MV3 manifest + DNR ad ruleset
         ├── rules/ubo_ads.json          # 110 curated ad/VAST/pop-under DNR rules
         ├── detector_main.js            # MAIN-world fetch/XHR/manifest/decrypt sniffer
-        ├── bridge.js                   # Isolated content script, cosmetic CSS, poster meta
-        ├── background.js               # Stream scoring, A+V pairing, SPA reset
-        └── popup.{html,css,js}         # TV picker, stream selector, Shield toggle, inline remote
+        ├── bridge.js                   # Isolated content script, cosmetic CSS, floating Cast pill
+        ├── background.js               # Stream scoring, A+V pairing, 24h uBO updater, SPA reset
+        └── popup.{html,css,js}         # TV picker, stream selector, Copy, per-site Shield toggle
 ```
 
 ---
@@ -176,7 +176,7 @@ SafariCast/
 
 - **No TVs found**: Make sure your iPhone/iPad and Chromecast/Google TV are on the same Wi-Fi subnet and **Settings → Privacy & Security → Local Network → SafariCast** is enabled.
 - **Stream doesn't show up**: Tap **Rescan** in the Safari extension popup, or press Play briefly on the webpage so the player fetches its media/audio playlists.
-- **Diagnostics**: Expand the **Diagnostics** panel at the bottom of the SafariCast app and tap **Copy Logs** to see exact Cast receiver error codes, proxy header fallbacks, and subtitle fetches.
+- **Diagnostics**: Open **Settings → Troubleshooting → Diagnostics** inside the SafariCast app and tap **Copy Logs** to see exact Cast receiver error codes, proxy header fallbacks, and subtitle fetches.
 
 ## License
 

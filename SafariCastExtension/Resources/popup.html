@@ -13,13 +13,6 @@
         <span class="dot"></span>
         <span id="shieldText">Shield On</span>
       </button>
-      <div style="display:flex;gap:6px;align-items:center;">
-        <button id="overlayBtn" class="shield-pill on" title="Show floating Cast button on webpage videos">
-          <span class="dot"></span>
-          <span id="overlayText">Button On</span>
-        </button>
-        <button id="rescanBtn" class="shield-pill" title="Rescan page">↻</button>
-      </div>
     </header>
 
     <section class="tv-bar">
@@ -28,22 +21,6 @@
         <option value="">Searching for TVs…</option>
       </select>
       <button id="tvScanBtn" class="tv-refresh" title="Rescan TVs on Wi-Fi">↻</button>
-    </section>
-
-    <section id="inlineRemote" class="inline-remote hidden">
-      <div class="remote-top">
-        <div class="remote-info">
-          <div id="remoteKicker" class="remote-kicker">CASTING DIRECT • PLAYING</div>
-          <div id="remoteTitle" class="remote-title">Web Video</div>
-        </div>
-        <button id="openAppBtn" class="mini-cast">App</button>
-      </div>
-      <div class="remote-controls">
-        <button id="remBack15" class="r-btn">-15s</button>
-        <button id="remPlayPause" class="r-btn primary">❚❚</button>
-        <button id="remFwd15" class="r-btn">+15s</button>
-        <button id="remStop" class="r-btn danger">■</button>
-      </div>
     </section>
 
     <main id="content">
@@ -62,15 +39,6 @@
         <div id="heroMeta" class="meta-row"></div>
         <div id="heroDomain" class="domain"></div>
 
-        <div class="seg-row">
-          <span class="seg-label">Routing</span>
-          <div class="segmented" id="routeSeg">
-            <button class="seg-btn active" data-mode="auto">Auto</button>
-            <button class="seg-btn" data-mode="proxy">Proxy</button>
-            <button class="seg-btn" data-mode="direct">Direct</button>
-          </div>
-        </div>
-
         <div class="cta-row">
           <button id="heroCastBtn" class="btn-primary">Cast to TV</button>
           <button id="heroCopyBtn" class="btn-secondary">Copy</button>
@@ -85,11 +53,6 @@
         <div id="otherList" class="drawer-list hidden"></div>
       </section>
     </main>
-
-    <section class="filter-bar">
-      <span id="filterMetaText" class="filter-meta">uBO Filters • Ready</span>
-      <button id="updateFiltersBtn" class="filter-update-btn" title="Refresh uBlock Origin &amp; EasyList ad-block filters now">Update Filters</button>
-    </section>
 
     <footer id="toast" class="toast hidden"></footer>
   </div>

@@ -213,7 +213,6 @@
   // -------------------------------------------------------
   // On-Video Floating 1-Tap Cast Button (Top Frame Only)
   // -------------------------------------------------------
-  let overlayEnabled = true;
   let overlayDismissedForPage = false;
   let overlayState = { topStream: null, subtitles: [], device: null };
   let preparedOverlayDeepLink = "";
@@ -294,7 +293,6 @@
     const artwork = getBestArtworkURL() || s.artworkUrl || "";
     const dev = overlayState.device;
     const subs = Array.isArray(overlayState.subtitles) ? overlayState.subtitles.slice(0, 12) : [];
-    const routing = (s.inlineManifest && s.inlineManifest.length > 0) ? "proxy" : "auto";
     const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subs.length}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}`;
     if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
     try {
@@ -308,7 +306,6 @@
         cookies: s.cookies,
         subtitles: subs,
         audioTracks: Array.isArray(s.audioTracks) && s.audioTracks.length ? s.audioTracks.slice(0, 6) : null,
-        routing,
         duration: s.duration || null,
         resolution: s.resolution || null,
         deviceId: dev ? dev.id : null,
@@ -499,7 +496,7 @@
 
   function updateOverlayPosition() {
     if (!isTopFrame) return;
-    if (!overlayEnabled || overlayDismissedForPage || !overlayState.topStream) {
+    if (overlayDismissedForPage || !overlayState.topStream) {
       if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
       return;
     }
@@ -533,13 +530,12 @@
     window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
     window.addEventListener("resize", updateOverlayPosition, { passive: true });
     setInterval(() => {
-      if (overlayEnabled && !overlayDismissedForPage && overlayState.topStream) {
+      if (!overlayDismissedForPage && overlayState.topStream) {
         updateOverlayPosition();
       }
     }, 900);
     browser.runtime.sendMessage({ type: "GET_OVERLAY_STATE" }).then((st) => {
       if (st && st.type === "OVERLAY_STATE") {
-        overlayEnabled = st.enabled !== false;
         overlayState = { topStream: st.topStream || null, subtitles: st.subtitles || [], device: st.device || null };
         rebuildOverlayDeepLink();
         updateOverlayPosition();
@@ -565,7 +561,6 @@
         updateOverlayPosition();
       }
     } else if (msg.type === "OVERLAY_STATE" && isTopFrame) {
-      overlayEnabled = msg.enabled !== false;
       overlayState = {
         topStream: msg.topStream || null,
         subtitles: Array.isArray(msg.subtitles) ? msg.subtitles : [],
