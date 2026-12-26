@@ -11,6 +11,7 @@ SafariCast runs completely locally on your iPhone or iPad with zero external ser
 ## Features
 
 ### Safari Web Extension (`SafariCastExtension`)
+- **1-Tap Floating Cast Button on Videos**: Floats a translucent **`Cast · <TV>`** pill in the top-left corner of webpage videos and embedded iframes—one tap straight to your TV with no Safari menu diving (auto-dims while watching, dismissible per page, or toggleable in the popup).
 - **Generic Stream & Subtitle Sniffer**: Hooks `fetch`, `XMLHttpRequest`, `PerformanceObserver`, `<video>`/`<source>`/`<track>`, and client-side manifest decoding (`TextDecoder`, `atob`, `Blob`/`data:` URIs) across all frames.
 - **Smart Video Ranking & Ad Filtering**: Parses HLS master & media playlists, collapses child variants under their master, demotes short pre-roll ads and decorative loops, excludes `/audio/`-only playlists from the video picker, and prioritizes actively playing media.
 - **Separate A+V HLS Pairing & Ephemeral Token Caching**: Automatically pairs separate `#EXT-X-MEDIA:TYPE=AUDIO` renditions onto video playlists (synthesizing a clean A+V master) and inline-caches decrypted or short-lived JWT playlists so iCloud Private Relay IP mismatches and token expirations don't break casting.
@@ -25,16 +26,23 @@ SafariCast runs completely locally on your iPhone or iPad with zero external ser
   - Converts `.srt` and `.ass`/`.ssa` (stripping bloated vector-drawing typesetting) to `.vtt` on the fly with permissive CORS headers.
 - **TV Remote & Quality-of-Life Controls**:
   - Tap-and-drag timeline scrubber, tappable **Jump to Timestamp** (`MM:SS`), customizable **Quick Skip** button (default `+85s`, configurable in Settings), and safe discrete **Mute / − / +** volume buttons (5% step).
-  - Clean **Cinema** sans-serif subtitles (no monospace box) with live **Cinema / Yellow / Soft Box** and **Small / Medium / Large** presets in Settings.
+  - **Live Audio Track Switcher & Clean Cinema Subtitles**: Switch multi-audio tracks (e.g. Sub / Dub) live on Chromecast without restarting playback, paired with clean bold sans-serif subtitles (no monospace box) and live **Cinema / Yellow / Soft Box** + **Small / Medium / Large** presets in Settings.
   - Poster/artwork previews in **Now Casting**, **Recent Casts**, **iOS Lock Screen / Control Center**, and Chromecast's TV screen.
   - **Automatic Resume Playback**: Remembers where you left off per video/episode and auto-resumes when replaying from Safari or Recent Casts (with a 1-tap **Restart** option).
   - **Lock Screen & Background Keep-Alive**: Keeps the local proxy alive while your screen is locked with native Play/Pause, ±15s skip, and scrubber controls on the Lock Screen and Control Center.
 
 ---
 
-## Option 1: Install the Prebuilt `.ipa` Release
+## Option 1: Install via AltStore / SideStore or Prebuilt `.ipa`
 
-Prebuilt **unsigned** `.ipa` files are published on the [GitHub Releases](https://github.com/clankur/SafariCast/releases) page. Because the `.ipa` is unsigned, it contains no private certificates or provisioning profiles—sign it with your own Apple ID using your preferred sideloading tool:
+### AltStore / SideStore Repo (1-Tap Updates)
+Add this source URL in **AltStore** or **SideStore** (**Browse → Sources → +**):
+```text
+https://raw.githubusercontent.com/clankur/SafariCast/main/source.json
+```
+
+### Manual `.ipa` Sideload
+Prebuilt **unsigned** `.ipa` files are published on the [GitHub Releases](https://github.com/clankur/SafariCast/releases) page (automatically built by GitHub Actions CI on every release tag). Because the `.ipa` is unsigned, it contains no private certificates or provisioning profiles—sign it with your own Apple ID using your preferred sideloading tool:
 
 1. Download `SafariCast-vX.Y.Z-unsigned.ipa` from [Releases](https://github.com/clankur/SafariCast/releases).
 2. Sideload it onto your iPhone or iPad using **AltStore**, **SideStore**, **Sideloadly**, **Feather**, or **TrollStore**.

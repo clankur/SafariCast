@@ -1,0 +1,50 @@
+{
+  "name": "SafariCast",
+  "subtitle": "Ad-filtered Chromecast & Google TV casting for Safari on iOS & iPadOS",
+  "description": "Official SafariCast repository for AltStore and SideStore. Cast HLS, MP4, WebM, and subtitles from Safari directly to Chromecast and Google TV with a built-in ad shield, 1-tap on-video Cast button, and local HTTP/2 prefetch proxy.",
+  "iconURL": "https://raw.githubusercontent.com/clankur/SafariCast/main/SafariCast/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+  "website": "https://github.com/clankur/SafariCast",
+  "tintColor": "#2563EB",
+  "featuredApps": [
+    "com.ankur.safaricast"
+  ],
+  "apps": [
+    {
+      "name": "SafariCast",
+      "bundleIdentifier": "com.ankur.safaricast",
+      "developerName": "clankur",
+      "subtitle": "Cast web videos from Safari to Chromecast & Google TV",
+      "localizedDescription": "SafariCast pairs an iOS & iPadOS Safari Web Extension with a pure-Swift CastV2 companion app and local HTTP/2 reverse proxy.\n\n• 1-tap floating Cast button on webpage videos & embedded iframes\n• Built-in uBO-style Ad & Pop-up Shield with per-site toggle\n• Automatic separate A+V HLS pairing & client-side decrypted manifest support\n• Live Multi-Audio Track Switcher & clean Cinema sans-serif subtitles\n• 5-segment lookahead prefetcher (up to 48 MB segments) + Lock Screen controls\n• Automatic per-video Resume Playback & customizable Quick Skip button",
+      "iconURL": "https://raw.githubusercontent.com/clankur/SafariCast/main/SafariCast/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "tintColor": "#2563EB",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "1.1.0",
+          "buildVersion": "2",
+          "date": "2026-12-26T15:55:00Z",
+          "localizedDescription": "• Added 1-tap floating Cast button in the top-left corner of webpage videos (with toggle in popup)\n• Added live Multi-Audio Track Switcher (Sub / Dub) right next to Subtitles\n• Added poster artwork previews, Cinema sans-serif subtitles, customizable Quick Skip, and Resume Playback\n• Improved local HTTP/2 proxy with 5-segment prefetching and 48 MB segment support",
+          "downloadURL": "https://github.com/clankur/SafariCast/releases/download/v1.1.0/SafariCast-v1.1.0-unsigned.ipa",
+          "size": 854893,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.0.0",
+          "buildVersion": "1",
+          "date": "2026-12-26T05:58:58Z",
+          "localizedDescription": "Initial public release of SafariCast for iOS & iPadOS.",
+          "downloadURL": "https://github.com/clankur/SafariCast/releases/download/v1.0.0/SafariCast-v1.0.0-unsigned.ipa",
+          "size": 826331,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "SafariCast discovers Chromecast and Google TV devices on your local Wi-Fi network and serves a local media proxy for casting."
+        }
+      }
+    }
+  ],
+  "news": []
+}
