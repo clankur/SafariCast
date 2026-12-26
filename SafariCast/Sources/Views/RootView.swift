@@ -9,9 +9,11 @@ struct RootView: View {
     @State private var scrubPosition: Double = 0
     @State private var showSubtitleSheet: Bool = false
     @State private var showSetupSheet: Bool = false
+    @State private var showSettingsSheet: Bool = false
     @State private var showJumpAlert: Bool = false
     @State private var jumpTimeInput: String = ""
     @State private var copiedLogs: Bool = false
+    @AppStorage("SafariCast.quickSkipSeconds") private var quickSkipSeconds: Int = 85
 
     var body: some View {
         NavigationStack {
@@ -121,10 +123,11 @@ struct RootView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        showSetupSheet = true
+                        showSettingsSheet = true
                     } label: {
-                        Image(systemName: "questionmark.circle")
+                        Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("Settings")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -132,7 +135,20 @@ struct RootView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .accessibilityLabel("Rescan TVs")
                 }
+            }
+            .sheet(isPresented: $showSettingsSheet) {
+                SettingsSheet(
+                    quickSkipSeconds: $quickSkipSeconds,
+                    isExtensionEnabled: controller.isExtensionSetupComplete,
+                    onOpenSetupGuide: {
+                        showSettingsSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            showSetupSheet = true
+                        }
+                    }
+                )
             }
             .sheet(isPresented: $showSetupSheet) {
                 SafariSetupSheet(
@@ -358,24 +374,13 @@ struct RootView: View {
 
                     Spacer()
 
-                    Button("+85s") {
-                        controller.seekRelative(85)
-                    }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
                     Text(duration > 1 ? Self.formatTime(duration) : "--:--")
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 20) {
+            HStack(spacing: 14) {
                 Button { controller.seekRelative(-15) } label: {
                     Image(systemName: "gobackward.15")
                         .font(.title3.weight(.semibold))
@@ -396,6 +401,18 @@ struct RootView: View {
                         .font(.title3.weight(.semibold))
                         .frame(width: 48, height: 48)
                         .background(Color(.tertiarySystemGroupedBackground), in: Circle())
+                }
+
+                if quickSkipSeconds > 0 {
+                    Button { controller.seekRelative(Double(quickSkipSeconds)) } label: {
+                        Text("+\(quickSkipSeconds)s")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(minWidth: 52, minHeight: 48)
+                            .padding(.horizontal, 6)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    .accessibilityLabel("Skip forward \(quickSkipSeconds) seconds")
                 }
 
                 Button { controller.stopCasting() } label: {
@@ -697,6 +714,93 @@ struct SubtitlePickerSheet: View {
                 }
             }
             .navigationTitle("Subtitles")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct SettingsSheet: View {
+    @Binding var quickSkipSeconds: Int
+    var isExtensionEnabled: Bool
+    var onOpenSetupGuide: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private let presets: [(label: String, seconds: Int)] = [
+        ("Off", 0),
+        ("30s", 30),
+        ("60s", 60),
+        ("85s", 85),
+        ("90s", 90),
+        ("120s", 120)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 8) {
+                        ForEach(presets, id: \.seconds) { preset in
+                            let selected = quickSkipSeconds == preset.seconds
+                            Button(preset.label) {
+                                quickSkipSeconds = preset.seconds
+                            }
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(selected ? .white : .primary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                selected ? Color.accentColor : Color(.tertiarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    Stepper(
+                        value: $quickSkipSeconds,
+                        in: 0...300,
+                        step: 5
+                    ) {
+                        HStack {
+                            Text("Custom Skip")
+                            Spacer()
+                            Text(quickSkipSeconds == 0 ? "Off" : "+\(quickSkipSeconds)s")
+                                .font(.body.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Quick Skip Button")
+                } footer: {
+                    Text("Choose how many seconds the quick-skip button jumps forward (great for intros, openings, or recaps). Set to Off to hide it.")
+                }
+
+                Section("Safari Extension") {
+                    Button {
+                        onOpenSetupGuide()
+                    } label: {
+                        HStack {
+                            Label("Safari Setup Guide", systemImage: "questionmark.circle")
+                            Spacer()
+                            if isExtensionEnabled {
+                                Text("Enabled")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                }
+            }
+            .navigationTitle("Settings")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
