@@ -6,6 +6,14 @@ An open-source **iOS & iPadOS Safari Web Extension + Companion App** for detecti
 
 SafariCast runs completely locally on your iPhone or iPad with zero external servers—combining a `MAIN`-world Safari stream sniffer, a uBlock-style ad & pop-under shield, a pure-Swift CastV2 TLS client, and a local HTTP/2 reverse proxy with 5-segment lookahead prefetching.
 
+<p align="center">
+  <img src="assets/screenshots/on-video-button.jpg" width="260" alt="1-Tap Floating Cast Button on Safari Video" />
+  &nbsp;&nbsp;
+  <img src="assets/screenshots/safari-popup.jpg" width="260" alt="Safari Extension Popup and TV Picker" />
+  &nbsp;&nbsp;
+  <img src="assets/screenshots/remote-app.jpg" width="260" alt="SafariCast Companion Remote App" />
+</p>
+
 ---
 
 ## Features
