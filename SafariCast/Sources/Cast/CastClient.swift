@@ -138,9 +138,11 @@ final class CastClient {
             let gen = self.connectionGeneration
             let performLoad = { [weak self] in
                 guard let self, self.connectionGeneration == gen, let tid = self.appTransportId else { return }
-                // Clear stale mediaSessionId so any seek tapped while loading queues cleanly for the new session
+                // Clear stale session & tracks so any seek or track picker reflects the new stream
                 self.currentMediaSessionId = 0
                 self.pendingSeekTime = nil
+                self.latestStatus.audioTracks = []
+                self.latestStatus.activeTrackIds = []
                 var metadata: [String: Any] = [
                     "metadataType": 0,
                     "title": title

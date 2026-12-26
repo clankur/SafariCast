@@ -355,10 +355,11 @@ function scoreAndRankTab(bucket) {
     return { streams: [], hiddenAdCount: 0, subtitles: Array.from(bucket.subtitles.values()) };
   }
 
-  // Track hosts that serve client-side encrypted manifests so we never hand an encrypted audioPlaylistUrl to the proxy
+  // Track hosts that serve client-side encrypted manifests so we never hand an encrypted audioPlaylistUrl to the proxy.
+  // Do NOT include plaintext ephemeral-token cached playlists (source !== "decrypted_m3u8") or secondary audio tracks (e.g. Dub) get dropped!
   const encryptedHosts = new Set();
   for (const c of rawList) {
-    if (c.isEncryptedManifest || c.inlineManifest) {
+    if (c.isEncryptedManifest || (c.inlineManifest && c.source === "decrypted_m3u8")) {
       try { encryptedHosts.add(new URL(c.url).hostname.toLowerCase()); } catch (_) {}
     }
   }
@@ -539,15 +540,19 @@ function scoreAndRankTab(bucket) {
     const resolution = c.height >= 2160 ? "4K" : c.height >= 1080 ? "1080p" : c.height >= 720 ? "720p" : c.height >= 480 ? "480p" : "";
 
     // Attach matching separate HLS audio track (decrypted inline audio OR unencrypted audio playlist URL)
-    const allRefs = Array.from(bucket.audioTrackRefs.values());
-    const allInlineAudios = Array.from(bucket.audioManifests.values());
+    const allRefsRaw = Array.from(bucket.audioTrackRefs.values());
+    const frameMatchedRefs = allRefsRaw.filter((r) => r.frameUrl === c.frameUrl);
+    const allRefs = frameMatchedRefs.length ? frameMatchedRefs : allRefsRaw;
+    const allInlineAudiosRaw = Array.from(bucket.audioManifests.values());
+    const frameMatchedAudios = allInlineAudiosRaw.filter((a) => a.frameUrl === c.frameUrl);
+    const allInlineAudios = frameMatchedAudios.length ? frameMatchedAudios : allInlineAudiosRaw;
     const frameAudio =
-      allInlineAudios.find((a) => a.frameUrl === c.frameUrl) ||
-      inferredAudioByFrame.get(c.frameUrl || "default") ||
       allInlineAudios[0] ||
+      inferredAudioByFrame.get(c.frameUrl || "default") ||
       Array.from(inferredAudioByFrame.values())[0] ||
       null;
-    const frameAudioRef = allRefs.find((r) => r.frameUrl === c.frameUrl) || allRefs[0] || null;
+    const frameAudioRef = allRefs[0] || null;
+    const isDecryptedInline = Boolean(c.inlineManifest && c.source === "decrypted_m3u8");
 
     // Never pass an encrypted external audioPlaylistUrl to LocalMediaProxy (it would return ciphertext -> LOAD_FAILED)
     let safeAudioPlaylistUrl = "";
@@ -555,7 +560,7 @@ function scoreAndRankTab(bucket) {
       let refHost = "";
       try { refHost = new URL(frameAudioRef.url).hostname.toLowerCase(); } catch (_) {}
       const refLooksEncrypted =
-        (c.inlineManifest && encryptedHosts.has(refHost)) ||
+        (isDecryptedInline && encryptedHosts.has(refHost)) ||
         (bucket.videos.get(frameAudioRef.url)?.isEncryptedManifest === true);
       if (!refLooksEncrypted) {
         safeAudioPlaylistUrl = frameAudioRef.url;
@@ -563,44 +568,60 @@ function scoreAndRankTab(bucket) {
     }
 
     const inlineAudioManifest = (c.inlineManifest && frameAudio && frameAudio.audioManifest) ? frameAudio.audioManifest : "";
-    const needsAudioPlayHint = Boolean(c.inlineManifest && !inlineAudioManifest && !safeAudioPlaylistUrl && frameAudioRef);
+    const needsAudioPlayHint = Boolean(isDecryptedInline && !inlineAudioManifest && !safeAudioPlaylistUrl && frameAudioRef);
 
-    // Collect all captured audio tracks (decrypted inline manifests + unencrypted #EXT-X-MEDIA:TYPE=AUDIO refs)
+    // Collect all captured audio tracks (inline manifests + unencrypted #EXT-X-MEDIA:TYPE=AUDIO refs).
+    // Preserve query strings when deduplicating so tracks differing only by ?lang=/track= don't collide.
+    const stripFrag = (u) => (u || "").split("#")[0];
+    const matchRefForUrl = (u) => {
+      const noFrag = stripFrag(u);
+      const noQuery = noFrag.split("?")[0];
+      return allRefs.find((r) => stripFrag(r.url) === noFrag) ||
+        allRefs.find((r) => stripFrag(r.url).split("?")[0] === noQuery) ||
+        null;
+    };
     const audioTracks = [];
-    const seenAudioUrls = new Set();
+    const seenAudioKeys = new Set();
     if (inlineAudioManifest) {
       const base = (frameAudio && frameAudio.baseUrl) ? frameAudio.baseUrl : c.url;
-      const matchedRef = allRefs.find((r) => r.url.split("?")[0] === base.split("?")[0]) || allRefs[0];
+      const matchedRef = matchRefForUrl(base) || allRefs[0];
+      const key = stripFrag(matchedRef ? matchedRef.url : base);
       audioTracks.push({
         url: base,
         label: (matchedRef && matchedRef.label) || "Audio",
         language: (matchedRef && matchedRef.language) || "und",
         inlineManifest: inlineAudioManifest
       });
-      seenAudioUrls.add(base.split("?")[0]);
+      if (key) seenAudioKeys.add(key);
+      const baseKey = stripFrag(base);
+      if (baseKey) seenAudioKeys.add(baseKey);
     }
     for (const ia of allInlineAudios) {
-      const k = (ia.baseUrl || ia.url || "").split("?")[0];
-      if (!ia.audioManifest || !k || seenAudioUrls.has(k)) continue;
-      seenAudioUrls.add(k);
-      const matchedRef = allRefs.find((r) => r.url.split("?")[0] === k);
+      const rawUrl = ia.baseUrl || ia.url || "";
+      const k = stripFrag(rawUrl);
+      if (!ia.audioManifest || !k || seenAudioKeys.has(k)) continue;
+      const matchedRef = matchRefForUrl(rawUrl);
+      const refKey = matchedRef ? stripFrag(matchedRef.url) : "";
+      if (refKey && seenAudioKeys.has(refKey)) continue;
+      seenAudioKeys.add(k);
+      if (refKey) seenAudioKeys.add(refKey);
       audioTracks.push({
-        url: ia.baseUrl || ia.url,
+        url: rawUrl,
         label: (matchedRef && matchedRef.label) || `Audio ${audioTracks.length + 1}`,
         language: (matchedRef && matchedRef.language) || "und",
         inlineManifest: ia.audioManifest
       });
     }
     for (const ref of allRefs) {
-      const k = (ref.url || "").split("?")[0];
-      if (!k || seenAudioUrls.has(k)) continue;
+      const k = stripFrag(ref.url);
+      if (!k || seenAudioKeys.has(k)) continue;
       let refHost = "";
       try { refHost = new URL(ref.url).hostname.toLowerCase(); } catch (_) {}
       const refLooksEncrypted =
-        (c.inlineManifest && encryptedHosts.has(refHost)) ||
+        (isDecryptedInline && encryptedHosts.has(refHost)) ||
         (bucket.videos.get(ref.url)?.isEncryptedManifest === true);
       if (refLooksEncrypted) continue;
-      seenAudioUrls.add(k);
+      seenAudioKeys.add(k);
       audioTracks.push({
         url: ref.url,
         label: ref.label || `Audio ${audioTracks.length + 1}`,
