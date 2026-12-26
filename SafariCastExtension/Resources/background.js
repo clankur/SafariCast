@@ -571,8 +571,15 @@ function scoreAndRankTab(bucket) {
     const needsAudioPlayHint = Boolean(isDecryptedInline && !inlineAudioManifest && !safeAudioPlaylistUrl && frameAudioRef);
 
     // Collect all captured audio tracks (inline manifests + unencrypted #EXT-X-MEDIA:TYPE=AUDIO refs).
-    // Preserve query strings when deduplicating so tracks differing only by ?lang=/track= don't collide.
+    // Preserve master playlist order (DEFAULT=YES first) and attach each track's inline-cached plaintext manifest!
     const stripFrag = (u) => (u || "").split("#")[0];
+    const findInlineForRef = (refUrl) => {
+      const noFrag = stripFrag(refUrl);
+      const noQuery = noFrag.split("?")[0];
+      return allInlineAudios.find((a) => stripFrag(a.baseUrl || a.url) === noFrag) ||
+        allInlineAudios.find((a) => stripFrag(a.baseUrl || a.url).split("?")[0] === noQuery) ||
+        null;
+    };
     const matchRefForUrl = (u) => {
       const noFrag = stripFrag(u);
       const noQuery = noFrag.split("?")[0];
@@ -580,22 +587,44 @@ function scoreAndRankTab(bucket) {
         allRefs.find((r) => stripFrag(r.url).split("?")[0] === noQuery) ||
         null;
     };
+
+    const orderedRefs = [...allRefs].sort((a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
     const audioTracks = [];
     const seenAudioKeys = new Set();
-    if (inlineAudioManifest) {
-      const base = (frameAudio && frameAudio.baseUrl) ? frameAudio.baseUrl : c.url;
-      const matchedRef = matchRefForUrl(base) || allRefs[0];
-      const key = stripFrag(matchedRef ? matchedRef.url : base);
+
+    // 1. Add all master #EXT-X-MEDIA:TYPE=AUDIO tracks in deterministic order, pairing each with its inline cache if available
+    for (const ref of orderedRefs) {
+      const k = stripFrag(ref.url);
+      if (!k || seenAudioKeys.has(k)) continue;
+      const inlineMatch = findInlineForRef(ref.url);
+      if (inlineMatch && inlineMatch.audioManifest) {
+        const inlineUrl = inlineMatch.baseUrl || inlineMatch.url || ref.url;
+        seenAudioKeys.add(k);
+        seenAudioKeys.add(stripFrag(inlineUrl));
+        audioTracks.push({
+          url: inlineUrl,
+          label: ref.label || `Audio ${audioTracks.length + 1}`,
+          language: ref.language || "und",
+          inlineManifest: inlineMatch.audioManifest
+        });
+        continue;
+      }
+      let refHost = "";
+      try { refHost = new URL(ref.url).hostname.toLowerCase(); } catch (_) {}
+      const refLooksEncrypted =
+        (isDecryptedInline && encryptedHosts.has(refHost)) ||
+        (bucket.videos.get(ref.url)?.isEncryptedManifest === true);
+      if (refLooksEncrypted) continue;
+      seenAudioKeys.add(k);
       audioTracks.push({
-        url: base,
-        label: (matchedRef && matchedRef.label) || "Audio",
-        language: (matchedRef && matchedRef.language) || "und",
-        inlineManifest: inlineAudioManifest
+        url: ref.url,
+        label: ref.label || `Audio ${audioTracks.length + 1}`,
+        language: ref.language || "und",
+        inlineManifest: null
       });
-      if (key) seenAudioKeys.add(key);
-      const baseKey = stripFrag(base);
-      if (baseKey) seenAudioKeys.add(baseKey);
     }
+
+    // 2. Append any remaining inline audio manifests not already matched to a master ref
     for (const ia of allInlineAudios) {
       const rawUrl = ia.baseUrl || ia.url || "";
       const k = stripFrag(rawUrl);
@@ -612,21 +641,15 @@ function scoreAndRankTab(bucket) {
         inlineManifest: ia.audioManifest
       });
     }
-    for (const ref of allRefs) {
-      const k = stripFrag(ref.url);
-      if (!k || seenAudioKeys.has(k)) continue;
-      let refHost = "";
-      try { refHost = new URL(ref.url).hostname.toLowerCase(); } catch (_) {}
-      const refLooksEncrypted =
-        (isDecryptedInline && encryptedHosts.has(refHost)) ||
-        (bucket.videos.get(ref.url)?.isEncryptedManifest === true);
-      if (refLooksEncrypted) continue;
-      seenAudioKeys.add(k);
+
+    // 3. Fallback for inferred sibling audio when no explicit master audio refs were matched
+    if (!audioTracks.length && inlineAudioManifest) {
+      const base = (frameAudio && frameAudio.baseUrl) ? frameAudio.baseUrl : c.url;
       audioTracks.push({
-        url: ref.url,
-        label: ref.label || `Audio ${audioTracks.length + 1}`,
-        language: ref.language || "und",
-        inlineManifest: null
+        url: base,
+        label: "Audio",
+        language: "und",
+        inlineManifest: inlineAudioManifest
       });
     }
 

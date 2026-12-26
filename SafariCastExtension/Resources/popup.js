@@ -196,7 +196,10 @@ async function buildDeepLink(stream) {
 }
 
 function deepLinkCacheKey(stream) {
-  return `${stream.url}|${stream.title}|${selectedDeviceId}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}`;
+  const audioInlineBytes = Array.isArray(stream.audioTracks)
+    ? stream.audioTracks.reduce((sum, t) => sum + ((t && t.inlineManifest) ? t.inlineManifest.length : 0), 0)
+    : 0;
+  return `${stream.url}|${stream.title}|${selectedDeviceId}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}|${audioInlineBytes}`;
 }
 
 async function prebuildHeroDeepLink() {

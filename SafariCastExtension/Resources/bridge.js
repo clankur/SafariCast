@@ -179,6 +179,7 @@
           url: detail.url,
           label: detail.label || "Audio",
           language: detail.language || "",
+          isDefault: !!detail.isDefault,
           frameUrl: location.href
         }
       }).catch(() => {});
@@ -293,7 +294,10 @@
     const artwork = getBestArtworkURL() || s.artworkUrl || "";
     const dev = overlayState.device;
     const subs = Array.isArray(overlayState.subtitles) ? overlayState.subtitles.slice(0, 12) : [];
-    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subs.length}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}`;
+    const audioInlineBytes = Array.isArray(s.audioTracks)
+      ? s.audioTracks.reduce((sum, t) => sum + ((t && t.inlineManifest) ? t.inlineManifest.length : 0), 0)
+      : 0;
+    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subs.length}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioInlineBytes}`;
     if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
     try {
       const payload = {

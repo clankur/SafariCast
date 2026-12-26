@@ -20,6 +20,7 @@
   const seenDecryptedHashes = new Set();
   const masterAudioUrls = new Set();
   const masterVideoUrls = new Set();
+  const prefetchedAudioUrls = new Set();
   const pendingEncryptedQueue = [];
 
   // Communication channel between MAIN world and isolated bridge.js
@@ -57,6 +58,7 @@
       seenDecryptedHashes.clear();
       masterAudioUrls.clear();
       masterVideoUrls.clear();
+      prefetchedAudioUrls.clear();
       pendingEncryptedQueue.length = 0;
       lastEncryptedManifestUrl = "";
       lastMediaRequestUrl = "";
@@ -203,6 +205,7 @@
         const uriMatch = line.match(/URI="([^"]+)"/i);
         const nameMatch = line.match(/NAME="([^"]+)"/i);
         const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
+        const isDefault = /DEFAULT=YES/i.test(line);
         if (uriMatch) {
           try {
             const audUrl = new URL(uriMatch[1], baseUrl).href;
@@ -211,8 +214,14 @@
               kind: "audio_track_ref",
               url: audUrl,
               label: nameMatch ? nameMatch[1] : "Audio",
-              language: langMatch ? langMatch[1] : ""
+              language: langMatch ? langMatch[1] : "",
+              isDefault
             });
+            // Pre-cache alternate tokenized/IP-bound audio playlists right from Safari's browser IP
+            // (e.g. iCloud Private Relay) so switching to Dub on Chromecast never hits IP-mismatch ciphertext!
+            if (origFetch && (hasEphemeralTokenURL(audUrl) || hasEphemeralTokenURL(baseUrl))) {
+              prefetchTokenizedAudioTrack(audUrl);
+            }
           } catch (_) {}
         }
       } else if (line.startsWith("#EXT-X-MEDIA:") && /TYPE=SUBTITLES/i.test(line)) {
@@ -256,6 +265,35 @@
       duration: duration > 0 ? Math.round(duration) : 0,
       childUrls
     };
+  }
+
+  function prefetchTokenizedAudioTrack(audUrl) {
+    if (!origFetch || !audUrl || prefetchedAudioUrls.has(audUrl) || prefetchedAudioUrls.size >= 6) return;
+    prefetchedAudioUrls.add(audUrl);
+    origFetch(audUrl).then((resp) => {
+      if (!resp || !resp.ok) return;
+      return resp.text();
+    }).then((text) => {
+      if (!text || text.length > 180000) return;
+      if (text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+        let dur = 0;
+        const lines = text.split(/\r?\n/);
+        for (const raw of lines) {
+          const l = raw.trim();
+          if (l.startsWith("#EXTINF:")) {
+            const n = parseFloat(l.slice(8).split(",")[0]);
+            if (Number.isFinite(n) && n > 0) dur += n;
+          }
+        }
+        emit({
+          kind: "decrypted_audio",
+          url: audUrl,
+          baseUrl: audUrl.split("#")[0],
+          audioManifest: text,
+          duration: dur > 0 ? Math.round(dur) : 0
+        });
+      }
+    }).catch(() => {});
   }
 
   function reportSubtitle(rawUrl, label, language) {
