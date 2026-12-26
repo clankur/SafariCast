@@ -14,7 +14,7 @@
       "bundleIdentifier": "com.ankur.safaricast",
       "developerName": "clankur",
       "subtitle": "Cast web videos from Safari to Chromecast & Google TV",
-      "localizedDescription": "SafariCast pairs an iOS & iPadOS Safari Web Extension with a pure-Swift CastV2 companion app and local HTTP/2 reverse proxy.\n\n• 1-tap floating Cast button on webpage videos & embedded iframes\n• Built-in uBO-style Ad & Pop-up Shield with per-site toggle\n• Automatic separate A+V HLS pairing & client-side decrypted manifest support\n• Live Multi-Audio Track Switcher & clean Cinema sans-serif subtitles\n• 5-segment lookahead prefetcher (up to 48 MB segments) + Lock Screen controls\n• Automatic per-video Resume Playback & customizable Quick Skip button",
+      "localizedDescription": "SafariCast pairs an iOS & iPadOS Safari Web Extension with a pure-Swift CastV2 companion app and local HTTP/2 reverse proxy.\n\n• 1-tap floating Cast button on webpage videos & embedded iframes\n• Auto-updating uBlock Origin + Peter Lowe Ad & Pop-up Shield (every 24h) with per-site toggle\n• Automatic separate A+V HLS pairing & client-side decrypted manifest support\n• Live Multi-Audio Track Switcher & clean Cinema sans-serif subtitles\n• 5-segment lookahead prefetcher (up to 48 MB segments) + Lock Screen controls\n• Automatic per-video Resume Playback & customizable Quick Skip button",
       "iconURL": "https://raw.githubusercontent.com/clankur/SafariCast/main/SafariCast/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "screenshotURLs": [
         "https://raw.githubusercontent.com/clankur/SafariCast/main/assets/screenshots/on-video-button.jpg",
