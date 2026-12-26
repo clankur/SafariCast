@@ -207,7 +207,7 @@ async function prebuildHeroDeepLink() {
     return;
   }
   const forced = (routingMode === "proxy" || (top.inlineManifest && top.inlineManifest.length > 0)) ? "proxy" : routingMode;
-  const key = `${top.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(top.inlineManifest || "").length}|${(top.inlineAudioManifest || "").length}`;
+  const key = `${top.url}|${top.title}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(top.inlineManifest || "").length}|${(top.inlineAudioManifest || "").length}`;
   if (key === preparedHeroKey && preparedHeroDeepLink) return;
   try {
     preparedHeroDeepLink = await buildDeepLink(top, forced);
@@ -221,7 +221,7 @@ async function prebuildHeroDeepLink() {
 async function openInCompanionApp(stream, forcedRouting) {
   const isHero = currentStreams.length > 0 && currentStreams[0].url === stream.url;
   const forced = forcedRouting || routingMode;
-  const key = `${stream.url}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}`;
+  const key = `${stream.url}|${stream.title}|${selectedDeviceId}|${forced}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}`;
 
   let deepLink = (isHero && key === preparedHeroKey && preparedHeroDeepLink)
     ? preparedHeroDeepLink
@@ -487,7 +487,8 @@ async function loadPopup() {
   const data = await browser.runtime.sendMessage({
     type: "GET_TAB_STREAMS",
     tabId: activeTabId,
-    host: activeHost
+    host: activeHost,
+    tabTitle: (tab.title || "").trim()
   });
   if (data) {
     renderStreams(data);

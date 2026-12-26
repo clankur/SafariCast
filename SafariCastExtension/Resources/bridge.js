@@ -58,9 +58,13 @@
   });
 
   function getBestPageTitle() {
+    // Prefer document.title over og:title because SPAs update document.title on route/episode changes
+    // while server-rendered <meta property="og:title"> stays stuck on the initial episode!
+    const docTitle = (document.title || "").trim();
+    if (docTitle) return docTitle;
     const og = document.querySelector('meta[property="og:title"]');
     if (og && og.content && og.content.trim()) return og.content.trim();
-    return (document.title || "").trim();
+    return "";
   }
 
   // Relay detected video/subtitle/playback telemetry from MAIN world to background.js

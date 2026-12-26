@@ -378,10 +378,12 @@ browser.tabs.onRemoved.addListener((tabId) => {
 });
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  let urlChanged = false;
   if (changeInfo.url) {
     const cleanNew = changeInfo.url.split("#")[0];
     const existing = tabState.get(tabId);
     if (!existing || (existing.pageUrlNoHash && existing.pageUrlNoHash !== cleanNew)) {
+      urlChanged = true;
       tabState.delete(tabId);
       try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
       browser.tabs.sendMessage(tabId, { type: "SPA_RESET" }).catch(() => {});
@@ -393,13 +395,18 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     const cleanNew = tab.url.split("#")[0];
     const existing = tabState.get(tabId);
     if (existing && existing.pageUrlNoHash === cleanNew) {
+      urlChanged = true;
       tabState.delete(tabId);
       try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
     }
   }
-  if (tab && tab.title) {
+  // Only adopt title when it actually changed (or on non-navigation updates) so SPA pushState doesn't stamp the previous episode's title
+  if (changeInfo.title) {
     const b = getTabBucket(tabId);
-    b.pageTitle = tab.title;
+    b.pageTitle = changeInfo.title.trim();
+  } else if (!urlChanged && tab && tab.title) {
+    const b = getTabBucket(tabId);
+    if (!b.pageTitle) b.pageTitle = tab.title.trim();
   }
   if (tab && tab.url) {
     try {
@@ -491,6 +498,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   }
 
   if (msg.type === "GET_TAB_STREAMS") {
+    if (typeof msg.tabTitle === "string" && msg.tabTitle.trim()) {
+      bucket.pageTitle = msg.tabTitle.trim();
+    }
     return getPausedHosts().then((paused) => {
       const ranked = scoreAndRankTab(bucket);
       const host = (msg.host || bucket.pageHost || "").toLowerCase();
