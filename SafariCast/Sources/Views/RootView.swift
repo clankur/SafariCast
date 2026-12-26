@@ -238,36 +238,62 @@ struct RootView: View {
     // MARK: - Now Casting Hero
 
     private func nowCastingCard(_ payload: CastPayload) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("CASTING • \(controller.mediaStatus.playerState.displayLabel.uppercased())")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if let res = payload.resolution, !res.isEmpty {
-                    Text(res)
+        HStack(alignment: .center, spacing: 14) {
+            if let artStr = payload.artworkURL, let artURL = URL(string: artStr) {
+                AsyncImage(url: artURL) { phase in
+                    switch phase {
+                    case .success(let img):
+                        img
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    default:
+                        ZStack {
+                            Color.blue.opacity(0.18)
+                            Image(systemName: "play.tv.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.accentColor.opacity(0.7))
+                        }
+                    }
+                }
+                .frame(width: 64, height: 84)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("CASTING • \(controller.mediaStatus.playerState.displayLabel.uppercased())")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let res = payload.resolution, !res.isEmpty {
+                        Text(res)
+                            .font(.caption2.monospaced().weight(.bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                    }
+                    Text(payload.isHLS ? "HLS" : "MP4")
                         .font(.caption2.monospaced().weight(.bold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                        .background(Color.secondary.opacity(0.16), in: Capsule())
                 }
-                Text(payload.isHLS ? "HLS" : "MP4")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.secondary.opacity(0.16), in: Capsule())
+
+                Text(payload.displayTitle)
+                    .font(.title3.weight(.bold))
+                    .lineLimit(2)
+
+                Text(controller.useLocalProxy && !controller.proxyAddressLabel.isEmpty
+                     ? "\(payload.hostDomain) → \(controller.proxyAddressLabel)"
+                     : payload.hostDomain)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-
-            Text(payload.displayTitle)
-                .font(.title3.weight(.bold))
-                .lineLimit(2)
-
-            Text(controller.useLocalProxy && !controller.proxyAddressLabel.isEmpty
-                 ? "\(payload.hostDomain) → \(controller.proxyAddressLabel)"
-                 : payload.hostDomain)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -567,6 +593,7 @@ struct RootView: View {
                     let payload = CastPayload(
                         url: trimmed,
                         title: URL(string: trimmed)?.lastPathComponent,
+                        artworkURL: nil,
                         contentType: nil,
                         referer: nil,
                         userAgent: nil,
@@ -603,7 +630,27 @@ struct RootView: View {
                     controller.startCasting(payload: item.payload)
                 } label: {
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                        HStack(spacing: 12) {
+                            if let artStr = item.payload.artworkURL, let artURL = URL(string: artStr) {
+                                AsyncImage(url: artURL) { phase in
+                                    switch phase {
+                                    case .success(let img):
+                                        img
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                    default:
+                                        ZStack {
+                                            Color(.tertiarySystemGroupedBackground)
+                                            Image(systemName: "film")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .frame(width: 40, height: 50)
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                            }
+
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.payload.displayTitle)
                                     .font(.subheadline.weight(.medium))

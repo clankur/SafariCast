@@ -67,6 +67,65 @@
     return "";
   }
 
+  function toAbsHttpUrl(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const s = raw.trim();
+    if (!s || s.startsWith("data:") || s.startsWith("blob:")) return "";
+    try {
+      const u = new URL(s, location.href);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      return u.href;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function getBestArtworkURL() {
+    // 1. Active <video poster="...">
+    const videos = document.querySelectorAll("video[poster]");
+    for (const v of videos) {
+      const u = toAbsHttpUrl(v.getAttribute("poster"));
+      if (u) return u;
+    }
+    // 2. Prominent poster/cover image in the page (helps on SPAs whose SSR og:image may be stale)
+    if (isTopFrame) {
+      const imgs = document.querySelectorAll("img[src]");
+      let best = "";
+      let bestScore = 0;
+      for (let i = 0; i < imgs.length && i < 60; i++) {
+        const img = imgs[i];
+        const rect = img.getBoundingClientRect();
+        if (rect.width < 90 || rect.height < 90) continue;
+        if (rect.top > window.innerHeight * 1.4 || rect.bottom < 0) continue;
+        const src = toAbsHttpUrl(img.currentSrc || img.getAttribute("src"));
+        if (!src || /avatar|logo|icon|badge|emoji|sprite|flag/i.test(`${src} ${img.className || ""} ${img.alt || ""}`)) continue;
+        const area = rect.width * rect.height;
+        const aspect = rect.width / Math.max(1, rect.height);
+        // Favor movie/anime posters (portrait ~0.65-0.8) or landscape 16:9 thumbnails (~1.5-1.9)
+        const isPosterLike = (aspect >= 0.55 && aspect <= 0.85) || (aspect >= 1.4 && aspect <= 2.0);
+        const sc = area * (isPosterLike ? 1.5 : 0.7) * (rect.top < window.innerHeight * 0.6 ? 1.3 : 1.0);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = src;
+        }
+      }
+      if (best) return best;
+    }
+    // 3. OpenGraph / Twitter card metadata
+    const metaSelectors = [
+      'meta[property="og:image"]',
+      'meta[property="og:image:secure_url"]',
+      'meta[name="twitter:image"]',
+      'meta[name="twitter:image:src"]'
+    ];
+    for (const sel of metaSelectors) {
+      const el = document.querySelector(sel);
+      const u = el ? toAbsHttpUrl(el.getAttribute("content")) : "";
+      if (u) return u;
+    }
+    return "";
+  }
+
   // Relay detected video/subtitle/playback telemetry from MAIN world to background.js
   window.addEventListener(EVENT_OUT, (e) => {
     const detail = e && e.detail;
@@ -92,6 +151,7 @@
           userAgent: navigator.userAgent,
           cookies: (() => { try { return document.cookie || ""; } catch (_) { return ""; } })(),
           pageTitle: isTopFrame ? getBestPageTitle() : "",
+          artworkUrl: getBestArtworkURL(),
           isTopFrame
         }
       }).catch(() => {});
@@ -159,6 +219,11 @@
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "RESCAN" } }));
     } else if (msg.type === "SPA_RESET") {
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "SPA_RESET" } }));
+    } else if (msg.type === "GET_PAGE_META" && isTopFrame) {
+      return Promise.resolve({
+        title: getBestPageTitle(),
+        artworkUrl: getBestArtworkURL()
+      });
     } else if (msg.type === "OPEN_SAFARICAST" && isTopFrame && typeof msg.url === "string" && msg.url.startsWith("safaricast://")) {
       // Trigger synchronously (no setTimeout) so Safari preserves user activation for custom URL schemes
       try {

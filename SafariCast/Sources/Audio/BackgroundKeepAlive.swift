@@ -10,6 +10,8 @@ final class BackgroundKeepAlive {
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
+    private var cachedArtworkURL: String?
+    private var cachedArtwork: MPMediaItemArtwork?
 
     var onPlay: (() -> Void)?
     var onPause: (() -> Void)?
@@ -27,7 +29,7 @@ final class BackgroundKeepAlive {
         if let obs = mediaResetObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
-    func start(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool) {
+    func start(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool, artworkURL: String? = nil) {
         configureRemoteCommandsIfNeeded()
         observeInterruptionsIfNeeded()
         if !isActive {
@@ -55,7 +57,32 @@ final class BackgroundKeepAlive {
             try? AVAudioSession.sharedInstance().setActive(true)
             audioPlayer?.play()
         }
+        loadArtworkIfNeeded(urlString: artworkURL)
         updateNowPlaying(title: title, subtitle: subtitle, duration: duration, currentTime: currentTime, isPlaying: isPlaying)
+    }
+
+    private func loadArtworkIfNeeded(urlString: String?) {
+        guard let urlString, !urlString.isEmpty, let url = URL(string: urlString) else {
+            cachedArtworkURL = nil
+            cachedArtwork = nil
+            return
+        }
+        if cachedArtworkURL == urlString && cachedArtwork != nil { return }
+        cachedArtworkURL = urlString
+        cachedArtwork = nil
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self, let data, let image = UIImage(data: data) else { return }
+            let art = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            DispatchQueue.main.async {
+                guard self.cachedArtworkURL == urlString else { return }
+                self.cachedArtwork = art
+                let center = MPNowPlayingInfoCenter.default()
+                if var existing = center.nowPlayingInfo {
+                    existing[MPMediaItemPropertyArtwork] = art
+                    center.nowPlayingInfo = existing
+                }
+            }
+        }.resume()
     }
 
     func updateNowPlaying(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool) {
@@ -71,6 +98,9 @@ final class BackgroundKeepAlive {
         ]
         if duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        if let art = cachedArtwork {
+            info[MPMediaItemPropertyArtwork] = art
         }
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = info

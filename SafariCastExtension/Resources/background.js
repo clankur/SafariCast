@@ -13,6 +13,7 @@ function getTabBucket(tabId) {
       audioTrackRefs: new Map(), // frameUrl -> { url, label, language }
       framePlayback: new Map(), // frameUrl -> telemetry
       pageTitle: "",
+      artworkUrl: "",
       pageHost: "",
       pageUrlNoHash: "",
       shieldBlocked: 0
@@ -310,6 +311,7 @@ function scoreAndRankTab(bucket) {
     scored.push({
       url: c.url,
       title: bucket.pageTitle || c.pageTitle || "Web Video",
+      artworkUrl: bucket.artworkUrl || c.artworkUrl || "",
       contentType: format === "HLS" ? "application/x-mpegurl" : (c.contentType || "video/mp4"),
       source: c.source || "",
       format,
@@ -455,6 +457,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "VIDEO_CANDIDATE" && msg.candidate && msg.candidate.url) {
     const c = msg.candidate;
     if (c.isTopFrame && c.pageTitle) bucket.pageTitle = c.pageTitle;
+    if (c.artworkUrl && (c.isTopFrame || !bucket.artworkUrl)) bucket.artworkUrl = c.artworkUrl;
     const prev = bucket.videos.get(c.url) || {};
     bucket.videos.set(c.url, {
       ...prev,
@@ -500,6 +503,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "GET_TAB_STREAMS") {
     if (typeof msg.tabTitle === "string" && msg.tabTitle.trim()) {
       bucket.pageTitle = msg.tabTitle.trim();
+    }
+    if (typeof msg.artworkUrl === "string" && msg.artworkUrl.trim()) {
+      bucket.artworkUrl = msg.artworkUrl.trim();
     }
     return getPausedHosts().then((paused) => {
       const ranked = scoreAndRankTab(bucket);

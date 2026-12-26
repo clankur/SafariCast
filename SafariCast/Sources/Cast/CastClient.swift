@@ -128,6 +128,7 @@ final class CastClient {
         contentURL: String,
         contentType: String,
         title: String,
+        artworkURL: String? = nil,
         subtitles: [(id: Int, url: String, label: String, language: String)],
         startTime: Double = 0
     ) {
@@ -139,14 +140,18 @@ final class CastClient {
                 // Clear stale mediaSessionId so any seek tapped while loading queues cleanly for the new session
                 self.currentMediaSessionId = 0
                 self.pendingSeekTime = nil
+                var metadata: [String: Any] = [
+                    "metadataType": 0,
+                    "title": title
+                ]
+                if let art = artworkURL, !art.isEmpty {
+                    metadata["images"] = [["url": art]]
+                }
                 var media: [String: Any] = [
                     "contentId": contentURL,
                     "contentType": contentType,
                     "streamType": "BUFFERED",
-                    "metadata": [
-                        "metadataType": 0,
-                        "title": title
-                    ]
+                    "metadata": metadata
                 ]
                 var activeIds: [Int] = []
                 if !subtitles.isEmpty {

@@ -28,6 +28,7 @@ struct SubtitleTrack: Codable, Identifiable, Hashable {
 struct CastPayload: Codable, Hashable {
     let url: String
     let title: String?
+    let artworkURL: String?
     let contentType: String?
     let referer: String?
     let userAgent: String?

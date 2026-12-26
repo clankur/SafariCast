@@ -239,6 +239,7 @@ final class CastController: ObservableObject {
             payload = CastPayload(
                 url: rawURL,
                 title: comps.queryItems?.first(where: { $0.name == "title" })?.value,
+                artworkURL: comps.queryItems?.first(where: { $0.name == "artworkURL" })?.value,
                 contentType: nil,
                 referer: nil,
                 userAgent: nil,
@@ -485,6 +486,7 @@ final class CastController: ObservableObject {
             contentURL: finalURL,
             contentType: payload.inferredContentType,
             title: payload.displayTitle,
+            artworkURL: payload.artworkURL,
             subtitles: resolvedSubs,
             startTime: startTime
         )
@@ -494,7 +496,8 @@ final class CastController: ObservableObject {
             subtitle: selectedDevice?.name ?? "Chromecast",
             duration: payload.duration ?? 0,
             currentTime: startTime,
-            isPlaying: true
+            isPlaying: true,
+            artworkURL: payload.artworkURL
         )
     }
 

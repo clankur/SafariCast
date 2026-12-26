@@ -180,6 +180,7 @@ async function buildDeepLink(stream, forcedRouting) {
   const payload = {
     url: stream.url,
     title: stream.title,
+    artworkURL: stream.artworkUrl || null,
     contentType: stream.contentType,
     referer: stream.referer,
     userAgent: stream.userAgent,
@@ -399,6 +400,7 @@ function renderStreams(data) {
         const payload = {
           url: top.url,
           title: top.title,
+          artworkURL: top.artworkUrl || null,
           contentType: top.contentType,
           referer: top.referer,
           userAgent: top.userAgent,
@@ -484,11 +486,23 @@ async function loadPopup() {
     activeHost = "";
   }
 
+  let liveTitle = (tab.title || "").trim();
+  let liveArtwork = "";
+  try {
+    const meta = await Promise.race([
+      browser.tabs.sendMessage(activeTabId, { type: "GET_PAGE_META" }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 250))
+    ]);
+    if (meta && meta.title) liveTitle = meta.title;
+    if (meta && meta.artworkUrl) liveArtwork = meta.artworkUrl;
+  } catch (_) {}
+
   const data = await browser.runtime.sendMessage({
     type: "GET_TAB_STREAMS",
     tabId: activeTabId,
     host: activeHost,
-    tabTitle: (tab.title || "").trim()
+    tabTitle: liveTitle,
+    artworkUrl: liveArtwork
   });
   if (data) {
     renderStreams(data);
