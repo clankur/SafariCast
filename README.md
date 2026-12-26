@@ -1,5 +1,7 @@
 # SafariCast
 
+[![CI & Release](https://github.com/clankur/SafariCast/actions/workflows/ci.yml/badge.svg)](https://github.com/clankur/SafariCast/actions/workflows/ci.yml)
+
 An open-source **iOS & iPadOS Safari Web Extension + Companion App** for detecting, ad-filtering, and casting web videos (`.m3u8` HLS, `.mp4`, `.webm`, subtitles) to **Chromecast** and **Google TV** devices.
 
 SafariCast runs completely locally on your iPhone or iPad with zero external servers—combining a `MAIN`-world Safari stream sniffer, a uBlock-style ad & pop-under shield, a pure-Swift CastV2 TLS client, and a local HTTP/2 reverse proxy with 5-segment lookahead prefetching.

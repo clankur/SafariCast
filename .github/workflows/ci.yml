@@ -1,0 +1,109 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extension-checks:
+    name: Validate Safari Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax-check extension JavaScript
+        run: |
+          for f in SafariCastExtension/Resources/*.js; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+
+      - name: Validate JSON manifests & ad-block rules
+        run: |
+          jq empty SafariCastExtension/Resources/manifest.json
+          jq empty SafariCastExtension/Resources/rules/ubo_ads.json
+
+  build-ios:
+    name: Build iOS App & Unsigned IPA
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Build unsigned Release app + Safari extension
+        run: |
+          xcodebuild \
+            -project SafariCast.xcodeproj \
+            -scheme SafariCast \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/Unsigned \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        id: pkg
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+          else
+            VERSION="dev-${GITHUB_SHA::7}"
+          fi
+          IPA_NAME="SafariCast-${VERSION}-unsigned.ipa"
+          mkdir -p build/Payload
+          cp -R build/Unsigned/Build/Products/Release-iphoneos/SafariCast.app build/Payload/
+          find build/Payload -name "embedded.mobileprovision" -delete
+          find build/Payload -name "_CodeSignature" -type d -exec rm -rf {} +
+          (cd build && zip -qry "${IPA_NAME}" Payload)
+          ls -lh "build/${IPA_NAME}"
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: safaricast-unsigned-ipa
+          path: build/${{ steps.pkg.outputs.ipa_name }}
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [extension-checks, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download unsigned IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: safaricast-unsigned-ipa
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          IPA="$(ls dist/*.ipa | head -n 1)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --clobber
+          else
+            gh release create "$TAG" "$IPA" \
+              --title "SafariCast $TAG" \
+              --generate-notes
+          fi
