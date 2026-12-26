@@ -523,7 +523,7 @@
     const btnH = overlayBtnEl.offsetHeight || 34;
 
     const top = Math.min(Math.max(8, rect.top + 12), Math.max(8, window.innerHeight - btnH - 8));
-    const left = Math.min(Math.max(8, rect.right - btnW - 12), Math.max(8, window.innerWidth - btnW - 8));
+    const left = Math.min(Math.max(8, rect.left + 12), Math.max(8, window.innerWidth - btnW - 8));
     overlayBtnEl.style.top = `${Math.round(top)}px`;
     overlayBtnEl.style.left = `${Math.round(left)}px`;
     if (!wasVisible) bumpOverlayOpacity();
