@@ -8,6 +8,7 @@ struct RootView: View {
     @State private var isScrubbing: Bool = false
     @State private var scrubPosition: Double = 0
     @State private var showSubtitleSheet: Bool = false
+    @State private var showAudioSheet: Bool = false
     @State private var showSetupSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showJumpAlert: Bool = false
@@ -161,6 +162,9 @@ struct RootView: View {
             }
             .sheet(isPresented: $showSubtitleSheet) {
                 SubtitlePickerSheet(controller: controller)
+            }
+            .sheet(isPresented: $showAudioSheet) {
+                AudioTrackPickerSheet(controller: controller)
             }
             .alert("Jump to Timestamp", isPresented: $showJumpAlert) {
                 TextField("e.g. 12:30 or 1:05:00", text: $jumpTimeInput)
@@ -530,16 +534,26 @@ struct RootView: View {
                 }
                 .buttonStyle(.plain)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Background")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("Lock Screen On")
-                        .font(.subheadline.weight(.semibold))
+                Button {
+                    showAudioSheet = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Audio Track")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        let tracks = controller.mediaStatus.audioTracks
+                        let activeName = tracks.first(where: { $0.id == controller.activeAudioTrackId })?.displayLabel
+                        Text(tracks.isEmpty
+                             ? "Default"
+                             : (tracks.count > 1 ? "\(activeName ?? "Default") (\(tracks.count))" : (activeName ?? "Default")))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(11)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(11)
-                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                .buttonStyle(.plain)
             }
         }
         .padding(16)
@@ -600,6 +614,7 @@ struct RootView: View {
                         userAgent: nil,
                         cookies: nil,
                         subtitles: nil,
+                        audioTracks: nil,
                         routing: .auto,
                         duration: nil,
                         resolution: nil,
@@ -792,7 +807,7 @@ struct SubtitlePickerSheet: View {
 
                 if let subs = controller.currentPayload?.subtitles {
                     ForEach(Array(subs.enumerated()), id: \.offset) { idx, sub in
-                        let tid = idx + 1
+                        let tid = CastController.subtitleTrackIdBase + idx
                         Button {
                             controller.selectSubtitle(trackId: tid)
                             dismiss()
@@ -814,6 +829,53 @@ struct SubtitlePickerSheet: View {
                 }
             }
             .navigationTitle("Subtitles")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct AudioTrackPickerSheet: View {
+    @ObservedObject var controller: CastController
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let tracks = controller.mediaStatus.audioTracks
+                if tracks.isEmpty {
+                    Text("This stream exposes a single default audio track.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(tracks) { track in
+                        Button {
+                            controller.selectAudioTrack(trackId: track.id)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(track.displayLabel)
+                                    if let lang = track.language, !lang.isEmpty {
+                                        Text(lang.uppercased())
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if controller.activeAudioTrackId == track.id {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Audio Tracks")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }

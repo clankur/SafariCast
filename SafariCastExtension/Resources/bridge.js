@@ -210,6 +210,343 @@
     }
   });
 
+  // -------------------------------------------------------
+  // On-Video Floating 1-Tap Cast Button (Top Frame Only)
+  // -------------------------------------------------------
+  let overlayEnabled = true;
+  let overlayDismissedForPage = false;
+  let overlayState = { topStream: null, subtitles: [], device: null };
+  let preparedOverlayDeepLink = "";
+  let preparedOverlayKey = "";
+  let overlayHostEl = null;
+  let overlayBtnEl = null;
+  let overlayLabelEl = null;
+  let overlayDimTimer = null;
+
+  function bytesToBase64URL(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  async function encodeOverlayPayloadParam(obj) {
+    const jsonStr = JSON.stringify(obj);
+    if (typeof CompressionStream !== "undefined") {
+      try {
+        const compressPromise = (async () => {
+          const inputBytes = new TextEncoder().encode(jsonStr);
+          const cs = new CompressionStream("deflate-raw");
+          const reader = cs.readable.getReader();
+          const writer = cs.writable.getWriter();
+          const readAll = (async () => {
+            const chunks = [];
+            let total = 0;
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              total += value.byteLength;
+            }
+            const merged = new Uint8Array(total);
+            let offset = 0;
+            for (const c of chunks) {
+              merged.set(c, offset);
+              offset += c.byteLength;
+            }
+            return merged;
+          })();
+          await writer.write(inputBytes);
+          await writer.close();
+          const out = await readAll;
+          return `z=${bytesToBase64URL(out)}`;
+        })();
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("timeout")), 800)
+        );
+        return await Promise.race([compressPromise, timeoutPromise]);
+      } catch (_) {}
+    }
+    return `p=${bytesToBase64URL(new TextEncoder().encode(jsonStr))}`;
+  }
+
+  function triggerDeepLinkSync(url) {
+    if (!url || !url.startsWith("safaricast://")) return;
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.style.display = "none";
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 500);
+    } catch (_) {
+      window.location.href = url;
+    }
+  }
+
+  async function rebuildOverlayDeepLink() {
+    const s = overlayState.topStream;
+    if (!s) {
+      preparedOverlayDeepLink = "";
+      preparedOverlayKey = "";
+      return;
+    }
+    const title = getBestPageTitle() || s.title || "Web Video";
+    const artwork = getBestArtworkURL() || s.artworkUrl || "";
+    const dev = overlayState.device;
+    const subs = Array.isArray(overlayState.subtitles) ? overlayState.subtitles.slice(0, 12) : [];
+    const routing = (s.inlineManifest && s.inlineManifest.length > 0) ? "proxy" : "auto";
+    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subs.length}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}`;
+    if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
+    try {
+      const payload = {
+        url: s.url,
+        title,
+        artworkURL: artwork || null,
+        contentType: s.contentType,
+        referer: s.referer,
+        userAgent: s.userAgent,
+        cookies: s.cookies,
+        subtitles: subs,
+        audioTracks: Array.isArray(s.audioTracks) && s.audioTracks.length ? s.audioTracks.slice(0, 6) : null,
+        routing,
+        duration: s.duration || null,
+        resolution: s.resolution || null,
+        deviceId: dev ? dev.id : null,
+        deviceName: dev ? dev.name : null,
+        inlineManifest: s.inlineManifest || null,
+        inlineAudioManifest: s.inlineAudioManifest || null,
+        audioBaseURL: s.audioBaseUrl || null,
+        audioPlaylistURL: s.audioPlaylistUrl || null
+      };
+      const param = await encodeOverlayPayloadParam(payload);
+      preparedOverlayDeepLink = `safaricast://cast?${param}`;
+      preparedOverlayKey = key;
+    } catch (_) {
+      preparedOverlayDeepLink = "";
+      preparedOverlayKey = "";
+    }
+  }
+
+  function findBestPlayerRect() {
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (!vw || !vh) return null;
+
+    // 1. Largest visible <video> in the top frame
+    let bestRect = null;
+    let bestArea = 0;
+    const videos = document.querySelectorAll("video");
+    for (let i = 0; i < videos.length && i < 20; i++) {
+      const r = videos[i].getBoundingClientRect();
+      if (r.width < 200 || r.height < 120) continue;
+      if (r.bottom < 48 || r.top > vh - 48 || r.right < 48 || r.left > vw - 48) continue;
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        bestRect = r;
+      }
+    }
+    if (bestRect) return bestRect;
+
+    // 2. Video player <iframe> (matches winning stream's frame host first, else largest player-sized iframe)
+    let streamFrameHost = "";
+    try {
+      const f = overlayState.topStream && (overlayState.topStream.referer || overlayState.topStream.url);
+      if (f) streamFrameHost = new URL(f).hostname.toLowerCase();
+    } catch (_) {}
+
+    const iframes = document.querySelectorAll("iframe");
+    let matchedRect = null;
+    let matchedArea = 0;
+    for (let i = 0; i < iframes.length && i < 30; i++) {
+      const fr = iframes[i];
+      const r = fr.getBoundingClientRect();
+      if (r.width < 240 || r.height < 140) continue;
+      if (r.bottom < 48 || r.top > vh - 48 || r.right < 48 || r.left > vw - 48) continue;
+      const src = (fr.getAttribute("src") || "").toLowerCase();
+      if (/doubleclick|googlesyndication|adnxs|exoclick|recaptcha|challenges\.cloudflare|disqus|comments/i.test(src)) continue;
+      const area = r.width * r.height;
+      if (streamFrameHost && src.includes(streamFrameHost) && area > matchedArea) {
+        matchedArea = area;
+        matchedRect = r;
+      } else if (area > bestArea) {
+        bestArea = area;
+        bestRect = r;
+      }
+    }
+    return matchedRect || bestRect;
+  }
+
+  function bumpOverlayOpacity() {
+    if (!overlayBtnEl) return;
+    overlayBtnEl.classList.remove("dimmed");
+    clearTimeout(overlayDimTimer);
+    overlayDimTimer = setTimeout(() => {
+      if (overlayBtnEl) overlayBtnEl.classList.add("dimmed");
+    }, 4500);
+  }
+
+  function ensureOverlayMounted() {
+    if (overlayHostEl || !document.documentElement) return;
+    const hostEl = document.createElement("div");
+    hostEl.id = "safaricast-video-overlay-host";
+    hostEl.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;pointer-events:none;";
+    const shadow = hostEl.attachShadow({ mode: "closed" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      .sc-wrap {
+        position: fixed;
+        display: none;
+        align-items: center;
+        gap: 0;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.84);
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+        color: #F8FAFC;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+        pointer-events: auto;
+        transition: opacity 0.25s ease, transform 0.15s ease;
+        user-select: none;
+        -webkit-user-select: none;
+        overflow: hidden;
+      }
+      .sc-wrap.visible { display: inline-flex; }
+      .sc-wrap.dimmed { opacity: 0.62; }
+      .sc-wrap:hover, .sc-wrap:active { opacity: 1 !important; }
+      .sc-cast-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: transparent;
+        border: none;
+        color: #F8FAFC;
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1;
+        padding: 8px 10px 8px 11px;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .sc-cast-btn:active { background: rgba(59, 130, 246, 0.35); }
+      .sc-icon { width: 16px; height: 16px; flex-shrink: 0; fill: #60A5FA; }
+      .sc-close {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: transparent;
+        border: none;
+        border-left: 1px solid rgba(255, 255, 255, 0.14);
+        color: rgba(248, 250, 252, 0.68);
+        font-size: 13px;
+        font-weight: 600;
+        padding: 8px 9px;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .sc-close:active { background: rgba(255, 255, 255, 0.14); color: #fff; }
+    `;
+
+    const wrap = document.createElement("div");
+    wrap.className = "sc-wrap";
+
+    const castBtn = document.createElement("button");
+    castBtn.className = "sc-cast-btn";
+    castBtn.type = "button";
+    castBtn.setAttribute("aria-label", "Cast video to TV with SafariCast");
+    castBtn.innerHTML = `<svg class="sc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11zm20-7H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z"/></svg><span class="sc-lbl">Cast</span>`;
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "sc-close";
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Hide cast button on this page");
+    closeBtn.textContent = "×";
+
+    castBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      bumpOverlayOpacity();
+      if (preparedOverlayDeepLink) {
+        triggerDeepLinkSync(preparedOverlayDeepLink);
+      } else {
+        // Fallback if user tapped before async compression finished
+        rebuildOverlayDeepLink().then(() => {
+          if (preparedOverlayDeepLink) triggerDeepLinkSync(preparedOverlayDeepLink);
+        });
+      }
+    });
+
+    closeBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      overlayDismissedForPage = true;
+      wrap.classList.remove("visible");
+    });
+
+    wrap.appendChild(castBtn);
+    wrap.appendChild(closeBtn);
+    shadow.appendChild(style);
+    shadow.appendChild(wrap);
+    document.documentElement.appendChild(hostEl);
+
+    overlayHostEl = hostEl;
+    overlayBtnEl = wrap;
+    overlayLabelEl = castBtn.querySelector(".sc-lbl");
+  }
+
+  function updateOverlayPosition() {
+    if (!isTopFrame) return;
+    if (!overlayEnabled || overlayDismissedForPage || !overlayState.topStream) {
+      if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
+      return;
+    }
+    const rect = findBestPlayerRect();
+    if (!rect) {
+      if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
+      return;
+    }
+    ensureOverlayMounted();
+    if (!overlayBtnEl) return;
+
+    const devName = overlayState.device && overlayState.device.name ? overlayState.device.name : "";
+    const shortDev = devName.length > 14 ? `${devName.slice(0, 13)}…` : devName;
+    if (overlayLabelEl) {
+      overlayLabelEl.textContent = (rect.width >= 380 && shortDev) ? `Cast · ${shortDev}` : "Cast";
+    }
+
+    const wasVisible = overlayBtnEl.classList.contains("visible");
+    overlayBtnEl.classList.add("visible");
+    const btnW = overlayBtnEl.offsetWidth || 96;
+    const btnH = overlayBtnEl.offsetHeight || 34;
+
+    const top = Math.min(Math.max(8, rect.top + 12), Math.max(8, window.innerHeight - btnH - 8));
+    const left = Math.min(Math.max(8, rect.right - btnW - 12), Math.max(8, window.innerWidth - btnW - 8));
+    overlayBtnEl.style.top = `${Math.round(top)}px`;
+    overlayBtnEl.style.left = `${Math.round(left)}px`;
+    if (!wasVisible) bumpOverlayOpacity();
+  }
+
+  if (isTopFrame) {
+    window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
+    window.addEventListener("resize", updateOverlayPosition, { passive: true });
+    setInterval(() => {
+      if (overlayEnabled && !overlayDismissedForPage && overlayState.topStream) {
+        updateOverlayPosition();
+      }
+    }, 900);
+    browser.runtime.sendMessage({ type: "GET_OVERLAY_STATE" }).then((st) => {
+      if (st && st.type === "OVERLAY_STATE") {
+        overlayEnabled = st.enabled !== false;
+        overlayState = { topStream: st.topStream || null, subtitles: st.subtitles || [], device: st.device || null };
+        rebuildOverlayDeepLink();
+        updateOverlayPosition();
+      }
+    }).catch(() => {});
+  }
+
   // Listen for commands from popup/background
   browser.runtime.onMessage.addListener((msg) => {
     if (!msg || typeof msg !== "object") return;
@@ -217,8 +554,25 @@
       applyShield(!!msg.enabled);
     } else if (msg.type === "RESCAN") {
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "RESCAN" } }));
+      if (isTopFrame) updateOverlayPosition();
     } else if (msg.type === "SPA_RESET") {
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "SPA_RESET" } }));
+      if (isTopFrame) {
+        overlayDismissedForPage = false;
+        overlayState = { topStream: null, subtitles: [], device: overlayState.device };
+        preparedOverlayDeepLink = "";
+        preparedOverlayKey = "";
+        updateOverlayPosition();
+      }
+    } else if (msg.type === "OVERLAY_STATE" && isTopFrame) {
+      overlayEnabled = msg.enabled !== false;
+      overlayState = {
+        topStream: msg.topStream || null,
+        subtitles: Array.isArray(msg.subtitles) ? msg.subtitles : [],
+        device: msg.device || null
+      };
+      rebuildOverlayDeepLink();
+      updateOverlayPosition();
     } else if (msg.type === "GET_PAGE_META" && isTopFrame) {
       return Promise.resolve({
         title: getBestPageTitle(),
@@ -226,16 +580,7 @@
       });
     } else if (msg.type === "OPEN_SAFARICAST" && isTopFrame && typeof msg.url === "string" && msg.url.startsWith("safaricast://")) {
       // Trigger synchronously (no setTimeout) so Safari preserves user activation for custom URL schemes
-      try {
-        const a = document.createElement("a");
-        a.href = msg.url;
-        a.style.display = "none";
-        (document.body || document.documentElement).appendChild(a);
-        a.click();
-        setTimeout(() => a.remove(), 500);
-      } catch (_) {
-        window.location.href = msg.url;
-      }
+      triggerDeepLinkSync(msg.url);
       return Promise.resolve({ opened: true });
     }
   });

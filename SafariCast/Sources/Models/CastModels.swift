@@ -83,6 +83,29 @@ struct SubtitleTrack: Codable, Identifiable, Hashable {
     let language: String?
 }
 
+struct AudioTrackSource: Codable, Identifiable, Hashable {
+    var id: String { url }
+    let url: String
+    let label: String
+    let language: String?
+    let inlineManifest: String?
+}
+
+struct CastAudioTrack: Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let language: String?
+
+    var displayLabel: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
+            return Locale.current.localizedString(forLanguageCode: lang)?.capitalized ?? lang.uppercased()
+        }
+        return "Track \(id)"
+    }
+}
+
 struct CastPayload: Codable, Hashable {
     let url: String
     let title: String?
@@ -92,6 +115,7 @@ struct CastPayload: Codable, Hashable {
     let userAgent: String?
     let cookies: String?
     let subtitles: [SubtitleTrack]?
+    let audioTracks: [AudioTrackSource]?
     let routing: RoutingMode?
     let duration: Double?
     let resolution: String?
@@ -226,6 +250,7 @@ struct CastMediaStatus {
     var volumeLevel: Double = 0.7
     var isMuted: Bool = false
     var activeTrackIds: [Int] = []
+    var audioTracks: [CastAudioTrack] = []
     var idleReason: String?
 }
 

@@ -26,6 +26,7 @@ final class LocalMediaProxy {
         let inlineAudioManifest: String?
         let inlineAudioBaseURL: URL?
         let audioPlaylistURL: String?
+        let audioTracks: [(label: String, language: String, url: String, inlineManifest: String?)]
         var winningStrategy: HeaderStrategy = .full
         var playlists: [[(url: String, kind: String)]] = []
         var segmentIndexByURL: [String: (playlistIdx: Int, segIdx: Int)] = [:]
@@ -172,7 +173,8 @@ final class LocalMediaProxy {
         inlineBaseURL: String? = nil,
         inlineAudioManifest: String? = nil,
         inlineAudioBaseURL: String? = nil,
-        audioPlaylistURL: String? = nil
+        audioPlaylistURL: String? = nil,
+        audioTracks: [(label: String, language: String, url: String, inlineManifest: String?)] = []
     ) -> String {
         let sid = UUID().uuidString.prefix(8).lowercased()
         var origin: String?
@@ -195,7 +197,8 @@ final class LocalMediaProxy {
             inlineBaseURL: baseURL,
             inlineAudioManifest: inlineAudioManifest,
             inlineAudioBaseURL: audioBase,
-            audioPlaylistURL: audioPlaylistURL
+            audioPlaylistURL: audioPlaylistURL,
+            audioTracks: audioTracks
         )
         stateLock.unlock()
         clearSegmentCache()
@@ -339,11 +342,21 @@ final class LocalMediaProxy {
             let rewritten: String
             let label: String
             if lowerPath == "/inline_audio.m3u8" {
-                guard let aud = session.inlineAudioManifest, !aud.isEmpty else {
+                let idxParam = qItems.first(where: { $0.name == "i" })?.value.flatMap(Int.init)
+                let aud: String?
+                let base: URL
+                if let idx = idxParam, idx >= 0, idx < session.audioTracks.count,
+                   let trackManifest = session.audioTracks[idx].inlineManifest, !trackManifest.isEmpty {
+                    aud = trackManifest
+                    base = URL(string: session.audioTracks[idx].url) ?? session.inlineAudioBaseURL ?? session.inlineBaseURL ?? URL(string: "https://localhost/")!
+                } else {
+                    aud = session.inlineAudioManifest
+                    base = session.inlineAudioBaseURL ?? session.inlineBaseURL ?? URL(string: "https://localhost/")!
+                }
+                guard let aud, !aud.isEmpty else {
                     sendSimple(conn: conn, status: "404 Not Found", body: "Inline audio playlist not found")
                     return
                 }
-                let base = session.inlineAudioBaseURL ?? session.inlineBaseURL ?? URL(string: "https://localhost/")!
                 rewritten = rewriteM3U8(aud, baseURL: base, sessionId: sid)
                 let segCount = aud.components(separatedBy: "#EXTINF:").count - 1
                 label = "inline audio m3u8 (\(rewritten.count)B, segs=\(segCount))"
@@ -361,28 +374,51 @@ final class LocalMediaProxy {
                     sendSimple(conn: conn, status: "404 Not Found", body: "Inline playlist not found")
                     return
                 }
-                let hasSeparateAudio = (session.inlineAudioManifest?.isEmpty == false) || (session.audioPlaylistURL?.isEmpty == false)
+                let hasSeparateAudio = (session.inlineAudioManifest?.isEmpty == false) || (session.audioPlaylistURL?.isEmpty == false) || !session.audioTracks.isEmpty
                 if hasSeparateAudio, !manifest.contains("#EXT-X-STREAM-INF"), let proxyBase = baseURLString {
-                    let audioURI: String
-                    if session.inlineAudioManifest?.isEmpty == false {
-                        audioURI = "\(proxyBase)/inline_audio.m3u8?s=\(sid)"
-                    } else if let extAudio = session.audioPlaylistURL,
-                              let proxiedAudio = proxiedURL(for: extAudio, sessionId: sid, kind: "m3u8") {
-                        audioURI = proxiedAudio
-                    } else {
-                        audioURI = ""
+                    var mediaLines: [String] = []
+                    if !session.audioTracks.isEmpty {
+                        for (idx, trk) in session.audioTracks.enumerated() {
+                            let safeName = trk.label.replacingOccurrences(of: "\"", with: "")
+                            let safeLang = trk.language.isEmpty ? "und" : trk.language.replacingOccurrences(of: "\"", with: "")
+                            let defFlag = idx == 0 ? "YES" : "NO"
+                            let uri: String
+                            if let im = trk.inlineManifest, !im.isEmpty {
+                                uri = "\(proxyBase)/inline_audio.m3u8?s=\(sid)&i=\(idx)"
+                            } else if let p = proxiedURL(for: trk.url, sessionId: sid, kind: "m3u8") {
+                                uri = p
+                            } else {
+                                continue
+                            }
+                            mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"\(safeName.isEmpty ? "Audio \(idx + 1)" : safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=YES,URI=\"\(uri)\"")
+                        }
+                    }
+                    if mediaLines.isEmpty {
+                        let audioURI: String
+                        if session.inlineAudioManifest?.isEmpty == false {
+                            audioURI = "\(proxyBase)/inline_audio.m3u8?s=\(sid)"
+                        } else if let extAudio = session.audioPlaylistURL,
+                                  let proxiedAudio = proxiedURL(for: extAudio, sessionId: sid, kind: "m3u8") {
+                            audioURI = proxiedAudio
+                        } else {
+                            audioURI = ""
+                        }
+                        if !audioURI.isEmpty {
+                            mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"Audio\",LANGUAGE=\"und\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioURI)\"")
+                        }
                     }
                     let videoURI = "\(proxyBase)/inline_video.m3u8?s=\(sid)"
-                    if !audioURI.isEmpty {
-                        rewritten = [
+                    if !mediaLines.isEmpty {
+                        var lines = [
                             "#EXTM3U",
                             "#EXT-X-VERSION:6",
-                            "#EXT-X-INDEPENDENT-SEGMENTS",
-                            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"Audio\",LANGUAGE=\"und\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioURI)\"",
-                            "#EXT-X-STREAM-INF:BANDWIDTH=4500000,AUDIO=\"sc-audio\"",
-                            videoURI
-                        ].joined(separator: "\n")
-                        label = "synthesized A+V master m3u8 (\(rewritten.count)B)"
+                            "#EXT-X-INDEPENDENT-SEGMENTS"
+                        ]
+                        lines.append(contentsOf: mediaLines)
+                        lines.append("#EXT-X-STREAM-INF:BANDWIDTH=4500000,AUDIO=\"sc-audio\"")
+                        lines.append(videoURI)
+                        rewritten = lines.joined(separator: "\n")
+                        label = "synthesized A+V master m3u8 (\(rewritten.count)B, \(mediaLines.count) audio)"
                     } else {
                         let base = session.inlineBaseURL ?? URL(string: "https://localhost/")!
                         rewritten = rewriteM3U8(manifest, baseURL: base, sessionId: sid)

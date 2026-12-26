@@ -306,7 +306,7 @@ final class CastClient {
         }
     }
 
-    func setActiveSubtitles(_ trackIds: [Int], style: [String: Any]? = nil) {
+    func setActiveTracks(_ trackIds: [Int], style: [String: Any]? = nil) {
         queue.async { [weak self] in
             guard let self, let tid = self.appTransportId, self.currentMediaSessionId != 0 else { return }
             var payload: [String: Any] = [
@@ -324,6 +324,10 @@ final class CastClient {
                 payload: payload
             )
         }
+    }
+
+    func setActiveSubtitles(_ trackIds: [Int], style: [String: Any]? = nil) {
+        setActiveTracks(trackIds, style: style)
     }
 
     func updateSubtitleStyle(_ style: [String: Any]) {
@@ -525,11 +529,26 @@ final class CastClient {
                     if let cur = (first["currentTime"] as? NSNumber)?.doubleValue {
                         latestStatus.currentTime = cur
                     }
-                    if let media = first["media"] as? [String: Any],
-                       let dur = (media["duration"] as? NSNumber)?.doubleValue {
-                        latestStatus.duration = dur
+                    if let media = first["media"] as? [String: Any] {
+                        if let dur = (media["duration"] as? NSNumber)?.doubleValue {
+                            latestStatus.duration = dur
+                        }
+                        if let rawTracks = media["tracks"] as? [[String: Any]] {
+                            let parsedAudio: [CastAudioTrack] = rawTracks.compactMap { t in
+                                guard let tType = (t["type"] as? String)?.uppercased(), tType == "AUDIO",
+                                      let tid = (t["trackId"] as? NSNumber)?.intValue else { return nil }
+                                let name = (t["name"] as? String) ?? ""
+                                let lang = t["language"] as? String
+                                return CastAudioTrack(id: tid, name: name, language: lang)
+                            }
+                            if !parsedAudio.isEmpty {
+                                latestStatus.audioTracks = parsedAudio
+                            }
+                        }
                     }
-                    if let tracks = first["activeTrackIds"] as? [Int] {
+                    if let tracks = first["activeTrackIds"] as? [NSNumber] {
+                        latestStatus.activeTrackIds = tracks.map { $0.intValue }
+                    } else if let tracks = first["activeTrackIds"] as? [Int] {
                         latestStatus.activeTrackIds = tracks
                     }
                     latestStatus.idleReason = first["idleReason"] as? String

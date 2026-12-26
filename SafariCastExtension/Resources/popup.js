@@ -186,6 +186,7 @@ async function buildDeepLink(stream, forcedRouting) {
     userAgent: stream.userAgent,
     cookies: stream.cookies,
     subtitles: currentSubtitles.slice(0, 12),
+    audioTracks: Array.isArray(stream.audioTracks) && stream.audioTracks.length ? stream.audioTracks.slice(0, 6) : null,
     routing: forcedRouting || routingMode,
     duration: stream.duration || null,
     resolution: stream.resolution || null,
@@ -344,8 +345,16 @@ function renderStreams(data) {
   shieldBtn.classList.toggle("on", shieldOn);
   const blocked = (data.shieldBlocked || 0) + (data.hiddenAdCount || 0);
   shieldText.textContent = shieldOn
-    ? (blocked > 0 ? `Shield • ${blocked} blocked` : "Shield On")
-    : "Shield Paused";
+    ? (blocked > 0 ? `Shield • ${blocked}` : "Shield On")
+    : "Shield Off";
+
+  const overlayBtn = document.getElementById("overlayBtn");
+  const overlayText = document.getElementById("overlayText");
+  if (overlayBtn && overlayText) {
+    const ovOn = data.overlayEnabled !== false;
+    overlayBtn.classList.toggle("on", ovOn);
+    overlayText.textContent = ovOn ? "Button On" : "Button Off";
+  }
 
   currentStreams = data.streams || [];
   currentSubtitles = data.subtitles || [];
@@ -406,6 +415,7 @@ function renderStreams(data) {
           userAgent: top.userAgent,
           cookies: top.cookies,
           subtitles: currentSubtitles.slice(0, 12),
+          audioTracks: Array.isArray(top.audioTracks) && top.audioTracks.length ? top.audioTracks.slice(0, 6) : null,
           routing: "proxy",
           duration: top.duration || null,
           resolution: top.resolution || null,
@@ -532,6 +542,7 @@ document.getElementById("tvSelect").addEventListener("change", async (e) => {
     prebuildHeroDeepLink();
     try {
       await browser.storage.local.set({ [DEVICE_STORAGE_KEY]: { id: match.id, name: match.name } });
+      await browser.runtime.sendMessage({ type: "TV_SELECTION_CHANGED", tabId: activeTabId });
     } catch (_) {}
   }
 });
@@ -560,6 +571,14 @@ document.getElementById("shieldBtn").addEventListener("click", async () => {
   await browser.runtime.sendMessage({
     type: "TOGGLE_SHIELD",
     host: activeHost,
+    tabId: activeTabId
+  });
+  loadPopup();
+});
+
+document.getElementById("overlayBtn").addEventListener("click", async () => {
+  await browser.runtime.sendMessage({
+    type: "TOGGLE_OVERLAY",
     tabId: activeTabId
   });
   loadPopup();

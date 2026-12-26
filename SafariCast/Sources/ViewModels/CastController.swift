@@ -19,8 +19,11 @@ final class CastController: ObservableObject {
     @Published var statusBanner: String?
     @Published var statusBannerIsSuccess: Bool = false
     @Published var showRestartInBanner: Bool = false
+    static let subtitleTrackIdBase = 1001
+
     @Published var isExtensionSetupComplete: Bool = false
     @Published var activeSubtitleTrackId: Int?
+    @Published var activeAudioTrackId: Int?
     @Published var subtitleStylePreset: SubtitleStylePreset = .cinema
     @Published var subtitleFontScale: Double = 0.95
     @Published var history: [CastHistoryItem] = []
@@ -160,11 +163,9 @@ final class CastController: ObservableObject {
                 let prevState = self.mediaStatus.playerState
                 let prevTime = self.mediaStatus.currentTime
                 self.mediaStatus = merged
-                if let firstTrack = status.activeTrackIds.first {
-                    self.activeSubtitleTrackId = firstTrack
-                } else {
-                    self.activeSubtitleTrackId = nil
-                }
+                let audioIds = Set(merged.audioTracks.map { $0.id })
+                self.activeAudioTrackId = merged.activeTrackIds.first(where: { audioIds.contains($0) }) ?? merged.audioTracks.first?.id
+                self.activeSubtitleTrackId = merged.activeTrackIds.first(where: { !audioIds.contains($0) })
 
                 if status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering {
                     let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
@@ -260,6 +261,7 @@ final class CastController: ObservableObject {
                 userAgent: nil,
                 cookies: nil,
                 subtitles: nil,
+                audioTracks: nil,
                 routing: .auto,
                 duration: nil,
                 resolution: nil,
@@ -437,6 +439,9 @@ final class CastController: ObservableObject {
             }
             proxyAddressLabel = base.replacingOccurrences(of: "http://", with: "")
             let cleanBaseURL = payload.url.components(separatedBy: "#").first ?? payload.url
+            let proxyAudioTracks: [(label: String, language: String, url: String, inlineManifest: String?)] = (payload.audioTracks ?? []).map {
+                (label: $0.label, language: $0.language ?? "und", url: $0.url, inlineManifest: $0.inlineManifest)
+            }
             let sid = proxy.registerSession(
                 referer: payload.referer,
                 userAgent: payload.userAgent,
@@ -445,7 +450,8 @@ final class CastController: ObservableObject {
                 inlineBaseURL: cleanBaseURL,
                 inlineAudioManifest: payload.inlineAudioManifest,
                 inlineAudioBaseURL: payload.audioBaseURL,
-                audioPlaylistURL: payload.audioPlaylistURL
+                audioPlaylistURL: payload.audioPlaylistURL,
+                audioTracks: proxyAudioTracks
             )
             if let inline = payload.inlineManifest, !inline.isEmpty,
                let inlineURL = proxy.inlinePlaylistURL(sessionId: sid) {
@@ -462,7 +468,7 @@ final class CastController: ObservableObject {
             if let subs = payload.subtitles {
                 for (i, sub) in subs.enumerated() {
                     if let pSub = proxy.proxiedURL(for: sub.url, sessionId: sid, forceExtension: "vtt") {
-                        resolvedSubs.append((id: i + 1, url: pSub, label: sub.label, language: sub.language ?? "en"))
+                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: pSub, label: sub.label, language: sub.language ?? "en"))
                     }
                 }
             }
@@ -475,11 +481,11 @@ final class CastController: ObservableObject {
                     let sid = proxy.registerSession(referer: payload.referer, userAgent: payload.userAgent, cookies: payload.cookies)
                     for (i, sub) in subs.enumerated() {
                         let subURL = proxy.proxiedURL(for: sub.url, sessionId: sid, kind: "vtt") ?? sub.url
-                        resolvedSubs.append((id: i + 1, url: subURL, label: sub.label, language: sub.language ?? "en"))
+                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: subURL, label: sub.label, language: sub.language ?? "en"))
                     }
                 } else {
                     for (i, sub) in subs.enumerated() {
-                        resolvedSubs.append((id: i + 1, url: sub.url, label: sub.label, language: sub.language ?? "en"))
+                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: sub.url, label: sub.label, language: sub.language ?? "en"))
                     }
                 }
             }
@@ -602,12 +608,19 @@ final class CastController: ObservableObject {
 
     func selectSubtitle(trackId: Int?) {
         activeSubtitleTrackId = trackId
-        let style = subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale)
-        if let id = trackId {
-            client.setActiveSubtitles([id], style: style)
-        } else {
-            client.setActiveSubtitles([])
-        }
+        var ids: [Int] = []
+        if let audioId = activeAudioTrackId { ids.append(audioId) }
+        if let subId = trackId { ids.append(subId) }
+        let style = trackId != nil ? subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale) : nil
+        client.setActiveTracks(ids, style: style)
+    }
+
+    func selectAudioTrack(trackId: Int) {
+        activeAudioTrackId = trackId
+        var ids: [Int] = [trackId]
+        if let subId = activeSubtitleTrackId { ids.append(subId) }
+        let style = activeSubtitleTrackId != nil ? subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale) : nil
+        client.setActiveTracks(ids, style: style)
     }
 
     func setSubtitleStyle(_ preset: SubtitleStylePreset, fontScale: Double? = nil) {
