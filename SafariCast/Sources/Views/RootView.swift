@@ -174,32 +174,6 @@ struct RootView: View {
         let progress = min(1, max(0, displayTime / duration))
 
         return ZStack {
-            // Backdrop artwork with dark scrim
-            if let artStr = payload.artworkURL, let artURL = URL(string: artStr) {
-                AsyncImage(url: artURL) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .blur(radius: 14)
-                            .overlay(Color.black.opacity(0.55))
-                    default:
-                        LinearGradient(
-                            colors: [Color(red: 0.08, green: 0.14, blue: 0.28), Color.black],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    }
-                }
-            } else {
-                LinearGradient(
-                    colors: [Color(red: 0.08, green: 0.14, blue: 0.28), Color.black],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-
             // Double-tap left (-15s) & right (+15s) gesture zones (YouTube-style)
             HStack(spacing: 0) {
                 Color.clear
@@ -357,6 +331,27 @@ struct RootView: View {
                     .padding(.vertical, 8)
                     .background(Color.black.opacity(0.72), in: Capsule())
                     .transition(.opacity)
+            }
+        }
+        .background {
+            // Keep scaledToFill artwork strictly inside `.background` so it never expands parent layout width!
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.08, green: 0.14, blue: 0.28), Color.black],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                if let artStr = payload.artworkURL, let artURL = URL(string: artStr) {
+                    AsyncImage(url: artURL) { phase in
+                        if case .success(let img) = phase {
+                            img
+                                .resizable()
+                                .scaledToFill()
+                                .blur(radius: 14)
+                                .overlay(Color.black.opacity(0.55))
+                        }
+                    }
+                }
             }
         }
         .clipped()
