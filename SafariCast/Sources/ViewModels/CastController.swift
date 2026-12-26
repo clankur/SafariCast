@@ -1,6 +1,12 @@
 import Foundation
 import SwiftUI
 
+struct SavedPlaybackProgress: Codable, Equatable {
+    var position: Double
+    var duration: Double
+    var updatedAt: Date
+}
+
 @MainActor
 final class CastController: ObservableObject {
     @Published var selectedDevice: CastDevice?
@@ -12,9 +18,11 @@ final class CastController: ObservableObject {
     @Published var errorMessage: String?
     @Published var statusBanner: String?
     @Published var statusBannerIsSuccess: Bool = false
+    @Published var showRestartInBanner: Bool = false
     @Published var isExtensionSetupComplete: Bool = false
     @Published var activeSubtitleTrackId: Int?
     @Published var history: [CastHistoryItem] = []
+    @Published var savedProgress: [String: SavedPlaybackProgress] = [:]
     @Published var debugLogs: [String] = []
 
     let discovery = CastDiscovery()
@@ -24,8 +32,11 @@ final class CastController: ObservableObject {
 
     private let lastDeviceKey = "SafariCast.lastDeviceId"
     private let historyKey = "SafariCast.history"
+    private let progressKey = "SafariCast.savedProgress"
     private let extensionSetupKey = "SafariCast.extensionSetupComplete"
     private var pendingAutoCastAfterConnect = false
+    private var pendingStartTime: Double = 0
+    private var pendingAutoResumed: Bool = false
     private var pendingRequestedDeviceId: String?
     private var pendingRequestedDeviceName: String?
     private var hasRetriedWithProxy = false
@@ -33,11 +44,13 @@ final class CastController: ObservableObject {
     private var seekHoldUntil: Date = .distantPast
     private var pendingSeekAfterReconnect: Double?
     private var lastKnownPlaybackTime: Double = 0
+    private var lastProgressPersistAt: Date = .distantPast
     private var autoRecoveryCount: Int = 0
     private var lastPlayHealthyAt: Date = .distantPast
 
     init() {
         loadHistory()
+        loadSavedProgress()
         isExtensionSetupComplete = UserDefaults.standard.bool(forKey: extensionSetupKey) || !history.isEmpty
         if isExtensionSetupComplete {
             UserDefaults.standard.set(true, forKey: extensionSetupKey)
@@ -54,6 +67,15 @@ final class CastController: ObservableObject {
     func dismissStatusBanner() {
         statusBanner = nil
         statusBannerIsSuccess = false
+        showRestartInBanner = false
+    }
+
+    func restartFromBeginning() {
+        dismissStatusBanner()
+        if let payload = currentPayload {
+            clearSavedProgress(for: payload)
+        }
+        seek(to: 0)
     }
 
     private func appendLog(_ line: String) {
@@ -88,7 +110,11 @@ final class CastController: ObservableObject {
                 }
                 if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
                     self.pendingAutoCastAfterConnect = false
-                    self.castCurrentPayload(payload)
+                    let startAt = self.pendingStartTime
+                    let wasResumed = self.pendingAutoResumed
+                    self.pendingStartTime = 0
+                    self.pendingAutoResumed = false
+                    self.castCurrentPayload(payload, startTime: startAt, isAutoResume: wasResumed)
                 } else if connected {
                     if let queuedSeek = self.pendingSeekAfterReconnect {
                         self.pendingSeekAfterReconnect = nil
@@ -126,8 +152,12 @@ final class CastController: ObservableObject {
                 }
 
                 if status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering {
+                    let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
                     if merged.currentTime > 1 {
                         self.lastKnownPlaybackTime = merged.currentTime
+                        if let payload = self.currentPayload {
+                            self.recordProgress(for: payload, position: merged.currentTime, duration: dur, forcePersist: false)
+                        }
                     }
                     if status.playerState == .playing {
                         if self.lastPlayHealthyAt == .distantPast {
@@ -139,7 +169,6 @@ final class CastController: ObservableObject {
                     self.keepAlive.ensureRunning()
                     let title = self.currentPayload?.displayTitle ?? "SafariCast"
                     let devName = self.selectedDevice?.name ?? "Chromecast"
-                    let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
                     self.keepAlive.updateNowPlaying(
                         title: title,
                         subtitle: devName,
@@ -162,6 +191,9 @@ final class CastController: ObservableObject {
                         self.appendLog("[Cast] Auto-resuming from \(Int(targetTime))s (attempt \(self.autoRecoveryCount)/2)")
                         self.castCurrentPayload(payload, startTime: targetTime)
                     } else if status.idleReason == "FINISHED" {
+                        if let payload = self.currentPayload {
+                            self.clearSavedProgress(for: payload)
+                        }
                         self.lastKnownPlaybackTime = 0
                         self.keepAlive.stop()
                     }
@@ -246,6 +278,8 @@ final class CastController: ObservableObject {
         statusBanner = "Connecting to \(device.name)..."
         if switchingDevice && currentPayload != nil {
             pendingAutoCastAfterConnect = true
+            pendingStartTime = max(mediaStatus.currentTime, lastKnownPlaybackTime)
+            pendingAutoResumed = false
             hasRetriedWithProxy = false
         }
         client.connect(to: device)
@@ -283,11 +317,34 @@ final class CastController: ObservableObject {
         }
     }
 
-    func startCasting(payload: CastPayload, startTime: Double = 0) {
+    func startCasting(payload: CastPayload, startTime: Double? = nil) {
+        // Persist the outgoing video's progress before switching to another item
+        if let prev = currentPayload,
+           Self.progressKey(for: prev) != Self.progressKey(for: payload),
+           lastKnownPlaybackTime >= 10 {
+            let prevDur = mediaStatus.duration > 0 ? mediaStatus.duration : (prev.duration ?? 0)
+            recordProgress(for: prev, position: lastKnownPlaybackTime, duration: prevDur, forcePersist: true)
+        }
+
+        let effectiveStart: Double
+        let autoResumed: Bool
+        if let explicit = startTime {
+            effectiveStart = max(0, explicit)
+            autoResumed = false
+        } else if let saved = savedProgress(for: payload), saved.position >= 10 {
+            effectiveStart = saved.position
+            autoResumed = true
+        } else {
+            effectiveStart = 0
+            autoResumed = false
+        }
+
         currentPayload = payload
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
-        lastKnownPlaybackTime = startTime
+        lastKnownPlaybackTime = effectiveStart
+        pendingStartTime = effectiveStart
+        pendingAutoResumed = autoResumed
         autoRecoveryCount = 0
         lastPlayHealthyAt = .distantPast
         errorMessage = nil
@@ -314,6 +371,8 @@ final class CastController: ObservableObject {
                 pendingAutoCastAfterConnect = true
                 let label = payload.deviceName ?? "selected TV"
                 statusBanner = "Finding \(label) on Wi-Fi..."
+                statusBannerIsSuccess = false
+                showRestartInBanner = false
                 discovery.start()
                 return
             }
@@ -325,6 +384,8 @@ final class CastController: ObservableObject {
 
         guard let device = selectedDevice else {
             statusBanner = "Video ready — pick a Chromecast / Google TV above to start casting."
+            statusBannerIsSuccess = false
+            showRestartInBanner = false
             pendingAutoCastAfterConnect = true
             return
         }
@@ -332,9 +393,13 @@ final class CastController: ObservableObject {
         if !isConnected {
             pendingAutoCastAfterConnect = true
             statusBanner = "Connecting to \(device.name)..."
+            statusBannerIsSuccess = false
+            showRestartInBanner = false
             client.connect(to: device)
         } else {
-            castCurrentPayload(payload, startTime: startTime)
+            pendingStartTime = 0
+            pendingAutoResumed = false
+            castCurrentPayload(payload, startTime: effectiveStart, isAutoResume: autoResumed)
         }
     }
 
@@ -345,7 +410,7 @@ final class CastController: ObservableObject {
         castCurrentPayload(payload, startTime: resumeAt)
     }
 
-    private func castCurrentPayload(_ payload: CastPayload, startTime: Double = 0) {
+    private func castCurrentPayload(_ payload: CastPayload, startTime: Double = 0, isAutoResume: Bool = false) {
         let finalURL: String
         var resolvedSubs: [(id: Int, url: String, label: String, language: String)] = []
 
@@ -406,8 +471,15 @@ final class CastController: ObservableObject {
 
         appendLog("[Cast] Loading \(payload.isHLS ? "HLS" : "MP4") (\(useLocalProxy ? "Proxy" : "Direct"), \(resolvedSubs.count) sub(s))")
 
-        statusBanner = nil
-        statusBannerIsSuccess = false
+        if isAutoResume && startTime >= 10 {
+            statusBanner = "Resumed from \(Self.formatTimestamp(startTime))"
+            statusBannerIsSuccess = true
+            showRestartInBanner = true
+        } else {
+            statusBanner = nil
+            statusBannerIsSuccess = false
+            showRestartInBanner = false
+        }
         mediaStatus.playerState = .loading
         client.loadMedia(
             contentURL: finalURL,
@@ -449,6 +521,10 @@ final class CastController: ObservableObject {
     func pause() {
         mediaStatus.playerState = .paused
         syncNowPlaying(isPlayingOverride: false)
+        if let payload = currentPayload, mediaStatus.currentTime >= 10 {
+            let dur = mediaStatus.duration > 0 ? mediaStatus.duration : (payload.duration ?? 0)
+            recordProgress(for: payload, position: mediaStatus.currentTime, duration: dur, forcePersist: true)
+        }
         client.pause()
     }
 
@@ -466,6 +542,10 @@ final class CastController: ObservableObject {
         seekHoldTarget = clamped
         seekHoldUntil = Date().addingTimeInterval(3.0)
         mediaStatus.currentTime = clamped
+        lastKnownPlaybackTime = clamped
+        if let payload = currentPayload {
+            recordProgress(for: payload, position: clamped, duration: maxDur, forcePersist: true)
+        }
         syncNowPlaying(timeOverride: clamped)
         if !isConnected, selectedDevice != nil {
             pendingSeekAfterReconnect = clamped
@@ -511,10 +591,16 @@ final class CastController: ObservableObject {
     }
 
     func stopCasting() {
+        if let payload = currentPayload {
+            let pos = max(mediaStatus.currentTime, lastKnownPlaybackTime)
+            let dur = mediaStatus.duration > 0 ? mediaStatus.duration : (payload.duration ?? 0)
+            recordProgress(for: payload, position: pos, duration: dur, forcePersist: true)
+        }
         client.stop()
         keepAlive.stop()
         mediaStatus.playerState = .idle
         statusBannerIsSuccess = false
+        showRestartInBanner = false
         statusBanner = "Playback stopped."
     }
 
@@ -524,14 +610,100 @@ final class CastController: ObservableObject {
         }
     }
 
+    func flushProgressNow() {
+        guard let payload = currentPayload else { return }
+        let pos = max(mediaStatus.currentTime, lastKnownPlaybackTime)
+        let dur = mediaStatus.duration > 0 ? mediaStatus.duration : (payload.duration ?? 0)
+        if pos >= 10 {
+            recordProgress(for: payload, position: pos, duration: dur, forcePersist: true)
+        }
+    }
+
     func refreshDevices() {
         discovery.start()
+    }
+
+    // MARK: - Saved Playback Progress (Resume)
+
+    static func progressKey(for payload: CastPayload) -> String {
+        if let ref = payload.referer?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty {
+            return ref.components(separatedBy: "#").first ?? ref
+        }
+        let noFrag = payload.url.components(separatedBy: "#").first ?? payload.url
+        if var comps = URLComponents(string: noFrag), let items = comps.queryItems, !items.isEmpty {
+            let ephemeral: Set<String> = ["token", "sig", "signature", "expires", "exp", "auth", "key", "hdnts"]
+            let kept = items.filter { !ephemeral.contains($0.name.lowercased()) }
+            comps.queryItems = kept.isEmpty ? nil : kept
+            if let cleaned = comps.url?.absoluteString {
+                return cleaned
+            }
+        }
+        return noFrag
+    }
+
+    func savedProgress(for payload: CastPayload) -> SavedPlaybackProgress? {
+        let key = Self.progressKey(for: payload)
+        guard let item = savedProgress[key], item.position >= 10 else { return nil }
+        if item.duration > 60 && item.position >= item.duration - 25 {
+            return nil
+        }
+        return item
+    }
+
+    private func recordProgress(for payload: CastPayload, position: Double, duration: Double, forcePersist: Bool) {
+        let key = Self.progressKey(for: payload)
+        if duration > 60 && position >= duration - 25 {
+            clearSavedProgress(for: payload)
+            return
+        }
+        if position < 10 {
+            if forcePersist {
+                clearSavedProgress(for: payload)
+            }
+            return
+        }
+        savedProgress[key] = SavedPlaybackProgress(position: position, duration: duration, updatedAt: Date())
+        if forcePersist || Date().timeIntervalSince(lastProgressPersistAt) >= 5.0 {
+            persistSavedProgress()
+        }
+    }
+
+    func clearSavedProgress(for payload: CastPayload) {
+        let key = Self.progressKey(for: payload)
+        if savedProgress.removeValue(forKey: key) != nil {
+            persistSavedProgress()
+        }
+    }
+
+    private func loadSavedProgress() {
+        guard let data = UserDefaults.standard.data(forKey: progressKey),
+              let decoded = try? JSONDecoder().decode([String: SavedPlaybackProgress].self, from: data) else { return }
+        savedProgress = decoded
+    }
+
+    private func persistSavedProgress() {
+        lastProgressPersistAt = Date()
+        if savedProgress.count > 100 {
+            let trimmed = savedProgress.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(100)
+            savedProgress = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+        if let data = try? JSONEncoder().encode(savedProgress) {
+            UserDefaults.standard.set(data, forKey: progressKey)
+        }
+    }
+
+    private static func formatTimestamp(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 
     // MARK: - History
 
     private static func historyDedupKey(for payload: CastPayload) -> String {
-        payload.url.components(separatedBy: "#").first ?? payload.url
+        progressKey(for: payload)
     }
 
     private func loadHistory() {

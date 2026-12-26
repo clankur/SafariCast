@@ -45,6 +45,8 @@ struct RootView: View {
                             text: info,
                             tint: controller.statusBannerIsSuccess ? .green : .blue,
                             icon: controller.statusBannerIsSuccess ? "checkmark.circle.fill" : "info.circle.fill",
+                            actionTitle: controller.showRestartInBanner ? "Restart" : nil,
+                            onAction: controller.showRestartInBanner ? { controller.restartFromBeginning() } : nil,
                             onDismiss: { controller.dismissStatusBanner() }
                         )
                     }
@@ -596,32 +598,76 @@ struct RootView: View {
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 4)
             ForEach(controller.history) { item in
+                let saved = controller.savedProgress(for: item.payload)
                 Button {
                     controller.startCasting(payload: item.payload)
                 } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.payload.displayTitle)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                            Text("\(item.payload.isHLS ? "HLS" : "MP4") • \(item.payload.hostDomain)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.payload.displayTitle)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text("\(item.payload.isHLS ? "HLS" : "MP4") • \(item.payload.hostDomain)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    if let saved {
+                                        Text("• Resume \(Self.formatTime(saved.position))")
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "play.circle.fill")
+                                .foregroundStyle(Color.accentColor)
                         }
-                        Spacer()
-                        Image(systemName: "play.circle.fill")
-                            .foregroundStyle(Color.accentColor)
+                        if let saved, saved.duration > 0 {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.secondary.opacity(0.2))
+                                    Capsule()
+                                        .fill(Color.accentColor)
+                                        .frame(width: geo.size.width * min(1, max(0, saved.position / saved.duration)))
+                                }
+                            }
+                            .frame(height: 3)
+                        }
                     }
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    if let saved {
+                        Button {
+                            controller.startCasting(payload: item.payload, startTime: saved.position)
+                        } label: {
+                            Label("Resume from \(Self.formatTime(saved.position))", systemImage: "play.fill")
+                        }
+                    }
+                    Button {
+                        controller.startCasting(payload: item.payload, startTime: 0)
+                    } label: {
+                        Label("Play from Beginning", systemImage: "backward.end.fill")
+                    }
+                }
             }
         }
     }
 
-    private func bannerView(text: String, tint: Color, icon: String, onDismiss: (() -> Void)? = nil) -> some View {
+    private func bannerView(
+        text: String,
+        tint: Color,
+        icon: String,
+        actionTitle: String? = nil,
+        onAction: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .foregroundStyle(tint)
@@ -629,6 +675,12 @@ struct RootView: View {
                 .font(.caption)
                 .foregroundStyle(.primary)
             Spacer()
+            if let actionTitle, let onAction {
+                Button(actionTitle, action: onAction)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+            }
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
