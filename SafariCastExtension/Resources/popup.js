@@ -338,6 +338,24 @@ async function sendMediaControl(command) {
   } catch (_) {}
 }
 
+function formatRelativeAge(ts) {
+  if (!ts) return "Updating…";
+  const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+  if (mins < 1) return "Just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function renderFilterMeta(meta) {
+  const el = document.getElementById("filterMetaText");
+  if (!el || !meta) return;
+  const count = (meta.totalRuleCount || 110).toLocaleString();
+  const age = meta.lastUpdatedAt ? `• ${formatRelativeAge(meta.lastUpdatedAt)}` : "• Built-in";
+  el.textContent = `uBO Filters • ${count} rules ${age}`;
+}
+
 function renderStreams(data) {
   const shieldBtn = document.getElementById("shieldBtn");
   const shieldText = document.getElementById("shieldText");
@@ -354,6 +372,10 @@ function renderStreams(data) {
     const ovOn = data.overlayEnabled !== false;
     overlayBtn.classList.toggle("on", ovOn);
     overlayText.textContent = ovOn ? "Button On" : "Button Off";
+  }
+
+  if (data.filterMeta) {
+    renderFilterMeta(data.filterMeta);
   }
 
   currentStreams = data.streams || [];
@@ -582,6 +604,27 @@ document.getElementById("overlayBtn").addEventListener("click", async () => {
     tabId: activeTabId
   });
   loadPopup();
+});
+
+document.getElementById("updateFiltersBtn").addEventListener("click", async () => {
+  const btn = document.getElementById("updateFiltersBtn");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Updating…";
+  try {
+    const resp = await browser.runtime.sendMessage({ type: "UPDATE_FILTER_LISTS" });
+    if (resp && resp.ok) {
+      renderFilterMeta({ lastUpdatedAt: resp.lastUpdatedAt, totalRuleCount: resp.totalRuleCount });
+      showToast(`Updated ${(resp.totalRuleCount || 0).toLocaleString()} uBO filter rules!`);
+    } else {
+      showToast(`Filter update failed (${(resp && resp.error) || "offline"})`);
+    }
+  } catch (_) {
+    showToast("Filter update failed");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Update Filters";
+  }
 });
 
 document.getElementById("rescanBtn").addEventListener("click", triggerRescan);

@@ -2,7 +2,36 @@ const tabState = new Map();
 const PAUSED_HOSTS_KEY = "safaricast_paused_hosts";
 const OVERLAY_ENABLED_KEY = "safaricast_overlay_enabled";
 const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
+const FILTER_META_KEY = "safaricast_filter_meta";
 const overlayPushTimers = new Map();
+
+const ALLOW_RULE_MIN = 10000;
+const ALLOW_RULE_MAX = 19999;
+const DYNAMIC_BLOCK_RULE_MIN = 20000;
+const MAX_DYNAMIC_BLOCK_RULES = 4500;
+const FILTER_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Auto-refresh every 24 hours
+const STATIC_CORE_RULE_COUNT = 110;
+
+const FILTER_LIST_SOURCES = [
+  {
+    name: "uBlock filters – Ads",
+    url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"
+  },
+  {
+    name: "uBlock filters – Badware",
+    url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt"
+  },
+  {
+    name: "uBlock filters – Quick fixes",
+    url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt"
+  },
+  {
+    name: "Peter Lowe Ad & Tracking List",
+    url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext"
+  }
+];
+
+let filterUpdateInFlight = null;
 
 const AD_URL_RE = /(doubleclick\.net|googlesyndication\.com|googleadservices\.com|imasdk\.googleapis\.com|adnxs\.com|pubmatic\.com|rubiconproject\.com|spotx|springserve|fwmrm\.net|exoclick|popads|popcash|propellerads|adsterra|juicyads|hilltopads|taboola|outbrain|\/ads\/|\/preroll|\/pre-roll|\/vast|\/vpaid|ad_break|bumper)/i;
 
@@ -39,9 +68,12 @@ async function syncDynamicAllowRules(pausedHosts) {
   if (!browser.declarativeNetRequest || !browser.declarativeNetRequest.updateDynamicRules) return;
   try {
     const existing = await browser.declarativeNetRequest.getDynamicRules();
-    const removeRuleIds = existing.map((r) => r.id);
+    // Only manage per-site allow rules (10000..19999), leaving auto-updated uBO block rules (20000+) intact!
+    const removeRuleIds = existing
+      .filter((r) => r.id >= ALLOW_RULE_MIN && r.id <= ALLOW_RULE_MAX)
+      .map((r) => r.id);
     const addRules = pausedHosts.map((host, idx) => ({
-      id: 10000 + idx,
+      id: ALLOW_RULE_MIN + idx,
       priority: 10,
       action: { type: "allowAllRequests" },
       condition: {
@@ -51,6 +83,227 @@ async function syncDynamicAllowRules(pausedHosts) {
     }));
     await browser.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
   } catch (_) {}
+}
+
+// -------------------------------------------------------
+// Auto-Updating uBlock Origin / EasyList DNR Compiler
+// -------------------------------------------------------
+const SAFE_SUBRESOURCE_TYPES = ["script", "xmlhttprequest", "sub_frame", "image", "media", "other"];
+const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const UNSUPPORTED_OPT_RE = /(redirect|removeparam|csp=|replace=|badfilter|generichide|genericblock|elemhide|specifichide|match-case|header=|permissions=|uritransform|denyallow|from=|to=|method=|ipaddress)/i;
+
+function parseABPLineToDNR(rawLine, nextId, seenFilters) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith("!") || line.startsWith("[") || line.startsWith("@@")) return null;
+  // Skip cosmetic, procedural, and regex filters
+  if (line.includes("##") || line.includes("#@#") || line.includes("#?#") || line.includes("#$#")) return null;
+  if (line.startsWith("/") && line.endsWith("/")) return null;
+  // Only compile clean domain-anchored network rules (||domain^ or ||domain/path)
+  if (!line.startsWith("||")) return null;
+
+  let pattern = line;
+  let optsRaw = "";
+  const dollarIdx = line.indexOf("$");
+  if (dollarIdx !== -1) {
+    pattern = line.slice(0, dollarIdx);
+    optsRaw = line.slice(dollarIdx + 1);
+  }
+  if (!pattern || pattern.length > 180 || /[^\x21-\x7E]/.test(pattern)) return null;
+  if (optsRaw && UNSUPPORTED_OPT_RE.test(optsRaw)) return null;
+
+  let domainType = null;
+  let resourceTypes = SAFE_SUBRESOURCE_TYPES;
+  let initiatorDomains = null;
+  let excludedInitiatorDomains = null;
+
+  if (optsRaw) {
+    const parts = optsRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const pickedTypes = [];
+    for (const opt of parts) {
+      if (opt === "third-party" || opt === "3p") {
+        domainType = "thirdParty";
+      } else if (opt === "~third-party" || opt === "first-party" || opt === "1p") {
+        domainType = "firstParty";
+      } else if (opt === "script") {
+        pickedTypes.push("script");
+      } else if (opt === "xmlhttprequest" || opt === "xhr") {
+        pickedTypes.push("xmlhttprequest");
+      } else if (opt === "subdocument" || opt === "frame") {
+        pickedTypes.push("sub_frame");
+      } else if (opt === "image") {
+        pickedTypes.push("image");
+      } else if (opt === "media") {
+        pickedTypes.push("media");
+      } else if (opt === "popup" || opt === "popunder" || opt === "document" || opt === "doc") {
+        // Keep popunder/popup hosts as third-party subresource/subframe blocks so we never break direct user navigation
+        domainType = "thirdParty";
+      } else if (opt.startsWith("domain=")) {
+        const doms = opt.slice(7).split("|").filter(Boolean);
+        const inc = [];
+        const exc = [];
+        for (const d of doms) {
+          if (d.startsWith("~")) {
+            const clean = d.slice(1);
+            if (DOMAIN_RE.test(clean)) exc.push(clean);
+          } else if (DOMAIN_RE.test(d)) {
+            inc.push(d);
+          }
+        }
+        if (inc.length) initiatorDomains = inc;
+        if (exc.length) excludedInitiatorDomains = exc;
+      } else if (opt === "all" || opt === "important" || opt === "empty") {
+        // Safe to accept with default subresource types
+      } else {
+        // Unknown or negated modifier -> skip conservatively to avoid over-blocking
+        return null;
+      }
+    }
+    if (pickedTypes.length) {
+      resourceTypes = Array.from(new Set(pickedTypes));
+    }
+  }
+
+  // Extract domain check for pure domain rules (||example.com^)
+  const afterAnchor = pattern.slice(2);
+  const hostOnly = afterAnchor.endsWith("^") ? afterAnchor.slice(0, -1) : "";
+  if (hostOnly && !hostOnly.includes("/") && !hostOnly.includes("*")) {
+    if (!DOMAIN_RE.test(hostOnly.toLowerCase())) return null;
+  } else {
+    // Ensure host prefix before '/' is valid
+    const hostPart = afterAnchor.split(/[\/^?]/)[0].toLowerCase();
+    if (!DOMAIN_RE.test(hostPart)) return null;
+  }
+
+  const dedupKey = `${pattern.toLowerCase()}|${domainType || ""}|${resourceTypes.join(",")}`;
+  if (seenFilters.has(dedupKey)) return null;
+  seenFilters.add(dedupKey);
+
+  const condition = {
+    urlFilter: pattern,
+    resourceTypes
+  };
+  if (domainType) condition.domainType = domainType;
+  if (initiatorDomains) condition.initiatorDomains = initiatorDomains;
+  if (excludedInitiatorDomains) condition.excludedInitiatorDomains = excludedInitiatorDomains;
+
+  return {
+    id: nextId,
+    priority: 1,
+    action: { type: "block" },
+    condition
+  };
+}
+
+async function getFilterMeta() {
+  try {
+    const res = await browser.storage.local.get(FILTER_META_KEY);
+    return res[FILTER_META_KEY] || { lastUpdatedAt: 0, dynamicRuleCount: 0, sourcesOk: 0, lastError: "" };
+  } catch (_) {
+    return { lastUpdatedAt: 0, dynamicRuleCount: 0, sourcesOk: 0, lastError: "" };
+  }
+}
+
+async function updateFilterLists(force = false) {
+  if (!browser.declarativeNetRequest || !browser.declarativeNetRequest.updateDynamicRules) {
+    return { ok: false, error: "DNR unavailable", dynamicRuleCount: 0, totalRuleCount: STATIC_CORE_RULE_COUNT };
+  }
+  if (filterUpdateInFlight) return filterUpdateInFlight;
+
+  filterUpdateInFlight = (async () => {
+    try {
+      const meta = await getFilterMeta();
+      const age = Date.now() - (meta.lastUpdatedAt || 0);
+      if (!force && meta.lastUpdatedAt > 0 && age < FILTER_UPDATE_INTERVAL_MS && meta.dynamicRuleCount > 0) {
+        return {
+          ok: true,
+          skipped: true,
+          lastUpdatedAt: meta.lastUpdatedAt,
+          dynamicRuleCount: meta.dynamicRuleCount,
+          totalRuleCount: STATIC_CORE_RULE_COUNT + meta.dynamicRuleCount
+        };
+      }
+
+      const seen = new Set();
+      const compiled = [];
+      let nextId = DYNAMIC_BLOCK_RULE_MIN;
+      let sourcesOk = 0;
+
+      for (const src of FILTER_LIST_SOURCES) {
+        if (compiled.length >= MAX_DYNAMIC_BLOCK_RULES) break;
+        try {
+          const resp = await fetch(src.url, { cache: "no-store" });
+          if (!resp.ok) continue;
+          const text = await resp.text();
+          sourcesOk += 1;
+          const lines = text.split(/\r?\n/);
+          for (let i = 0; i < lines.length && compiled.length < MAX_DYNAMIC_BLOCK_RULES; i++) {
+            const rule = parseABPLineToDNR(lines[i], nextId, seen);
+            if (rule) {
+              compiled.push(rule);
+              nextId += 1;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (sourcesOk === 0 || compiled.length === 0) {
+        const failedMeta = { ...meta, lastError: "Could not fetch filter lists" };
+        await browser.storage.local.set({ [FILTER_META_KEY]: failedMeta });
+        return {
+          ok: false,
+          error: "Offline or blocked",
+          lastUpdatedAt: meta.lastUpdatedAt || 0,
+          dynamicRuleCount: meta.dynamicRuleCount || 0,
+          totalRuleCount: STATIC_CORE_RULE_COUNT + (meta.dynamicRuleCount || 0)
+        };
+      }
+
+      const existing = await browser.declarativeNetRequest.getDynamicRules();
+      const removeRuleIds = existing
+        .filter((r) => r.id >= DYNAMIC_BLOCK_RULE_MIN)
+        .map((r) => r.id);
+
+      let installedCount = 0;
+      // Try full set first; if an older iOS version has a lower dynamic rule cap, gracefully fall back to 1500
+      for (const limit of [compiled.length, 2500, 1500]) {
+        const slice = compiled.slice(0, limit);
+        try {
+          await browser.declarativeNetRequest.updateDynamicRules({
+            removeRuleIds,
+            addRules: slice
+          });
+          installedCount = slice.length;
+          break;
+        } catch (_) {}
+      }
+
+      const now = Date.now();
+      const nextMeta = {
+        lastUpdatedAt: now,
+        dynamicRuleCount: installedCount,
+        sourcesOk,
+        lastError: ""
+      };
+      await browser.storage.local.set({ [FILTER_META_KEY]: nextMeta });
+      return {
+        ok: installedCount > 0,
+        lastUpdatedAt: now,
+        dynamicRuleCount: installedCount,
+        totalRuleCount: STATIC_CORE_RULE_COUNT + installedCount,
+        sourcesOk
+      };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message ? err.message : err) };
+    } finally {
+      filterUpdateInFlight = null;
+    }
+  })();
+
+  return filterUpdateInFlight;
+}
+
+function maybeAutoUpdateFilters() {
+  updateFilterLists(false).catch(() => {});
 }
 
 function isLikelyAd(c, longestDuration) {
@@ -553,6 +806,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     });
   }
 
+  if (msg.type === "UPDATE_FILTER_LISTS") {
+    return updateFilterLists(true);
+  }
+
   if (msg.type === "TV_SELECTION_CHANGED") {
     const tid = msg.tabId ?? sender?.tab?.id;
     if (tid != null) scheduleOverlayPush(tid);
@@ -629,7 +886,11 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     if (typeof msg.artworkUrl === "string" && msg.artworkUrl.trim()) {
       bucket.artworkUrl = msg.artworkUrl.trim();
     }
-    return Promise.all([getPausedHosts(), getOverlayConfig()]).then(([paused, overlayCfg]) => {
+    return Promise.all([getPausedHosts(), getOverlayConfig(), getFilterMeta()]).then(([paused, overlayCfg, filterMeta]) => {
+      // Trigger non-blocking 24h auto-refresh in background if stale
+      if (!filterMeta.lastUpdatedAt || Date.now() - filterMeta.lastUpdatedAt >= FILTER_UPDATE_INTERVAL_MS) {
+        maybeAutoUpdateFilters();
+      }
       const ranked = scoreAndRankTab(bucket);
       const host = (msg.host || bucket.pageHost || "").toLowerCase();
       return {
@@ -637,11 +898,16 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         host,
         shieldEnabled: !paused.includes(host),
         shieldBlocked: bucket.shieldBlocked,
-        overlayEnabled: overlayCfg.enabled
+        overlayEnabled: overlayCfg.enabled,
+        filterMeta: {
+          lastUpdatedAt: filterMeta.lastUpdatedAt || 0,
+          totalRuleCount: STATIC_CORE_RULE_COUNT + (filterMeta.dynamicRuleCount || 0)
+        }
       };
     });
   }
 });
 
-// Restore dynamic allow-rules on wake
+// Restore dynamic allow-rules and trigger 24h uBO filter auto-update on wake
 getPausedHosts().then(syncDynamicAllowRules);
+maybeAutoUpdateFilters();
