@@ -15,6 +15,7 @@ struct RootView: View {
     @State private var showJumpAlert: Bool = false
     @State private var jumpTimeInput: String = ""
     @State private var doubleTapFeedback: String? = nil
+    @State private var isPlayerExpanded: Bool = true
     @AppStorage("SafariCast.quickSkipSeconds") private var quickSkipSeconds: Int = 85
     @Environment(\.openURL) private var openURL
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -23,8 +24,12 @@ struct RootView: View {
         sharePlay.isLocalModeActive ? (sharePlay.activePayload ?? controller.currentPayload) : controller.currentPayload
     }
 
+    private var showingStage: Bool {
+        activePayload != nil && isPlayerExpanded
+    }
+
     var body: some View {
-        let isLandscapeVideo = (verticalSizeClass == .compact && sharePlay.isLocalModeActive)
+        let isLandscapeVideo = (verticalSizeClass == .compact && sharePlay.isLocalModeActive && isPlayerExpanded)
 
         if isLandscapeVideo {
             ZStack {
@@ -41,8 +46,8 @@ struct RootView: View {
         } else {
             NavigationStack {
                 VStack(spacing: 0) {
-                    // Unified YouTube-style 16:9 top stage when a video is active
-                    if let payload = activePayload {
+                    // Unified YouTube-style 16:9 top stage when a video is active & expanded
+                    if showingStage, let payload = activePayload {
                         unifiedStage(payload)
                             .frame(maxWidth: 780)
                     }
@@ -51,9 +56,12 @@ struct RootView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             statusAndErrorBanners
 
-                            if let payload = activePayload {
+                            if showingStage, let payload = activePayload {
                                 unifiedMetadataAndControls(payload)
                             } else {
+                                if let payload = activePayload {
+                                    miniPlayerBanner(payload)
+                                }
                                 devicePickerCard
                                 emptyCastCard
                             }
@@ -72,8 +80,26 @@ struct RootView: View {
                 }
                 .background(Color(.systemGroupedBackground))
                 .navigationTitle("SafariCast")
-                .navigationBarTitleDisplayMode(activePayload != nil ? .inline : .large)
+                .navigationBarTitleDisplayMode(showingStage ? .inline : .large)
                 .toolbar {
+                    if showingStage {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                if sharePlay.isLocalModeActive && !sharePlay.isSharePlayActive {
+                                    sharePlay.exitLocalMode()
+                                }
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isPlayerExpanded = false
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "chevron.left")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("Back")
+                                }
+                            }
+                        }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             showCastLinkSheet = true
@@ -139,6 +165,15 @@ struct RootView: View {
                 }
                 .onChange(of: discovery.devices) { _, _ in
                     controller.autoSelectPreferredDeviceIfNeeded()
+                }
+                .onChange(of: controller.currentPayload?.url) { _, newURL in
+                    if newURL != nil { isPlayerExpanded = true }
+                }
+                .onChange(of: sharePlay.isLocalModeActive) { _, active in
+                    if active { isPlayerExpanded = true }
+                }
+                .onChange(of: sharePlay.isSharePlayActive) { _, active in
+                    if active { isPlayerExpanded = true }
                 }
             }
         }
@@ -210,6 +245,9 @@ struct RootView: View {
 
                     Button {
                         controller.stopCasting()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isPlayerExpanded = false
+                        }
                     } label: {
                         Image(systemName: "stop.fill")
                             .font(.caption.weight(.bold))
@@ -678,6 +716,70 @@ struct RootView: View {
         }
     }
 
+    private func miniPlayerBanner(_ payload: CastPayload) -> some View {
+        let isSP = sharePlay.isSharePlayActive
+        let isPlayingTV = !sharePlay.isLocalModeActive && (controller.mediaStatus.playerState == .playing || controller.mediaStatus.playerState == .buffering)
+        let tint: Color = isSP ? .green : .accentColor
+        let subtitle: String = {
+            if isSP { return "SharePlay • \(max(1, sharePlay.participantCount)) watching" }
+            if let dev = controller.selectedDevice {
+                return "\(isPlayingTV ? "Casting" : "Last Cast") • \(dev.name)"
+            }
+            return "Tap to open player"
+        }()
+
+        return HStack(spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isPlayerExpanded = true
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(isSP || isPlayingTV ? Color.green : Color.accentColor)
+                        .frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(payload.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tint)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if !isSP {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        controller.currentPayload = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                        .background(Color(.tertiarySystemGroupedBackground), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+            }
+        }
+        .padding(12)
+        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(tint.opacity(0.32), lineWidth: 1)
+        )
+    }
+
     private var waitingOverlay: some View {
         VStack(spacing: 10) {
             ProgressView()
@@ -775,6 +877,9 @@ struct RootView: View {
             ForEach(controller.history) { item in
                 let saved = controller.savedProgress(for: item.payload)
                 Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isPlayerExpanded = true
+                    }
                     if sharePlay.isSharePlayActive {
                         controller.startSharePlay(payload: item.payload)
                     } else if sharePlay.isLocalModeActive {
