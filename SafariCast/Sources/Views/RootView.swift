@@ -269,7 +269,7 @@ struct RootView: View {
             }
 
             VStack(spacing: 0) {
-                // Top row: Casting status badge
+                // Top row: Casting status badge + Stop button
                 HStack {
                     HStack(spacing: 6) {
                         Circle()
@@ -285,9 +285,30 @@ struct RootView: View {
                     .background(Color.black.opacity(0.55), in: Capsule())
 
                     Spacer()
+
+                    Button {
+                        controller.stopCasting()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isPlayerExpanded = false
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "stop.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("Stop")
+                                .font(.caption.weight(.bold))
+                        }
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.62), in: Capsule())
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop Casting")
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, 10)
+                .padding(.top, 12)
 
                 Spacer()
 
@@ -532,22 +553,6 @@ struct RootView: View {
                             }
                             .buttonStyle(.plain)
                         }
-
-                        Button {
-                            controller.stopCasting()
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                isPlayerExpanded = false
-                            }
-                        } label: {
-                            Label("Stop", systemImage: "stop.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.red)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
-                                .background(Color.red.opacity(0.14), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Stop Casting")
                     }
                 }
             }
