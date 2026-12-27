@@ -831,6 +831,25 @@ final class CastController: ObservableObject {
         history.removeAll { Self.historyDedupKey(for: $0.payload) == key }
         history.insert(CastHistoryItem(payload: payload, timestamp: Date()), at: 0)
         if history.count > 12 { history = Array(history.prefix(12)) }
+        persistHistory()
+    }
+
+    func removeHistoryItem(_ item: CastHistoryItem) {
+        let key = Self.historyDedupKey(for: item.payload)
+        history.removeAll { Self.historyDedupKey(for: $0.payload) == key }
+        clearSavedProgress(for: item.payload)
+        persistHistory()
+    }
+
+    func clearAllHistory() {
+        for item in history {
+            clearSavedProgress(for: item.payload)
+        }
+        history.removeAll()
+        persistHistory()
+    }
+
+    private func persistHistory() {
         if let data = try? JSONEncoder().encode(history) {
             UserDefaults.standard.set(data, forKey: historyKey)
         }

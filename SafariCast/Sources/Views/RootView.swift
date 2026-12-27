@@ -16,6 +16,8 @@ struct RootView: View {
     @State private var jumpTimeInput: String = ""
     @State private var doubleTapFeedback: String? = nil
     @State private var isPlayerExpanded: Bool = true
+    @State private var isEditingRecents: Bool = false
+    @State private var showClearHistoryAlert: Bool = false
     @AppStorage("SafariCast.quickSkipSeconds") private var quickSkipSeconds: Int = 85
     @Environment(\.openURL) private var openURL
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -162,6 +164,17 @@ struct RootView: View {
                     }
                 } message: {
                     Text("Enter MM:SS or HH:MM:SS to jump directly to that time.")
+                }
+                .alert("Clear All Recent Videos?", isPresented: $showClearHistoryAlert) {
+                    Button("Clear All", role: .destructive) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            controller.clearAllHistory()
+                            isEditingRecents = false
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This removes all items from your Recent list and their saved resume positions.")
                 }
                 .onChange(of: discovery.devices) { _, _ in
                     controller.autoSelectPreferredDeviceIfNeeded()
@@ -877,101 +890,159 @@ struct RootView: View {
 
     private var recentHistorySection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Recent")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 4)
+            HStack {
+                Text("Recent")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if isEditingRecents {
+                    Button("Clear All", role: .destructive) {
+                        showClearHistoryAlert = true
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.red)
+
+                    Button("Done") {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isEditingRecents = false
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.leading, 8)
+                } else {
+                    Button("Edit") {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isEditingRecents = true
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 4)
+
             ForEach(controller.history) { item in
                 let saved = controller.savedProgress(for: item.payload)
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isPlayerExpanded = true
+                HStack(spacing: 10) {
+                    if isEditingRecents {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                controller.removeHistoryItem(item)
+                                if controller.history.isEmpty {
+                                    isEditingRecents = false
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(item.payload.displayTitle)")
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                     }
-                    if sharePlay.isSharePlayActive {
-                        controller.startSharePlay(payload: item.payload)
-                    } else if sharePlay.isLocalModeActive {
-                        controller.watchLocally(payload: item.payload)
-                    } else {
-                        controller.startCasting(payload: item.payload)
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 12) {
-                            if let artStr = item.payload.artworkURL, let artURL = URL(string: artStr) {
-                                AsyncImage(url: artURL) { phase in
-                                    switch phase {
-                                    case .success(let img):
-                                        img
-                                            .resizable()
-                                            .aspectRatio(contentMode: .fill)
-                                    default:
-                                        ZStack {
-                                            Color(.tertiarySystemGroupedBackground)
-                                            Image(systemName: "film")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
+
+                    Button {
+                        guard !isEditingRecents else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isPlayerExpanded = true
+                        }
+                        if sharePlay.isSharePlayActive {
+                            controller.startSharePlay(payload: item.payload)
+                        } else if sharePlay.isLocalModeActive {
+                            controller.watchLocally(payload: item.payload)
+                        } else {
+                            controller.startCasting(payload: item.payload)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 12) {
+                                if let artStr = item.payload.artworkURL, let artURL = URL(string: artStr) {
+                                    AsyncImage(url: artURL) { phase in
+                                        switch phase {
+                                        case .success(let img):
+                                            img
+                                                .resizable()
+                                                .aspectRatio(contentMode: .fill)
+                                        default:
+                                            ZStack {
+                                                Color(.tertiarySystemGroupedBackground)
+                                                Image(systemName: "film")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .frame(width: 56, height: 36)
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.payload.displayTitle)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text("\(item.payload.isHLS ? "HLS" : "MP4") • \(item.payload.hostDomain)")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        if let saved {
+                                            Text("• Resume \(Self.formatTime(saved.position))")
+                                                .font(.caption.monospacedDigit().weight(.semibold))
+                                                .foregroundStyle(Color.accentColor)
+                                                .lineLimit(1)
                                         }
                                     }
                                 }
-                                .frame(width: 56, height: 36)
-                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                                Spacer()
+                                if !isEditingRecents {
+                                    Image(systemName: "play.circle.fill")
+                                        .foregroundStyle(sharePlay.isSharePlayActive ? Color.green : Color.accentColor)
+                                }
                             }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.payload.displayTitle)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                HStack(spacing: 6) {
-                                    Text("\(item.payload.isHLS ? "HLS" : "MP4") • \(item.payload.hostDomain)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    if let saved {
-                                        Text("• Resume \(Self.formatTime(saved.position))")
-                                            .font(.caption.monospacedDigit().weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                            .lineLimit(1)
+                            if let saved, saved.duration > 0 {
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(Color.secondary.opacity(0.2))
+                                        Capsule()
+                                            .fill(Color.accentColor)
+                                            .frame(width: geo.size.width * min(1, max(0, saved.position / saved.duration)))
                                     }
                                 }
+                                .frame(height: 3)
                             }
-                            Spacer()
-                            Image(systemName: "play.circle.fill")
-                                .foregroundStyle(sharePlay.isSharePlayActive ? Color.green : Color.accentColor)
                         }
-                        if let saved, saved.duration > 0 {
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(Color.secondary.opacity(0.2))
-                                    Capsule()
-                                        .fill(Color.accentColor)
-                                        .frame(width: geo.size.width * min(1, max(0, saved.position / saved.duration)))
-                                }
-                            }
-                            .frame(height: 3)
-                        }
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                     }
-                    .padding(12)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    if let saved {
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        if let saved {
+                            Button {
+                                controller.startCasting(payload: item.payload, startTime: saved.position)
+                            } label: {
+                                Label("Resume on TV from \(Self.formatTime(saved.position))", systemImage: "tv")
+                            }
+                        }
                         Button {
-                            controller.startCasting(payload: item.payload, startTime: saved.position)
+                            controller.startCasting(payload: item.payload, startTime: 0)
                         } label: {
-                            Label("Resume on TV from \(Self.formatTime(saved.position))", systemImage: "tv")
+                            Label("Cast from Beginning", systemImage: "backward.end.fill")
                         }
-                    }
-                    Button {
-                        controller.startCasting(payload: item.payload, startTime: 0)
-                    } label: {
-                        Label("Cast from Beginning", systemImage: "backward.end.fill")
-                    }
-                    Divider()
-                    Button {
-                        controller.startSharePlay(payload: item.payload)
-                    } label: {
-                        Label("Watch with SharePlay", systemImage: "shareplay")
+                        Divider()
+                        Button {
+                            controller.startSharePlay(payload: item.payload)
+                        } label: {
+                            Label("Watch with SharePlay", systemImage: "shareplay")
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                controller.removeHistoryItem(item)
+                            }
+                        } label: {
+                            Label("Remove from Recent", systemImage: "trash")
+                        }
                     }
                 }
             }
