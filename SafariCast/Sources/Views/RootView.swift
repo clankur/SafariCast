@@ -922,126 +922,138 @@ struct RootView: View {
 
             ForEach(controller.history) { item in
                 let saved = controller.savedProgress(for: item.payload)
-                HStack(spacing: 10) {
-                    if isEditingRecents {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                controller.removeHistoryItem(item)
-                                if controller.history.isEmpty {
-                                    isEditingRecents = false
+                SwipeToDeleteRow(
+                    isEnabled: !isEditingRecents,
+                    onDelete: {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            controller.removeHistoryItem(item)
+                            if controller.history.isEmpty {
+                                isEditingRecents = false
+                            }
+                        }
+                    }
+                ) {
+                    HStack(spacing: 10) {
+                        if isEditingRecents {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    controller.removeHistoryItem(item)
+                                    if controller.history.isEmpty {
+                                        isEditingRecents = false
+                                    }
                                 }
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove \(item.payload.displayTitle)")
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                        }
+
+                        Button {
+                            guard !isEditingRecents else { return }
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isPlayerExpanded = true
+                            }
+                            if sharePlay.isSharePlayActive {
+                                controller.startSharePlay(payload: item.payload)
+                            } else if sharePlay.isLocalModeActive {
+                                controller.watchLocally(payload: item.payload)
+                            } else {
+                                controller.startCasting(payload: item.payload)
                             }
                         } label: {
-                            Image(systemName: "minus.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.red)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Remove \(item.payload.displayTitle)")
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                    }
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 12) {
+                                    if let artStr = item.payload.artworkURL, let artURL = URL(string: artStr) {
+                                        AsyncImage(url: artURL) { phase in
+                                            switch phase {
+                                            case .success(let img):
+                                                img
+                                                    .resizable()
+                                                    .aspectRatio(contentMode: .fill)
+                                            default:
+                                                ZStack {
+                                                    Color(.tertiarySystemGroupedBackground)
+                                                    Image(systemName: "film")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                        }
+                                        .frame(width: 56, height: 36)
+                                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                                    }
 
-                    Button {
-                        guard !isEditingRecents else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isPlayerExpanded = true
-                        }
-                        if sharePlay.isSharePlayActive {
-                            controller.startSharePlay(payload: item.payload)
-                        } else if sharePlay.isLocalModeActive {
-                            controller.watchLocally(payload: item.payload)
-                        } else {
-                            controller.startCasting(payload: item.payload)
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 12) {
-                                if let artStr = item.payload.artworkURL, let artURL = URL(string: artStr) {
-                                    AsyncImage(url: artURL) { phase in
-                                        switch phase {
-                                        case .success(let img):
-                                            img
-                                                .resizable()
-                                                .aspectRatio(contentMode: .fill)
-                                        default:
-                                            ZStack {
-                                                Color(.tertiarySystemGroupedBackground)
-                                                Image(systemName: "film")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.payload.displayTitle)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text("\(item.payload.isHLS ? "HLS" : "MP4") • \(item.payload.hostDomain)")
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            if let saved {
+                                                Text("• Resume \(Self.formatTime(saved.position))")
+                                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                                    .foregroundStyle(Color.accentColor)
+                                                    .lineLimit(1)
                                             }
                                         }
                                     }
-                                    .frame(width: 56, height: 36)
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                                    Spacer()
+                                    if !isEditingRecents {
+                                        Image(systemName: "play.circle.fill")
+                                            .foregroundStyle(sharePlay.isSharePlayActive ? Color.green : Color.accentColor)
+                                    }
                                 }
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.payload.displayTitle)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    HStack(spacing: 6) {
-                                        Text("\(item.payload.isHLS ? "HLS" : "MP4") • \(item.payload.hostDomain)")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                        if let saved {
-                                            Text("• Resume \(Self.formatTime(saved.position))")
-                                                .font(.caption.monospacedDigit().weight(.semibold))
-                                                .foregroundStyle(Color.accentColor)
-                                                .lineLimit(1)
+                                if let saved, saved.duration > 0 {
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Capsule()
+                                                .fill(Color.secondary.opacity(0.2))
+                                            Capsule()
+                                                .fill(Color.accentColor)
+                                                .frame(width: geo.size.width * min(1, max(0, saved.position / saved.duration)))
                                         }
                                     }
-                                }
-                                Spacer()
-                                if !isEditingRecents {
-                                    Image(systemName: "play.circle.fill")
-                                        .foregroundStyle(sharePlay.isSharePlayActive ? Color.green : Color.accentColor)
+                                    .frame(height: 3)
                                 }
                             }
-                            if let saved, saved.duration > 0 {
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule()
-                                            .fill(Color.secondary.opacity(0.2))
-                                        Capsule()
-                                            .fill(Color.accentColor)
-                                            .frame(width: geo.size.width * min(1, max(0, saved.position / saved.duration)))
-                                    }
-                                }
-                                .frame(height: 3)
-                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                         }
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        if let saved {
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if let saved {
+                                Button {
+                                    controller.startCasting(payload: item.payload, startTime: saved.position)
+                                } label: {
+                                    Label("Resume on TV from \(Self.formatTime(saved.position))", systemImage: "tv")
+                                }
+                            }
                             Button {
-                                controller.startCasting(payload: item.payload, startTime: saved.position)
+                                controller.startCasting(payload: item.payload, startTime: 0)
                             } label: {
-                                Label("Resume on TV from \(Self.formatTime(saved.position))", systemImage: "tv")
+                                Label("Cast from Beginning", systemImage: "backward.end.fill")
                             }
-                        }
-                        Button {
-                            controller.startCasting(payload: item.payload, startTime: 0)
-                        } label: {
-                            Label("Cast from Beginning", systemImage: "backward.end.fill")
-                        }
-                        Divider()
-                        Button {
-                            controller.startSharePlay(payload: item.payload)
-                        } label: {
-                            Label("Watch with SharePlay", systemImage: "shareplay")
-                        }
-                        Divider()
-                        Button(role: .destructive) {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                controller.removeHistoryItem(item)
+                            Divider()
+                            Button {
+                                controller.startSharePlay(payload: item.payload)
+                            } label: {
+                                Label("Watch with SharePlay", systemImage: "shareplay")
                             }
-                        } label: {
-                            Label("Remove from Recent", systemImage: "trash")
+                            Divider()
+                            Button(role: .destructive) {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    controller.removeHistoryItem(item)
+                                }
+                            } label: {
+                                Label("Remove from Recent", systemImage: "trash")
+                            }
                         }
                     }
                 }
@@ -1107,6 +1119,96 @@ struct RootView: View {
         case 2: return max(0, parts[0] * 60 + parts[1])
         case 3: return max(0, parts[0] * 3600 + parts[1] * 60 + parts[2])
         default: return nil
+        }
+    }
+}
+
+struct SwipeToDeleteRow<Content: View>: View {
+    let isEnabled: Bool
+    let onDelete: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var offsetX: CGFloat = 0
+    @State private var isOpen: Bool = false
+
+    private let revealWidth: CGFloat = 82
+    private let fullSwipeThreshold: CGFloat = 175
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if offsetX < -2 {
+                Button(role: .destructive) {
+                    offsetX = 0
+                    isOpen = false
+                    onDelete()
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "trash.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Delete")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: max(revealWidth, -offsetX))
+                    .frame(maxHeight: .infinity)
+                    .background(Color.red, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Delete")
+            }
+
+            content()
+                .offset(x: offsetX)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                        .onChanged { value in
+                            guard isEnabled else { return }
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            // Only claim horizontal swipes so vertical ScrollView scrolling stays smooth
+                            guard isOpen || abs(dx) > abs(dy) * 1.25 else { return }
+                            let base: CGFloat = isOpen ? -revealWidth : 0
+                            offsetX = min(0, base + dx)
+                        }
+                        .onEnded { value in
+                            guard isEnabled else { return }
+                            let dx = value.translation.width
+                            let predicted = value.predictedEndTranslation.width
+                            let base: CGFloat = isOpen ? -revealWidth : 0
+                            let finalX = base + dx
+                            let predictedX = base + predicted
+
+                            if finalX < -fullSwipeThreshold || predictedX < -(fullSwipeThreshold + 70) {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    offsetX = -420
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                    offsetX = 0
+                                    isOpen = false
+                                    onDelete()
+                                }
+                            } else if finalX < -(revealWidth * 0.45) {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                    offsetX = -revealWidth
+                                    isOpen = true
+                                }
+                            } else {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                    offsetX = 0
+                                    isOpen = false
+                                }
+                            }
+                        }
+                )
+        }
+        .clipped()
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled && offsetX != 0 {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    offsetX = 0
+                    isOpen = false
+                }
+            }
         }
     }
 }
