@@ -50,6 +50,7 @@ final class CastController: ObservableObject {
     private var seekHoldTarget: Double?
     private var seekHoldUntil: Date = .distantPast
     private var pendingSeekAfterReconnect: Double?
+    private var pendingStopAfterReconnect: Bool = false
     private var lastKnownPlaybackTime: Double = 0
     private var lastProgressPersistAt: Date = .distantPast
     private var autoRecoveryCount: Int = 0
@@ -153,7 +154,10 @@ final class CastController: ObservableObject {
                         self.errorMessage = "Cast connection error: \(error)"
                     }
                 }
-                if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
+                if connected && self.pendingStopAfterReconnect {
+                    self.pendingStopAfterReconnect = false
+                    self.client.stop()
+                } else if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
                     self.pendingAutoCastAfterConnect = false
                     let startAt = self.pendingStartTime
                     let wasResumed = self.pendingAutoResumed
@@ -422,6 +426,7 @@ final class CastController: ObservableObject {
         currentPayload = payload
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
+        pendingStopAfterReconnect = false
         lastKnownPlaybackTime = effectiveStart
         pendingStartTime = effectiveStart
         pendingAutoResumed = autoResumed
@@ -692,12 +697,21 @@ final class CastController: ObservableObject {
             let dur = mediaStatus.duration > 0 ? mediaStatus.duration : (payload.duration ?? 0)
             recordProgress(for: payload, position: pos, duration: dur, forcePersist: true)
         }
-        client.stop()
+        pendingAutoCastAfterConnect = false
+        pendingSeekAfterReconnect = nil
+        autoRecoveryCount = 2 // Prevent idle-error auto-recovery from restarting after an explicit stop
         keepAlive.stop()
         mediaStatus.playerState = .idle
         statusBannerIsSuccess = false
         showRestartInBanner = false
         statusBanner = "Playback stopped."
+        if !isConnected, selectedDevice != nil {
+            pendingStopAfterReconnect = true
+            reconnectIfNeeded()
+        } else {
+            pendingStopAfterReconnect = false
+            client.stop()
+        }
     }
 
     func reconnectIfNeeded() {

@@ -249,11 +249,17 @@ struct RootView: View {
                             isPlayerExpanded = false
                         }
                     } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.red)
-                            .frame(width: 30, height: 30)
-                            .background(Color.black.opacity(0.55), in: Circle())
+                        HStack(spacing: 5) {
+                            Image(systemName: "stop.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("Stop")
+                                .font(.caption.weight(.bold))
+                        }
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.62), in: Capsule())
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop Casting")
