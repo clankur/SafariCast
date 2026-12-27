@@ -35,10 +35,10 @@ final class CastClient {
 
     private var latestStatus = CastMediaStatus()
 
-    func connect(to device: CastDevice) {
+    func connect(to device: CastDevice, stopPreviousApp: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.teardownLocked(sendClose: true)
+            self.teardownLocked(sendClose: true, stopActiveApp: stopPreviousApp)
 
             self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
@@ -102,20 +102,13 @@ final class CastClient {
         }
     }
 
-    private func teardownLocked(sendClose: Bool) {
+    private func teardownLocked(sendClose: Bool, stopActiveApp: Bool = false) {
         connectionGeneration &+= 1
-        if sendClose, let conn = connection {
-            if let tid = appTransportId {
-                sendJSON(on: conn, namespace: nsConnection, destination: tid, payload: ["type": "CLOSE"])
-            }
-            sendJSON(on: conn, namespace: nsConnection, destination: "receiver-0", payload: ["type": "CLOSE"])
-        }
+        let oldConn = connection
+        let oldSid = appSessionId
+        let oldTid = appTransportId
         cleanupTimers()
-        if let conn = connection {
-            conn.stateUpdateHandler = nil
-            conn.cancel()
-            connection = nil
-        }
+        connection = nil
         appTransportId = nil
         appSessionId = nil
         currentMediaSessionId = 0
@@ -124,6 +117,37 @@ final class CastClient {
         pendingStop = false
         receiveBuffer.removeAll()
         latestStatus = CastMediaStatus()
+
+        guard let conn = oldConn else { return }
+        conn.stateUpdateHandler = nil
+
+        if stopActiveApp, let sid = oldSid {
+            let stopPayload: [String: Any] = [
+                "type": "STOP",
+                "sessionId": sid,
+                "requestId": takeRequestId()
+            ]
+            if let jsonData = try? JSONSerialization.data(withJSONObject: stopPayload),
+               let jsonStr = String(data: jsonData, encoding: .utf8) {
+                let msg = CastMessage(
+                    sourceId: senderId,
+                    destinationId: "receiver-0",
+                    namespace: nsReceiver,
+                    payloadType: 0,
+                    payloadUtf8: jsonStr
+                )
+                conn.send(content: msg.framed(), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+        } else if sendClose {
+            if let tid = oldTid {
+                sendJSON(on: conn, namespace: nsConnection, destination: tid, payload: ["type": "CLOSE"])
+            }
+            sendJSON(on: conn, namespace: nsConnection, destination: "receiver-0", payload: ["type": "CLOSE"])
+        }
+        conn.cancel()
     }
 
     func loadMedia(

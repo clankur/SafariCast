@@ -664,11 +664,7 @@ struct RootView: View {
                         Button {
                             let cur = isLocal ? sharePlay.player.currentTime().seconds : controller.mediaStatus.currentTime
                             let start = cur.isFinite && cur >= 5 ? cur : nil
-                            let needsCast = isLocal || controller.selectedDevice?.id != device.id
-                            controller.selectDevice(device)
-                            if needsCast {
-                                controller.startCasting(payload: payload, startTime: start)
-                            }
+                            controller.switchToDevice(device, payload: payload, startTime: start)
                         } label: {
                             HStack {
                                 Text("\(device.name) (\(device.model))")
@@ -863,7 +859,7 @@ struct RootView: View {
                 } else {
                     ForEach(discovery.devices) { device in
                         Button {
-                            controller.selectDevice(device)
+                            controller.selectDevice(device, stopPreviousApp: true)
                         } label: {
                             HStack {
                                 Text("\(device.name) (\(device.model))")

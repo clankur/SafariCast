@@ -331,7 +331,7 @@ final class CastController: ObservableObject {
             return
         }
 
-        startCasting(payload: payload)
+        startCasting(payload: payload, honorPayloadDevice: true)
     }
 
     func watchLocally(payload: CastPayload, startTime: Double? = nil) {
@@ -348,8 +348,9 @@ final class CastController: ObservableObject {
         sharePlay.startSharePlay(payload: payload, startTime: resumeStart)
     }
 
-    func selectDevice(_ device: CastDevice) {
+    func selectDevice(_ device: CastDevice, stopPreviousApp: Bool = false) {
         let switchingDevice = (selectedDevice?.id != device.id)
+        let savedTime = max(mediaStatus.currentTime, lastKnownPlaybackTime)
         UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
         selectedDevice = device
         isConnected = false
@@ -359,11 +360,47 @@ final class CastController: ObservableObject {
         statusBanner = "Connecting to \(device.name)..."
         if switchingDevice && currentPayload != nil {
             pendingAutoCastAfterConnect = true
-            pendingStartTime = max(mediaStatus.currentTime, lastKnownPlaybackTime)
+            pendingStartTime = savedTime
             pendingAutoResumed = false
+            pendingStopAfterReconnect = false
             hasRetriedWithProxy = false
         }
-        client.connect(to: device)
+        client.connect(to: device, stopPreviousApp: switchingDevice && stopPreviousApp)
+    }
+
+    /// Switches playback cleanly to a specific Chromecast (stopping the previous TV if switching TVs).
+    func switchToDevice(_ device: CastDevice, payload: CastPayload, startTime: Double? = nil) {
+        let wasLocal = sharePlay.isLocalModeActive
+        if wasLocal {
+            sharePlay.exitLocalMode()
+        }
+        let targetStart = max(0, startTime ?? max(mediaStatus.currentTime, lastKnownPlaybackTime))
+        currentPayload = payload
+        useLocalProxy = payload.shouldUseProxyByDefault
+        hasRetriedWithProxy = false
+        pendingStopAfterReconnect = false
+        lastKnownPlaybackTime = targetStart
+        errorMessage = nil
+        saveToHistory(payload)
+
+        if selectedDevice?.id == device.id && isConnected {
+            pendingAutoCastAfterConnect = false
+            pendingStartTime = 0
+            pendingAutoResumed = false
+            castCurrentPayload(payload, startTime: targetStart, isAutoResume: false)
+        } else {
+            let switchingTV = (selectedDevice?.id != device.id)
+            UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
+            selectedDevice = device
+            isConnected = false
+            mediaStatus = CastMediaStatus()
+            statusBannerIsSuccess = false
+            statusBanner = "Connecting to \(device.name)..."
+            pendingAutoCastAfterConnect = true
+            pendingStartTime = targetStart
+            pendingAutoResumed = false
+            client.connect(to: device, stopPreviousApp: switchingTV && !wasLocal)
+        }
     }
 
     func retryCurrentCast() {
@@ -398,7 +435,7 @@ final class CastController: ObservableObject {
         }
     }
 
-    func startCasting(payload: CastPayload, startTime: Double? = nil) {
+    func startCasting(payload: CastPayload, startTime: Double? = nil, honorPayloadDevice: Bool = false) {
         if sharePlay.isLocalModeActive {
             sharePlay.exitLocalMode()
         }
@@ -435,8 +472,9 @@ final class CastController: ObservableObject {
         errorMessage = nil
         saveToHistory(payload)
 
-        // Honor a specific TV chosen inside the Safari extension popup
-        if let reqId = payload.deviceId, !reqId.isEmpty {
+        // Only honor payload.deviceId on a fresh Safari deep link — never let a stale saved deviceId
+        // hijack the user back to an old TV when switching TVs or playing from Recent!
+        if honorPayloadDevice, let reqId = payload.deviceId, !reqId.isEmpty {
             UserDefaults.standard.set(reqId, forKey: lastDeviceKey)
             if let match = discovery.devices.first(where: { $0.id == reqId })
                 ?? discovery.devices.first(where: {
@@ -447,7 +485,7 @@ final class CastController: ObservableObject {
                 pendingRequestedDeviceName = nil
                 if selectedDevice?.id != match.id {
                     pendingAutoCastAfterConnect = true
-                    selectDevice(match)
+                    selectDevice(match, stopPreviousApp: true)
                     return
                 }
             } else {
