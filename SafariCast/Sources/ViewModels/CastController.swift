@@ -529,6 +529,7 @@ final class CastController: ObservableObject {
     private func castCurrentPayload(_ payload: CastPayload, startTime: Double = 0, isAutoResume: Bool = false) {
         let finalURL: String
         var resolvedSubs: [(id: Int, url: String, label: String, language: String)] = []
+        let isAudioOnlyReceiver = (selectedDevice?.supportsVideo == false)
 
         if useLocalProxy {
             guard proxy.startIfNeeded() else {
@@ -550,7 +551,18 @@ final class CastController: ObservableObject {
                 audioPlaylistURL: payload.audioPlaylistURL,
                 audioTracks: proxyAudioTracks
             )
-            if let inline = payload.inlineManifest, !inline.isEmpty,
+            let hasInlineAudio = (payload.inlineAudioManifest?.isEmpty == false) ||
+                proxyAudioTracks.contains(where: { $0.inlineManifest?.isEmpty == false })
+
+            if isAudioOnlyReceiver && hasInlineAudio,
+               let audioOnlyURL = proxy.inlineAudioPlaylistURL(sessionId: sid) {
+                finalURL = audioOnlyURL
+                appendLog("[Cast] Audio-only receiver (\(selectedDevice?.model ?? "Speaker")) — serving audio-only HLS")
+            } else if isAudioOnlyReceiver, let extAudio = payload.audioPlaylistURL, !extAudio.isEmpty,
+                      let proxiedAudio = proxy.proxiedURL(for: extAudio, sessionId: sid, forceExtension: "m3u8") {
+                finalURL = proxiedAudio
+                appendLog("[Cast] Audio-only receiver (\(selectedDevice?.model ?? "Speaker")) — serving external audio HLS")
+            } else if let inline = payload.inlineManifest, !inline.isEmpty,
                let inlineURL = proxy.inlinePlaylistURL(sessionId: sid) {
                 finalURL = inlineURL
             } else {
@@ -562,7 +574,7 @@ final class CastController: ObservableObject {
                 finalURL = proxied
             }
 
-            if let subs = payload.subtitles {
+            if !isAudioOnlyReceiver, let subs = payload.subtitles {
                 for (i, sub) in subs.enumerated() {
                     if let pSub = proxy.proxiedURL(for: sub.url, sessionId: sid, forceExtension: "vtt") {
                         resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: pSub, label: sub.label, language: sub.language ?? "en"))
@@ -571,7 +583,7 @@ final class CastController: ObservableObject {
             }
         } else {
             finalURL = payload.url
-            if let subs = payload.subtitles, !subs.isEmpty {
+            if !isAudioOnlyReceiver, let subs = payload.subtitles, !subs.isEmpty {
                 // Always proxy subtitles for CORS + .srt/.ass -> .vtt conversion when LAN proxy is available
                 if proxy.startIfNeeded() {
                     let sid = proxy.registerSession(referer: payload.referer, userAgent: payload.userAgent, cookies: payload.cookies)

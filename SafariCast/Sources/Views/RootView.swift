@@ -629,7 +629,11 @@ struct RootView: View {
             if isLocal { return "This Device" }
             return controller.selectedDevice?.name ?? "Select Output"
         }()
-        let iconName = isSP ? "shareplay" : (isLocal ? "iphone" : "tv.and.mediabox")
+        let iconName: String = {
+            if isSP { return "shareplay" }
+            if isLocal { return "iphone" }
+            return (controller.selectedDevice?.supportsVideo == false) ? "hifispeaker.fill" : "tv.and.mediabox"
+        }()
         let tint: Color = isSP ? .green : .accentColor
 
         return Menu {

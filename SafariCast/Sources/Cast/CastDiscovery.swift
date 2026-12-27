@@ -61,11 +61,22 @@ final class CastDiscovery: ObservableObject {
                 let id = txt["id"] ?? serviceName
                 let friendlyName = txt["fn"] ?? serviceName
                 let model = txt["md"] ?? "Google Cast"
+                let supportsVideo: Bool
+                if let caStr = txt["ca"], let ca = Int(caStr) {
+                    // Cast protocol capability bit 0 (0x01) = VIDEO_OUT
+                    supportsVideo = (ca & 0x01) != 0
+                } else {
+                    let lower = model.lowercased()
+                    supportsVideo = !(lower.contains("mini") || lower.contains("audio") || lower.contains("speaker"))
+                }
 
-                // Skip speaker groups only if they report audio-only? Keep all receivers so Google TVs, Chromecasts, and Nest Hubs show up.
-                found.append(CastDevice(id: id, name: friendlyName, model: model, endpoint: result.endpoint))
+                found.append(CastDevice(id: id, name: friendlyName, model: model, endpoint: result.endpoint, supportsVideo: supportsVideo))
             }
-            found.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            // Prefer video-capable TVs/displays ahead of audio-only speakers, then alphabetically
+            found.sort {
+                if $0.supportsVideo != $1.supportsVideo { return $0.supportsVideo && !$1.supportsVideo }
+                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
             Task { @MainActor in
                 self?.devices = found
             }

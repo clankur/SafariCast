@@ -193,13 +193,22 @@ struct CastDevice: Identifiable, Hashable {
     let name: String
     let model: String
     let endpoint: NWEndpoint
+    let supportsVideo: Bool
+
+    init(id: String, name: String, model: String, endpoint: NWEndpoint, supportsVideo: Bool = true) {
+        self.id = id
+        self.name = name
+        self.model = model
+        self.endpoint = endpoint
+        self.supportsVideo = supportsVideo
+    }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
 
     static func == (lhs: CastDevice, rhs: CastDevice) -> Bool {
-        lhs.id == rhs.id && lhs.name == rhs.name && lhs.model == rhs.model
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.model == rhs.model && lhs.supportsVideo == rhs.supportsVideo
     }
 }
 

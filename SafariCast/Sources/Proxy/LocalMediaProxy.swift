@@ -242,6 +242,11 @@ final class LocalMediaProxy {
         return "\(base)/inline.m3u8?s=\(sessionId)"
     }
 
+    func inlineAudioPlaylistURL(sessionId: String) -> String? {
+        guard let base = sessionBaseURLString(for: sessionId) else { return nil }
+        return "\(base)/inline_audio.m3u8?s=\(sessionId)&i=0"
+    }
+
     /// Builds a loopback (`127.0.0.1`) playback URL for in-app `AVPlayer` / SharePlay (works on Wi-Fi and 5G).
     func localPlaybackURL(for payload: CastPayload) -> (url: URL, sessionId: String)? {
         guard startIfNeeded(allowLoopbackFallback: true), let base = loopbackBaseURLString else { return nil }
