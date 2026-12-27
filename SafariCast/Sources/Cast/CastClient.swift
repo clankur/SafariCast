@@ -567,7 +567,21 @@ final class CastClient {
                 } else {
                     if self.pendingStop {
                         self.pendingStop = false
-                        DispatchQueue.main.async { self.onLog?("[Cast] Receiver already idle") }
+                        if let apps = status["applications"] as? [[String: Any]],
+                           let anySid = apps.first?["sessionId"] as? String {
+                            self.sendJSON(
+                                namespace: self.nsReceiver,
+                                destination: "receiver-0",
+                                payload: [
+                                    "type": "STOP",
+                                    "sessionId": anySid,
+                                    "requestId": self.takeRequestId()
+                                ]
+                            )
+                            DispatchQueue.main.async { self.onLog?("[Cast] Queued stop executed (active app)") }
+                        } else {
+                            DispatchQueue.main.async { self.onLog?("[Cast] Receiver already idle") }
+                        }
                     }
                     appTransportId = nil
                     appSessionId = nil
