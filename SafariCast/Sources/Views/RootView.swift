@@ -706,7 +706,39 @@ struct RootView: View {
 
     @ViewBuilder
     private var statusAndErrorBanners: some View {
-        if sharePlay.isLocalModeActive && sharePlay.needsSafariRefresh,
+        if let blockedHost = controller.blockedLocalNetworkHost {
+            HStack(spacing: 10) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Home network streams are off")
+                        .font(.caption.weight(.bold))
+                    Text("Allow casting from \(blockedHost) and other local servers?")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Enable") {
+                    controller.enableLocalNetworkAndRetry()
+                }
+                .font(.caption.weight(.bold))
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+                Button {
+                    controller.dismissLocalNetworkPrompt()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+            }
+            .padding(12)
+            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+        } else if sharePlay.isLocalModeActive && sharePlay.needsSafariRefresh,
            let refStr = activePayload?.referer,
            let refURL = URL(string: refStr) {
             HStack(spacing: 10) {
@@ -1415,6 +1447,20 @@ struct SettingsSheet: View {
                     Text("Quick Skip Button")
                 } footer: {
                     Text("Choose how many seconds the quick-skip button jumps forward (great for intros, openings, or recaps). Set to Off to hide it.")
+                }
+
+                Section {
+                    Toggle(
+                        "Allow Home Network Streams",
+                        isOn: Binding(
+                            get: { controller.allowLocalNetworkStreams },
+                            set: { controller.setAllowLocalNetworkStreams($0) }
+                        )
+                    )
+                } header: {
+                    Text("Local Network")
+                } footer: {
+                    Text("Opt in to cast from local servers on your home Wi-Fi or Tailscale (e.g. jellyfin.local, Plex, or 192.168.x.x). Off by default so public websites can't probe your local network.")
                 }
 
                 Section("Safari Extension") {

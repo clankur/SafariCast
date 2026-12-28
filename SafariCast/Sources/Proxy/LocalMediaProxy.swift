@@ -25,7 +25,6 @@ final class LocalMediaProxy {
         let userAgent: String?
         let cookies: String?
         let cookieDomain: String?
-        let allowedPrivateHost: String?
         let inlineManifest: String?
         let inlineBaseURL: URL?
         let inlineAudioManifest: String?
@@ -46,6 +45,23 @@ final class LocalMediaProxy {
     private var sessionOrder: [String] = []
     private let maxActiveSessions = 4
     private let maxSubtitleBytes = 24 * 1024 * 1024
+    private var _allowLocalNetworkStreams: Bool = false
+
+    /// Opt-in flag allowing upstream fetches from private LAN / home servers (e.g. jellyfin.local, 192.168.x.x, Tailscale).
+    var allowLocalNetworkStreams: Bool {
+        get {
+            stateLock.lock()
+            let val = _allowLocalNetworkStreams
+            stateLock.unlock()
+            return val
+        }
+        set {
+            stateLock.lock()
+            _allowLocalNetworkStreams = newValue
+            stateLock.unlock()
+            relayRouter.setAllowLocalNetworkStreams(newValue)
+        }
+    }
 
     // Shared HTTP/2 + Keep-Alive URLSession pool (eliminates per-segment TCP/TLS handshakes!)
     private let relayRouter = PooledRelayRouter()
@@ -228,13 +244,6 @@ final class LocalMediaProxy {
         }
         let baseURL = inlineBaseURL.flatMap { URL(string: $0) }
         let audioBase = inlineAudioBaseURL.flatMap { URL(string: $0) } ?? baseURL
-        // Only allow private LAN upstream fetches if the user explicitly cast from a local LAN media server (e.g. NAS/Plex)
-        let allowedPrivateHost: String?
-        if let host = baseURL?.host?.lowercased(), Self.classifyHost(host) == .privateLAN {
-            allowedPrivateHost = host
-        } else {
-            allowedPrivateHost = nil
-        }
 
         stateLock.lock()
         sessions[sid] = SessionConfig(
@@ -244,7 +253,6 @@ final class LocalMediaProxy {
             userAgent: userAgent,
             cookies: cookies,
             cookieDomain: cookieDomain,
-            allowedPrivateHost: allowedPrivateHost,
             inlineManifest: inlineManifest,
             inlineBaseURL: baseURL,
             inlineAudioManifest: inlineAudioManifest,
@@ -666,7 +674,7 @@ final class LocalMediaProxy {
             return
         }
 
-        guard Self.isAllowedUpstreamURL(upstreamURL, allowedPrivateHost: session.allowedPrivateHost) else {
+        guard Self.isAllowedUpstreamURL(upstreamURL, allowPrivateLAN: allowLocalNetworkStreams) else {
             log("Blocked disallowed upstream URL: \(upstreamURL.scheme ?? "nil")://\(upstreamURL.host ?? "nil")")
             sendSimple(conn: conn, status: "403 Forbidden", body: "Disallowed upstream target")
             return
@@ -757,7 +765,11 @@ final class LocalMediaProxy {
             : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         request.setValue(ua, forHTTPHeaderField: "User-Agent")
 
-        let allowCookies = Self.shouldSendCookies(to: url, cookieDomain: session?.cookieDomain)
+        let allowCookies = Self.shouldSendCookies(
+            to: url,
+            cookieDomain: session?.cookieDomain,
+            allowPrivateLAN: allowLocalNetworkStreams
+        )
 
         switch strategy {
         case .full:
@@ -1424,7 +1436,7 @@ final class LocalMediaProxy {
             return .publicInternet
         }
 
-        if host.hasSuffix(".local") {
+        if host.hasSuffix(".local") || !host.contains(".") {
             return .privateLAN
         }
         return .publicInternet
@@ -1442,7 +1454,16 @@ final class LocalMediaProxy {
         return .publicInternet
     }
 
-    static func isAllowedUpstreamURL(_ url: URL, allowedPrivateHost: String? = nil) -> Bool {
+    static func isPrivateLANURL(_ urlString: String?) -> Bool {
+        guard let urlString, !urlString.isEmpty,
+              let url = URL(string: urlString),
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        return classifyHost(host) == .privateLAN
+    }
+
+    static func isAllowedUpstreamURL(_ url: URL, allowPrivateLAN: Bool = false) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host?.lowercased(), !host.isEmpty else {
             return false
@@ -1451,7 +1472,7 @@ final class LocalMediaProxy {
         case .publicInternet:
             return true
         case .privateLAN:
-            return allowedPrivateHost == host
+            return allowPrivateLAN
         case .loopbackOrMeta:
             return false
         }
@@ -1477,12 +1498,17 @@ final class LocalMediaProxy {
         }
     }
 
-    private static func shouldSendCookies(to url: URL, cookieDomain: String?) -> Bool {
-        guard url.scheme?.lowercased() == "https",
+    private static func shouldSendCookies(to url: URL, cookieDomain: String?, allowPrivateLAN: Bool) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
               let targetHost = url.host?.lowercased(),
               let refHost = cookieDomain?.lowercased(), !refHost.isEmpty else {
             return false
         }
+        if scheme == "http" {
+            // Only allow same-host cookies over HTTP for opted-in local home servers (e.g. http://jellyfin.local:8096)
+            return allowPrivateLAN && classifyHost(targetHost) == .privateLAN && targetHost == refHost
+        }
+        guard scheme == "https" else { return false }
         if targetHost == refHost || targetHost.hasSuffix("." + refHost) || refHost.hasSuffix("." + targetHost) {
             return true
         }
@@ -1567,6 +1593,20 @@ private protocol PooledTaskHandler: AnyObject {
 private final class PooledRelayRouter: NSObject, URLSessionDataDelegate {
     private let lock = NSLock()
     private var handlers: [Int: PooledTaskHandler] = [:]
+    private var allowLocalNetworkStreams: Bool = false
+
+    func setAllowLocalNetworkStreams(_ allow: Bool) {
+        lock.lock()
+        allowLocalNetworkStreams = allow
+        lock.unlock()
+    }
+
+    private func isLocalNetworkAllowed() -> Bool {
+        lock.lock()
+        let val = allowLocalNetworkStreams
+        lock.unlock()
+        return val
+    }
 
     func register(_ handler: PooledTaskHandler, for taskId: Int) {
         lock.lock()
@@ -1612,13 +1652,8 @@ private final class PooledRelayRouter: NSObject, URLSessionDataDelegate {
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         let origURL = task.originalRequest?.url
-        let origPrivateHost: String?
-        if let h = origURL?.host?.lowercased(), LocalMediaProxy.classifyHost(h) == .privateLAN {
-            origPrivateHost = h
-        } else {
-            origPrivateHost = nil
-        }
-        guard let targetURL = request.url, LocalMediaProxy.isAllowedUpstreamURL(targetURL, allowedPrivateHost: origPrivateHost) else {
+        guard let targetURL = request.url,
+              LocalMediaProxy.isAllowedUpstreamURL(targetURL, allowPrivateLAN: isLocalNetworkAllowed()) else {
             completionHandler(nil)
             return
         }

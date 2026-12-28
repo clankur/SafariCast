@@ -20,6 +20,8 @@ final class CastController: ObservableObject {
     static let subtitleTrackIdBase = 1001
 
     @Published var isExtensionSetupComplete: Bool = false
+    @Published var allowLocalNetworkStreams: Bool = false
+    @Published var blockedLocalNetworkHost: String?
     @Published var activeSubtitleTrackId: Int?
     @Published var activeAudioTrackId: Int?
     @Published var subtitleStylePreset: SubtitleStylePreset = .cinema
@@ -40,6 +42,13 @@ final class CastController: ObservableObject {
     private let extensionSetupKey = "SafariCast.extensionSetupComplete"
     private let subtitleStyleKey = "SafariCast.subtitleStyle"
     private let subtitleScaleKey = "SafariCast.subtitleScale"
+    private let allowLocalNetworkKey = "SafariCast.allowLocalNetworkStreams"
+    private enum PendingLocalAction {
+        case cast(CastPayload, Double?, Bool)
+        case watchLocal(CastPayload, Double?)
+        case sharePlay(CastPayload, Double?)
+    }
+    private var pendingBlockedLocalAction: PendingLocalAction?
     private var pendingAutoCastAfterConnect = false
     private var pendingStartTime: Double = 0
     private var pendingAutoResumed: Bool = false
@@ -75,8 +84,51 @@ final class CastController: ObservableObject {
         if isExtensionSetupComplete {
             UserDefaults.standard.set(true, forKey: extensionSetupKey)
         }
+        allowLocalNetworkStreams = UserDefaults.standard.bool(forKey: allowLocalNetworkKey)
+        proxy.allowLocalNetworkStreams = allowLocalNetworkStreams
         wireCallbacks()
         discovery.start()
+    }
+
+    func setAllowLocalNetworkStreams(_ enabled: Bool) {
+        allowLocalNetworkStreams = enabled
+        proxy.allowLocalNetworkStreams = enabled
+        UserDefaults.standard.set(enabled, forKey: allowLocalNetworkKey)
+        if enabled {
+            blockedLocalNetworkHost = nil
+        }
+    }
+
+    func enableLocalNetworkAndRetry() {
+        setAllowLocalNetworkStreams(true)
+        guard let action = pendingBlockedLocalAction else { return }
+        pendingBlockedLocalAction = nil
+        switch action {
+        case .cast(let payload, let startTime, let honorDevice):
+            startCasting(payload: payload, startTime: startTime, honorPayloadDevice: honorDevice)
+        case .watchLocal(let payload, let startTime):
+            watchLocally(payload: payload, startTime: startTime)
+        case .sharePlay(let payload, let startTime):
+            startSharePlay(payload: payload, startTime: startTime)
+        }
+    }
+
+    func dismissLocalNetworkPrompt() {
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
+    }
+
+    private func privateLANHostIfBlocked(in payload: CastPayload) -> String? {
+        guard !allowLocalNetworkStreams else { return nil }
+        let candidates: [String?] = [payload.url, payload.referer, payload.audioPlaylistURL]
+            + (payload.subtitles?.map { $0.url } ?? [])
+            + (payload.audioTracks?.map { $0.url } ?? [])
+        for raw in candidates {
+            if LocalMediaProxy.isPrivateLANURL(raw), let host = raw.flatMap({ URL(string: $0)?.host }) {
+                return host
+            }
+        }
+        return nil
     }
 
     func markExtensionSetupComplete() {
@@ -335,6 +387,13 @@ final class CastController: ObservableObject {
     }
 
     func watchLocally(payload: CastPayload, startTime: Double? = nil) {
+        if let blockedHost = privateLANHostIfBlocked(in: payload) {
+            blockedLocalNetworkHost = blockedHost
+            pendingBlockedLocalAction = .watchLocal(payload, startTime)
+            return
+        }
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
         currentPayload = payload
         saveToHistory(payload)
         let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
@@ -342,6 +401,13 @@ final class CastController: ObservableObject {
     }
 
     func startSharePlay(payload: CastPayload, startTime: Double? = nil) {
+        if let blockedHost = privateLANHostIfBlocked(in: payload) {
+            blockedLocalNetworkHost = blockedHost
+            pendingBlockedLocalAction = .sharePlay(payload, startTime)
+            return
+        }
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
         currentPayload = payload
         saveToHistory(payload)
         let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
@@ -436,6 +502,13 @@ final class CastController: ObservableObject {
     }
 
     func startCasting(payload: CastPayload, startTime: Double? = nil, honorPayloadDevice: Bool = false) {
+        if let blockedHost = privateLANHostIfBlocked(in: payload) {
+            blockedLocalNetworkHost = blockedHost
+            pendingBlockedLocalAction = .cast(payload, startTime, honorPayloadDevice)
+            return
+        }
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
         if sharePlay.isLocalModeActive {
             sharePlay.exitLocalMode()
         }
