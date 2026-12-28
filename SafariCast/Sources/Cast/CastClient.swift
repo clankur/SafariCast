@@ -26,6 +26,7 @@ final class CastClient {
     private var currentMediaSessionId: Int = 0
     private var pendingLoad: (() -> Void)?
     private var pendingSeekTime: Double?
+    private var pendingStop: Bool = false
 
     var onConnectionStateChange: ((Bool, String?) -> Void)?
     var onMediaStatus: ((CastMediaStatus) -> Void)?
@@ -34,10 +35,10 @@ final class CastClient {
 
     private var latestStatus = CastMediaStatus()
 
-    func connect(to device: CastDevice) {
+    func connect(to device: CastDevice, stopPreviousApp: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.teardownLocked(sendClose: true)
+            self.teardownLocked(sendClose: true, stopActiveApp: stopPreviousApp)
 
             self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
@@ -101,27 +102,52 @@ final class CastClient {
         }
     }
 
-    private func teardownLocked(sendClose: Bool) {
+    private func teardownLocked(sendClose: Bool, stopActiveApp: Bool = false) {
         connectionGeneration &+= 1
-        if sendClose, let conn = connection {
-            if let tid = appTransportId {
-                sendJSON(on: conn, namespace: nsConnection, destination: tid, payload: ["type": "CLOSE"])
-            }
-            sendJSON(on: conn, namespace: nsConnection, destination: "receiver-0", payload: ["type": "CLOSE"])
-        }
+        let oldConn = connection
+        let oldSid = appSessionId
+        let oldTid = appTransportId
         cleanupTimers()
-        if let conn = connection {
-            conn.stateUpdateHandler = nil
-            conn.cancel()
-            connection = nil
-        }
+        connection = nil
         appTransportId = nil
         appSessionId = nil
         currentMediaSessionId = 0
         pendingLoad = nil
         pendingSeekTime = nil
+        pendingStop = false
         receiveBuffer.removeAll()
         latestStatus = CastMediaStatus()
+
+        guard let conn = oldConn else { return }
+        conn.stateUpdateHandler = nil
+
+        if stopActiveApp, let sid = oldSid {
+            let stopPayload: [String: Any] = [
+                "type": "STOP",
+                "sessionId": sid,
+                "requestId": takeRequestId()
+            ]
+            if let jsonData = try? JSONSerialization.data(withJSONObject: stopPayload),
+               let jsonStr = String(data: jsonData, encoding: .utf8) {
+                let msg = CastMessage(
+                    sourceId: senderId,
+                    destinationId: "receiver-0",
+                    namespace: nsReceiver,
+                    payloadType: 0,
+                    payloadUtf8: jsonStr
+                )
+                conn.send(content: msg.framed(), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+        } else if sendClose {
+            if let tid = oldTid {
+                sendJSON(on: conn, namespace: nsConnection, destination: tid, payload: ["type": "CLOSE"])
+            }
+            sendJSON(on: conn, namespace: nsConnection, destination: "receiver-0", payload: ["type": "CLOSE"])
+        }
+        conn.cancel()
     }
 
     func loadMedia(
@@ -135,6 +161,7 @@ final class CastClient {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.pendingStop = false
             let gen = self.connectionGeneration
             let performLoad = { [weak self] in
                 guard let self, self.connectionGeneration == gen, let tid = self.appTransportId else { return }
@@ -211,6 +238,9 @@ final class CastClient {
     func stop() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.pendingLoad = nil
+            self.pendingSeekTime = nil
+            var sent = false
             if let tid = self.appTransportId, self.currentMediaSessionId != 0 {
                 self.sendJSON(
                     namespace: self.nsMedia,
@@ -221,8 +251,10 @@ final class CastClient {
                         "requestId": self.takeRequestId()
                     ]
                 )
+                sent = true
             }
             if let sid = self.appSessionId {
+                self.pendingStop = false
                 self.sendJSON(
                     namespace: self.nsReceiver,
                     destination: "receiver-0",
@@ -232,6 +264,19 @@ final class CastClient {
                         "requestId": self.takeRequestId()
                     ]
                 )
+                self.appTransportId = nil
+                self.appSessionId = nil
+                self.currentMediaSessionId = 0
+                DispatchQueue.main.async { self.onLog?("[Cast] Stop sent") }
+            } else {
+                // Socket just reconnected or RECEIVER_STATUS hasn't arrived yet — queue STOP until we have sessionId
+                self.pendingStop = true
+                if self.connection != nil {
+                    self.requestReceiverStatus()
+                }
+                DispatchQueue.main.async {
+                    self.onLog?(sent ? "[Cast] Media STOP sent (waiting on receiver session)" : "[Cast] Stop queued (waiting for receiver session)")
+                }
             }
         }
     }
@@ -498,13 +543,46 @@ final class CastClient {
                         sendJSON(namespace: nsConnection, destination: tid, payload: ["type": "CONNECT"])
                         startStatusPolling(gen: gen)
                     }
-                    if let load = pendingLoad {
+                    if self.pendingStop, let sid = self.appSessionId {
+                        self.pendingStop = false
+                        self.sendJSON(
+                            namespace: self.nsReceiver,
+                            destination: "receiver-0",
+                            payload: [
+                                "type": "STOP",
+                                "sessionId": sid,
+                                "requestId": self.takeRequestId()
+                            ]
+                        )
+                        self.appTransportId = nil
+                        self.appSessionId = nil
+                        self.currentMediaSessionId = 0
+                        DispatchQueue.main.async { self.onLog?("[Cast] Queued stop executed") }
+                    } else if let load = pendingLoad {
                         pendingLoad = nil
                         load()
                     } else if isNew {
                         requestMediaStatus()
                     }
                 } else {
+                    if self.pendingStop {
+                        self.pendingStop = false
+                        if let apps = status["applications"] as? [[String: Any]],
+                           let anySid = apps.first?["sessionId"] as? String {
+                            self.sendJSON(
+                                namespace: self.nsReceiver,
+                                destination: "receiver-0",
+                                payload: [
+                                    "type": "STOP",
+                                    "sessionId": anySid,
+                                    "requestId": self.takeRequestId()
+                                ]
+                            )
+                            DispatchQueue.main.async { self.onLog?("[Cast] Queued stop executed (active app)") }
+                        } else {
+                            DispatchQueue.main.async { self.onLog?("[Cast] Receiver already idle") }
+                        }
+                    }
                     appTransportId = nil
                     appSessionId = nil
                 }

@@ -20,6 +20,7 @@
   const seenDecryptedHashes = new Set();
   const masterAudioUrls = new Set();
   const masterVideoUrls = new Set();
+  const prefetchedAudioUrls = new Set();
   const pendingEncryptedQueue = [];
 
   // Communication channel between MAIN world and isolated bridge.js
@@ -57,11 +58,13 @@
       seenDecryptedHashes.clear();
       masterAudioUrls.clear();
       masterVideoUrls.clear();
+      prefetchedAudioUrls.clear();
       pendingEncryptedQueue.length = 0;
       lastEncryptedManifestUrl = "";
       lastMediaRequestUrl = "";
       activeDecryptSourceUrl = "";
       activeDecryptSourceAt = 0;
+      lastPlaybackSig = "";
     }
   });
 
@@ -127,7 +130,8 @@
   // -------------------------------------------------------
   // Video & Subtitle Classification + HLS Manifest Parsing
   // -------------------------------------------------------
-  const SEGMENT_EXT_RE = /\.(ts|m4s|cmfv|cmfa|aac|mp3|jpg|jpeg|png|gif|webp|woff2?|css|js|svg|ico)(\?|$)/i;
+  const SEGMENT_EXT_RE = /\.(ts|m4s|cmfv|cmfa|aac|mp3|jpg|jpeg|png|gif|webp|woff2?|css|js|svg|ico|bin|dat|mp4|webm)(\?|$)/i;
+  const SEGMENT_PATH_RE = /(?:^|[\/_-])(seg|segment|chunk|frag|part|media)[_-]?\d+/i;
   const MEDIA_EXT_RE = /\.(m3u8|mp4|mpd|webm|mov|m4v)(\?|$)/i;
   const SUB_EXT_RE = /\.(vtt|srt|ass|ssa)(\?|$)/i;
   const SUB_CT_RE = /(text\/vtt|subrip|x-subrip|text\/x-ssa|text\/x-ass|application\/x-subrip)/i;
@@ -203,6 +207,7 @@
         const uriMatch = line.match(/URI="([^"]+)"/i);
         const nameMatch = line.match(/NAME="([^"]+)"/i);
         const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
+        const isDefault = /DEFAULT=YES/i.test(line);
         if (uriMatch) {
           try {
             const audUrl = new URL(uriMatch[1], baseUrl).href;
@@ -211,8 +216,14 @@
               kind: "audio_track_ref",
               url: audUrl,
               label: nameMatch ? nameMatch[1] : "Audio",
-              language: langMatch ? langMatch[1] : ""
+              language: langMatch ? langMatch[1] : "",
+              isDefault
             });
+            // Pre-cache alternate tokenized/IP-bound audio playlists right from Safari's browser IP
+            // (e.g. iCloud Private Relay) so switching to Dub on Chromecast never hits IP-mismatch ciphertext!
+            if (origFetch && (hasEphemeralTokenURL(audUrl) || hasEphemeralTokenURL(baseUrl))) {
+              prefetchTokenizedAudioTrack(audUrl);
+            }
           } catch (_) {}
         }
       } else if (line.startsWith("#EXT-X-MEDIA:") && /TYPE=SUBTITLES/i.test(line)) {
@@ -256,6 +267,35 @@
       duration: duration > 0 ? Math.round(duration) : 0,
       childUrls
     };
+  }
+
+  function prefetchTokenizedAudioTrack(audUrl) {
+    if (!origFetch || !audUrl || prefetchedAudioUrls.has(audUrl) || prefetchedAudioUrls.size >= 6) return;
+    prefetchedAudioUrls.add(audUrl);
+    origFetch(audUrl).then((resp) => {
+      if (!resp || !resp.ok) return;
+      return resp.text();
+    }).then((text) => {
+      if (!text || text.length > 180000) return;
+      if (text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+        let dur = 0;
+        const lines = text.split(/\r?\n/);
+        for (const raw of lines) {
+          const l = raw.trim();
+          if (l.startsWith("#EXTINF:")) {
+            const n = parseFloat(l.slice(8).split(",")[0]);
+            if (Number.isFinite(n) && n > 0) dur += n;
+          }
+        }
+        emit({
+          kind: "decrypted_audio",
+          url: audUrl,
+          baseUrl: audUrl.split("#")[0],
+          audioManifest: text,
+          duration: dur > 0 ? Math.round(dur) : 0
+        });
+      }
+    }).catch(() => {});
   }
 
   function reportSubtitle(rawUrl, label, language) {
@@ -582,8 +622,15 @@
       const p = origFetch(input, init).then((resp) => {
         try {
           const finalUrl = resp.url || reqUrl;
-          // Wrap resp.text() and resp.arrayBuffer() so activeDecryptSourceUrl is set right before page JS decrypts
-          if (finalUrl && !SEGMENT_EXT_RE.test(finalUrl)) {
+          const lower = (finalUrl || "").toLowerCase();
+          const ct = (resp.headers && resp.headers.get("content-type")) || "";
+          const ctLower = ct.toLowerCase();
+          const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
+          const isLikelyPlaylistURL = lower.includes(".m3u8") || ctLower.includes("mpegurl") || isKnownChildPlaylist;
+          const isLikelySegment = !isLikelyPlaylistURL && (SEGMENT_EXT_RE.test(finalUrl) || SEGMENT_PATH_RE.test(finalUrl));
+
+          // Only wrap resp.text()/arrayBuffer() on playlist-like URLs (never allocate wrappers on every video segment!)
+          if (finalUrl && isLikelyPlaylistURL) {
             try {
               const origText = resp.text ? resp.text.bind(resp) : null;
               if (origText) {
@@ -607,55 +654,57 @@
               }
             } catch (_) {}
           }
-          const ct = (resp.headers && resp.headers.get("content-type")) || "";
-          const lower = (finalUrl || "").toLowerCase();
-          const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
-          if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist) {
-            resp.clone().text().then((text) => {
-              const parsed = parseM3U8(text, finalUrl);
-              if (parsed) {
-                if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
-                  emit({
-                    kind: "decrypted_audio",
-                    url: finalUrl,
-                    baseUrl: finalUrl.split("#")[0],
-                    audioManifest: text,
-                    duration: parsed.duration || 0
-                  });
-                } else {
-                  const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
-                  reportCandidate(finalUrl, {
-                    contentType: "application/x-mpegurl",
-                    source: "fetch",
-                    inlineManifest: shouldInline ? text : "",
-                    ...parsed
-                  });
-                }
-              } else {
-                // Non-#EXTM3U body (often client-side encrypted manifest) -> remember base URL and demote raw URL
-                lastEncryptedManifestUrl = finalUrl;
-                pendingEncryptedQueue.push(finalUrl);
-                if (pendingEncryptedQueue.length > 12) pendingEncryptedQueue.shift();
-                reportCandidate(finalUrl, {
-                  contentType: "application/x-mpegurl",
-                  source: "fetch",
-                  isEncryptedManifest: true
-                });
-              }
-            }).catch(() => {});
-          } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
-            reportCandidate(finalUrl, { contentType: ct, source: "fetch" });
-          } else if (
-            !SEGMENT_EXT_RE.test(finalUrl) &&
-            (ct.toLowerCase().includes("json") ||
-              ct.toLowerCase().includes("text/plain") ||
-              ct.toLowerCase().includes("octet-stream") ||
-              ct === "")
-          ) {
+
+          if (isLikelyPlaylistURL) {
             const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
             if (!cl || cl <= 300000) {
               resp.clone().text().then((text) => {
                 if (!text || text.length > 300000) return;
+                const parsed = parseM3U8(text, finalUrl);
+                if (parsed) {
+                  if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
+                    emit({
+                      kind: "decrypted_audio",
+                      url: finalUrl,
+                      baseUrl: finalUrl.split("#")[0],
+                      audioManifest: text,
+                      duration: parsed.duration || 0
+                    });
+                  } else {
+                    const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
+                    reportCandidate(finalUrl, {
+                      contentType: "application/x-mpegurl",
+                      source: "fetch",
+                      inlineManifest: shouldInline ? text : "",
+                      ...parsed
+                    });
+                  }
+                } else {
+                  // Non-#EXTM3U body (often client-side encrypted manifest) -> remember base URL and demote raw URL
+                  lastEncryptedManifestUrl = finalUrl;
+                  pendingEncryptedQueue.push(finalUrl);
+                  if (pendingEncryptedQueue.length > 12) pendingEncryptedQueue.shift();
+                  reportCandidate(finalUrl, {
+                    contentType: "application/x-mpegurl",
+                    source: "fetch",
+                    isEncryptedManifest: true
+                  });
+                }
+              }).catch(() => {});
+            }
+          } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ctLower.includes("video/")) {
+            reportCandidate(finalUrl, { contentType: ct, source: "fetch" });
+          } else if (
+            !isLikelySegment &&
+            (ctLower.includes("json") || ctLower.includes("text/plain"))
+          ) {
+            // NEVER clone application/octet-stream or opaque/empty Content-Type responses!
+            // Disguised/extensionless HLS video segments (2-10 MB each) often lack Content-Length over CORS
+            // and calling resp.clone().text() on every segment causes WebKit Jetsam tab reloads.
+            const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
+            if (!cl || cl <= 250000) {
+              resp.clone().text().then((text) => {
+                if (!text || text.length > 250000) return;
                 const trimmed = text.trimStart();
                 if (trimmed.startsWith("#EXTM3U")) {
                   const parsed = parseM3U8(text, finalUrl);
@@ -831,23 +880,31 @@
     return false;
   }
 
+  let lastPlaybackSig = "";
+  let lastClickjackScanAt = 0;
+
   function inspectVideoElement(v) {
+    if (!v) return;
     const rect = v.getBoundingClientRect();
     const visibleArea = Math.max(0, Math.round(rect.width * rect.height));
     const isPlaying = !v.paused && !v.ended && v.currentTime > 0;
     const duration = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration) : 0;
     const inAdContainer = isInsideAdContainer(v);
+    const width = v.videoWidth || Math.round(rect.width);
+    const height = v.videoHeight || Math.round(rect.height);
 
-    // Emit frame playback telemetry (helps rank MSE/blob players that fetched .m3u8 via fetch/XHR)
-    if (visibleArea > 0 || isPlaying || duration > 0) {
+    // Only emit frame_playback when playback state meaningfully changes (avoids IPC storm during playback!)
+    const sig = `${isPlaying ? 1 : 0}|${v.muted ? 1 : 0}|${duration}|${width}x${height}|${visibleArea > 80000 ? 2 : (visibleArea > 0 ? 1 : 0)}|${inAdContainer ? 1 : 0}`;
+    if ((visibleArea > 0 || isPlaying || duration > 0) && sig !== lastPlaybackSig) {
+      lastPlaybackSig = sig;
       emit({
         kind: "frame_playback",
         isPlaying,
         isMuted: !!v.muted || v.volume === 0,
         isLoop: !!v.loop,
         duration,
-        width: v.videoWidth || Math.round(rect.width),
-        height: v.videoHeight || Math.round(rect.height),
+        width,
+        height,
         visibleArea,
         inAdContainer,
         lastInteractionAt
@@ -866,8 +923,8 @@
         fromVideoElement: true,
         source: "dom_video",
         duration,
-        width: v.videoWidth || Math.round(rect.width),
-        height: v.videoHeight || Math.round(rect.height),
+        width,
+        height,
         isPlaying,
         isMuted: !!v.muted || v.volume === 0,
         isLoop: !!v.loop,
@@ -884,9 +941,15 @@
     });
   }
 
-  function scanDOMVideos() {
+  function scanDOMVideos(runClickjackCheck = false) {
+    if (document.hidden) return;
     document.querySelectorAll("video").forEach(inspectVideoElement);
-    removeClickjackOverlays();
+    // Avoid layout-thrashing 250-node getComputedStyle scans during active playback
+    const now = Date.now();
+    if (runClickjackCheck || now - lastClickjackScanAt > 15000) {
+      lastClickjackScanAt = now;
+      removeClickjackOverlays();
+    }
   }
 
   document.addEventListener("play", (e) => {
@@ -900,8 +963,8 @@
   }, true);
 
   document.addEventListener("DOMContentLoaded", () => {
-    scanDOMVideos();
+    scanDOMVideos(true);
     scanPerformanceResources();
   });
-  setInterval(scanDOMVideos, 2500);
+  setInterval(() => scanDOMVideos(false), 6000);
 })();

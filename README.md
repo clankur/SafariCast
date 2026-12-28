@@ -24,9 +24,11 @@ SafariCast runs completely locally on your iPhone or iPad with zero external ser
 - **Smart Video Ranking & Ad Filtering**: Parses HLS master & media playlists, collapses child variants under their master, demotes short pre-roll ads and decorative loops, excludes `/audio/`-only playlists from the video picker, and prioritizes actively playing media.
 - **Separate A+V HLS Pairing & Ephemeral Token Caching**: Automatically pairs separate `#EXT-X-MEDIA:TYPE=AUDIO` renditions onto video playlists (synthesizing a clean A+V master) and inline-caches decrypted or short-lived JWT playlists so iCloud Private Relay IP mismatches and token expirations don't break casting.
 - **Auto-Updating uBlock Origin Ad & Pop-up Shield**: Bundles 110 core `declarativeNetRequest` rules and silently fetches & compiles fresh **uBlock Origin** (`filters`, `badware`, `quick-fixes`) + **Peter Lowe** ad/tracking lists (up to ~4,600 rules) every 24 hours—with a per-site Shield toggle right in the popup, plus cosmetic CSS hiding, `window.open` pop-under blocking, and clickjack overlay removal.
-- **In-Popup TV Picker & Automatic Routing**: Pick your TV right inside the Safari popup, copy stream links, or tap **Cast** to hand off straight to the companion app—automatically choosing local proxy vs. direct streaming with zero manual configuration.
+- **In-Popup Destination Picker (TV or SharePlay)**: Pick a Chromecast / Google TV or **SharePlay (This Device)** right inside the existing Safari popup dropdown, copy stream links, or tap to hand off straight to SafariCast—automatically choosing local proxy vs. direct streaming with zero manual configuration.
 
 ### Companion iOS & iPadOS App (`SafariCast`)
+- **Unified YouTube-Style Player & Cast View**: One single 16:9 top stage morphs seamlessly between a YouTube-style **TV Cast canvas** (poster backdrop, double-tap `±15s`, tap play/pause, interactive scrubber, stepped TV Volume strip) and a native **`AVPlayer` Watch / SharePlay player** (Full Screen `⤢`, landscape rotation, Picture-in-Picture, AirPlay, subtitles, and audio tracks) using one **Output ▾** destination pill.
+- **FaceTime SharePlay Watch Together**: Watch any detected web video in sync with friends on iPhone or iPad via Apple `GroupActivities` (`AVPlaybackCoordinator` + `GroupSessionJournal`). Streams play locally via `127.0.0.1` loopback proxy (works over both Wi-Fi and 5G) with a 1-tap **Refresh in Safari** fallback if an upstream CDN enforces IP-locked tokens. *(Requires a paid Apple Developer account and matching Bundle ID, e.g. via TestFlight; free-account Xcode builders can remove the Group Activities capability in Signing & Capabilities.)*
 - **Pure-Swift CastV2 Client**: Native Bonjour (`_googlecast._tcp`) discovery and TLS port `8009` CastV2 protocol targeting the Default Media Receiver (`CC1AD845`).
 - **Local HTTP/2 Reverse Proxy (`LocalMediaProxy`)**:
   - Single persistent HTTP/2 `URLSession` pool (`TCP_NODELAY`, `.interactiveVideo` QoS) with a **5-segment lookahead prefetcher** (32 MB LRU cache, up to 48 MB single-segment delivery).
@@ -155,10 +157,15 @@ SafariCast/
 │       │   ├── CastDiscovery.swift     # NWBrowser _googlecast._tcp Bonjour discovery
 │       │   ├── CastProtobuf.swift      # Zero-dependency CastV2 protobuf encoder/decoder
 │       │   └── CastClient.swift        # TLS port 8009 CastV2 client (CC1AD845)
-│       ├── Proxy/LocalMediaProxy.swift # Local HTTP/2 pooled reverse proxy + 5-seg prefetch
+│       ├── Proxy/LocalMediaProxy.swift # Local HTTP/2 pooled reverse proxy (LAN + 127.0.0.1 loopback + AVPlayer HLS subs)
+│       ├── SharePlay/
+│       │   ├── WatchTogetherActivity.swift # GroupActivity + zlib-compressed GroupSessionJournal transfer
+│       │   └── SharePlayCoordinator.swift  # AVPlayer + AVPlaybackCoordinator + live episode sync
 │       ├── Audio/BackgroundKeepAlive.swift # Background keep-alive + Lock Screen / Artwork
 │       ├── ViewModels/CastController.swift # State machine, auto-recovery, resume progress
-│       └── Views/RootView.swift        # Remote UI, scrubber, Settings, Diagnostics
+│       └── Views/
+│           ├── RootView.swift              # Unified YouTube-style 16:9 Cast & SharePlay view, Settings
+│           └── WatchTogetherPlayerView.swift # Embedded AVPlayerViewController + SharePlay invite sheet
 └── SafariCastExtension/                # Safari Web Extension
     ├── SafariWebExtensionHandler.swift # Native messaging: Bonjour TV discovery
     └── Resources/

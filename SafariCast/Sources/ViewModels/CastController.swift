@@ -20,6 +20,8 @@ final class CastController: ObservableObject {
     static let subtitleTrackIdBase = 1001
 
     @Published var isExtensionSetupComplete: Bool = false
+    @Published var allowLocalNetworkStreams: Bool = false
+    @Published var blockedLocalNetworkHost: String?
     @Published var activeSubtitleTrackId: Int?
     @Published var activeAudioTrackId: Int?
     @Published var subtitleStylePreset: SubtitleStylePreset = .cinema
@@ -29,6 +31,7 @@ final class CastController: ObservableObject {
     @Published var debugLogs: [String] = []
 
     let discovery = CastDiscovery()
+    let sharePlay: SharePlayCoordinator
     private let client = CastClient()
     private let proxy = LocalMediaProxy()
     private let keepAlive = BackgroundKeepAlive()
@@ -39,6 +42,13 @@ final class CastController: ObservableObject {
     private let extensionSetupKey = "SafariCast.extensionSetupComplete"
     private let subtitleStyleKey = "SafariCast.subtitleStyle"
     private let subtitleScaleKey = "SafariCast.subtitleScale"
+    private let allowLocalNetworkKey = "SafariCast.allowLocalNetworkStreams"
+    private enum PendingLocalAction {
+        case cast(CastPayload, Double?, Bool)
+        case watchLocal(CastPayload, Double?)
+        case sharePlay(CastPayload, Double?)
+    }
+    private var pendingBlockedLocalAction: PendingLocalAction?
     private var pendingAutoCastAfterConnect = false
     private var pendingStartTime: Double = 0
     private var pendingAutoResumed: Bool = false
@@ -49,12 +59,14 @@ final class CastController: ObservableObject {
     private var seekHoldTarget: Double?
     private var seekHoldUntil: Date = .distantPast
     private var pendingSeekAfterReconnect: Double?
+    private var pendingStopAfterReconnect: Bool = false
     private var lastKnownPlaybackTime: Double = 0
     private var lastProgressPersistAt: Date = .distantPast
     private var autoRecoveryCount: Int = 0
     private var lastPlayHealthyAt: Date = .distantPast
 
     init() {
+        self.sharePlay = SharePlayCoordinator(proxy: proxy)
         loadHistory()
         loadSavedProgress()
         if let rawStyle = UserDefaults.standard.string(forKey: subtitleStyleKey),
@@ -72,8 +84,51 @@ final class CastController: ObservableObject {
         if isExtensionSetupComplete {
             UserDefaults.standard.set(true, forKey: extensionSetupKey)
         }
+        allowLocalNetworkStreams = UserDefaults.standard.bool(forKey: allowLocalNetworkKey)
+        proxy.allowLocalNetworkStreams = allowLocalNetworkStreams
         wireCallbacks()
         discovery.start()
+    }
+
+    func setAllowLocalNetworkStreams(_ enabled: Bool) {
+        allowLocalNetworkStreams = enabled
+        proxy.allowLocalNetworkStreams = enabled
+        UserDefaults.standard.set(enabled, forKey: allowLocalNetworkKey)
+        if enabled {
+            blockedLocalNetworkHost = nil
+        }
+    }
+
+    func enableLocalNetworkAndRetry() {
+        setAllowLocalNetworkStreams(true)
+        guard let action = pendingBlockedLocalAction else { return }
+        pendingBlockedLocalAction = nil
+        switch action {
+        case .cast(let payload, let startTime, let honorDevice):
+            startCasting(payload: payload, startTime: startTime, honorPayloadDevice: honorDevice)
+        case .watchLocal(let payload, let startTime):
+            watchLocally(payload: payload, startTime: startTime)
+        case .sharePlay(let payload, let startTime):
+            startSharePlay(payload: payload, startTime: startTime)
+        }
+    }
+
+    func dismissLocalNetworkPrompt() {
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
+    }
+
+    private func privateLANHostIfBlocked(in payload: CastPayload) -> String? {
+        guard !allowLocalNetworkStreams else { return nil }
+        let candidates: [String?] = [payload.url, payload.referer, payload.audioPlaylistURL]
+            + (payload.subtitles?.map { $0.url } ?? [])
+            + (payload.audioTracks?.map { $0.url } ?? [])
+        for raw in candidates {
+            if LocalMediaProxy.isPrivateLANURL(raw), let host = raw.flatMap({ URL(string: $0)?.host }) {
+                return host
+            }
+        }
+        return nil
     }
 
     func markExtensionSetupComplete() {
@@ -106,6 +161,32 @@ final class CastController: ObservableObject {
             Task { @MainActor in self?.appendLog(msg) }
         }
 
+        proxy.onUpstreamAuthFailure = { [weak self] sid, statusCode in
+            Task { @MainActor in
+                self?.sharePlay.handleProxyAuthFailure(sessionId: sid, statusCode: statusCode)
+            }
+        }
+
+        sharePlay.onLog = { [weak self] msg in
+            Task { @MainActor in self?.appendLog(msg) }
+        }
+
+        sharePlay.onWillStartLocalPlayback = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.keepAlive.stop()
+                if self.isConnected && self.mediaStatus.playerState == .playing {
+                    self.pause()
+                }
+            }
+        }
+
+        sharePlay.onSaveProgress = { [weak self] payload, pos, dur in
+            Task { @MainActor in
+                self?.recordProgress(for: payload, position: pos, duration: dur, forcePersist: true)
+            }
+        }
+
         client.onLog = { [weak self] msg in
             Task { @MainActor in self?.appendLog(msg) }
         }
@@ -125,7 +206,10 @@ final class CastController: ObservableObject {
                         self.errorMessage = "Cast connection error: \(error)"
                     }
                 }
-                if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
+                if connected && self.pendingStopAfterReconnect {
+                    self.pendingStopAfterReconnect = false
+                    self.client.stop()
+                } else if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
                     self.pendingAutoCastAfterConnect = false
                     let startAt = self.pendingStartTime
                     let wasResumed = self.pendingAutoResumed
@@ -280,11 +364,59 @@ final class CastController: ObservableObject {
 
         markExtensionSetupComplete()
         appendLog("[App] Deep link received (inlineV=\(payload.inlineManifest?.count ?? 0)B, inlineA=\(payload.inlineAudioManifest?.count ?? 0)B, subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
-        startCasting(payload: payload)
+
+        // If a SharePlay session is already active, handle refresh or live episode switch!
+        if sharePlay.isSharePlayActive {
+            currentPayload = payload
+            saveToHistory(payload)
+            if sharePlay.needsSafariRefresh {
+                sharePlay.handleIncomingRefreshPayload(payload)
+            } else {
+                sharePlay.startSharePlay(payload: payload)
+            }
+            return
+        }
+
+        // If the user picked "SharePlay" in Safari, open straight into the SharePlay player!
+        if payload.wantsLocalPlayback {
+            startSharePlay(payload: payload)
+            return
+        }
+
+        startCasting(payload: payload, honorPayloadDevice: true)
     }
 
-    func selectDevice(_ device: CastDevice) {
+    func watchLocally(payload: CastPayload, startTime: Double? = nil) {
+        if let blockedHost = privateLANHostIfBlocked(in: payload) {
+            blockedLocalNetworkHost = blockedHost
+            pendingBlockedLocalAction = .watchLocal(payload, startTime)
+            return
+        }
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
+        currentPayload = payload
+        saveToHistory(payload)
+        let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
+        sharePlay.watchLocally(payload: payload, startTime: resumeStart)
+    }
+
+    func startSharePlay(payload: CastPayload, startTime: Double? = nil) {
+        if let blockedHost = privateLANHostIfBlocked(in: payload) {
+            blockedLocalNetworkHost = blockedHost
+            pendingBlockedLocalAction = .sharePlay(payload, startTime)
+            return
+        }
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
+        currentPayload = payload
+        saveToHistory(payload)
+        let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
+        sharePlay.startSharePlay(payload: payload, startTime: resumeStart)
+    }
+
+    func selectDevice(_ device: CastDevice, stopPreviousApp: Bool = false) {
         let switchingDevice = (selectedDevice?.id != device.id)
+        let savedTime = max(mediaStatus.currentTime, lastKnownPlaybackTime)
         UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
         selectedDevice = device
         isConnected = false
@@ -294,11 +426,47 @@ final class CastController: ObservableObject {
         statusBanner = "Connecting to \(device.name)..."
         if switchingDevice && currentPayload != nil {
             pendingAutoCastAfterConnect = true
-            pendingStartTime = max(mediaStatus.currentTime, lastKnownPlaybackTime)
+            pendingStartTime = savedTime
             pendingAutoResumed = false
+            pendingStopAfterReconnect = false
             hasRetriedWithProxy = false
         }
-        client.connect(to: device)
+        client.connect(to: device, stopPreviousApp: switchingDevice && stopPreviousApp)
+    }
+
+    /// Switches playback cleanly to a specific Chromecast (stopping the previous TV if switching TVs).
+    func switchToDevice(_ device: CastDevice, payload: CastPayload, startTime: Double? = nil) {
+        let wasLocal = sharePlay.isLocalModeActive
+        if wasLocal {
+            sharePlay.exitLocalMode()
+        }
+        let targetStart = max(0, startTime ?? max(mediaStatus.currentTime, lastKnownPlaybackTime))
+        currentPayload = payload
+        useLocalProxy = payload.shouldUseProxyByDefault
+        hasRetriedWithProxy = false
+        pendingStopAfterReconnect = false
+        lastKnownPlaybackTime = targetStart
+        errorMessage = nil
+        saveToHistory(payload)
+
+        if selectedDevice?.id == device.id && isConnected {
+            pendingAutoCastAfterConnect = false
+            pendingStartTime = 0
+            pendingAutoResumed = false
+            castCurrentPayload(payload, startTime: targetStart, isAutoResume: false)
+        } else {
+            let switchingTV = (selectedDevice?.id != device.id)
+            UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
+            selectedDevice = device
+            isConnected = false
+            mediaStatus = CastMediaStatus()
+            statusBannerIsSuccess = false
+            statusBanner = "Connecting to \(device.name)..."
+            pendingAutoCastAfterConnect = true
+            pendingStartTime = targetStart
+            pendingAutoResumed = false
+            client.connect(to: device, stopPreviousApp: switchingTV && !wasLocal)
+        }
     }
 
     func retryCurrentCast() {
@@ -333,7 +501,17 @@ final class CastController: ObservableObject {
         }
     }
 
-    func startCasting(payload: CastPayload, startTime: Double? = nil) {
+    func startCasting(payload: CastPayload, startTime: Double? = nil, honorPayloadDevice: Bool = false) {
+        if let blockedHost = privateLANHostIfBlocked(in: payload) {
+            blockedLocalNetworkHost = blockedHost
+            pendingBlockedLocalAction = .cast(payload, startTime, honorPayloadDevice)
+            return
+        }
+        blockedLocalNetworkHost = nil
+        pendingBlockedLocalAction = nil
+        if sharePlay.isLocalModeActive {
+            sharePlay.exitLocalMode()
+        }
         // Persist the outgoing video's progress before switching to another item
         if let prev = currentPayload,
            Self.progressKey(for: prev) != Self.progressKey(for: payload),
@@ -358,6 +536,7 @@ final class CastController: ObservableObject {
         currentPayload = payload
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
+        pendingStopAfterReconnect = false
         lastKnownPlaybackTime = effectiveStart
         pendingStartTime = effectiveStart
         pendingAutoResumed = autoResumed
@@ -366,8 +545,9 @@ final class CastController: ObservableObject {
         errorMessage = nil
         saveToHistory(payload)
 
-        // Honor a specific TV chosen inside the Safari extension popup
-        if let reqId = payload.deviceId, !reqId.isEmpty {
+        // Only honor payload.deviceId on a fresh Safari deep link — never let a stale saved deviceId
+        // hijack the user back to an old TV when switching TVs or playing from Recent!
+        if honorPayloadDevice, let reqId = payload.deviceId, !reqId.isEmpty {
             UserDefaults.standard.set(reqId, forKey: lastDeviceKey)
             if let match = discovery.devices.first(where: { $0.id == reqId })
                 ?? discovery.devices.first(where: {
@@ -378,7 +558,7 @@ final class CastController: ObservableObject {
                 pendingRequestedDeviceName = nil
                 if selectedDevice?.id != match.id {
                     pendingAutoCastAfterConnect = true
-                    selectDevice(match)
+                    selectDevice(match, stopPreviousApp: true)
                     return
                 }
             } else {
@@ -422,6 +602,7 @@ final class CastController: ObservableObject {
     private func castCurrentPayload(_ payload: CastPayload, startTime: Double = 0, isAutoResume: Bool = false) {
         let finalURL: String
         var resolvedSubs: [(id: Int, url: String, label: String, language: String)] = []
+        let isAudioOnlyReceiver = (selectedDevice?.supportsVideo == false)
 
         if useLocalProxy {
             guard proxy.startIfNeeded() else {
@@ -443,7 +624,18 @@ final class CastController: ObservableObject {
                 audioPlaylistURL: payload.audioPlaylistURL,
                 audioTracks: proxyAudioTracks
             )
-            if let inline = payload.inlineManifest, !inline.isEmpty,
+            let hasInlineAudio = (payload.inlineAudioManifest?.isEmpty == false) ||
+                proxyAudioTracks.contains(where: { $0.inlineManifest?.isEmpty == false })
+
+            if isAudioOnlyReceiver && hasInlineAudio,
+               let audioOnlyURL = proxy.inlineAudioPlaylistURL(sessionId: sid) {
+                finalURL = audioOnlyURL
+                appendLog("[Cast] Audio-only receiver (\(selectedDevice?.model ?? "Speaker")) — serving audio-only HLS")
+            } else if isAudioOnlyReceiver, let extAudio = payload.audioPlaylistURL, !extAudio.isEmpty,
+                      let proxiedAudio = proxy.proxiedURL(for: extAudio, sessionId: sid, forceExtension: "m3u8") {
+                finalURL = proxiedAudio
+                appendLog("[Cast] Audio-only receiver (\(selectedDevice?.model ?? "Speaker")) — serving external audio HLS")
+            } else if let inline = payload.inlineManifest, !inline.isEmpty,
                let inlineURL = proxy.inlinePlaylistURL(sessionId: sid) {
                 finalURL = inlineURL
             } else {
@@ -455,7 +647,7 @@ final class CastController: ObservableObject {
                 finalURL = proxied
             }
 
-            if let subs = payload.subtitles {
+            if !isAudioOnlyReceiver, let subs = payload.subtitles {
                 for (i, sub) in subs.enumerated() {
                     if let pSub = proxy.proxiedURL(for: sub.url, sessionId: sid, forceExtension: "vtt") {
                         resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: pSub, label: sub.label, language: sub.language ?? "en"))
@@ -464,10 +656,15 @@ final class CastController: ObservableObject {
             }
         } else {
             finalURL = payload.url
-            if let subs = payload.subtitles, !subs.isEmpty {
+            if !isAudioOnlyReceiver, let subs = payload.subtitles, !subs.isEmpty {
                 // Always proxy subtitles for CORS + .srt/.ass -> .vtt conversion when LAN proxy is available
                 if proxy.startIfNeeded() {
-                    let sid = proxy.registerSession(referer: payload.referer, userAgent: payload.userAgent, cookies: payload.cookies)
+                    let sid = proxy.registerSession(
+                        referer: payload.referer,
+                        userAgent: payload.userAgent,
+                        cookies: payload.cookies,
+                        inlineBaseURL: payload.url
+                    )
                     for (i, sub) in subs.enumerated() {
                         let subURL = proxy.proxiedURL(for: sub.url, sessionId: sid, kind: "vtt") ?? sub.url
                         resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: subURL, label: sub.label, language: sub.language ?? "en"))
@@ -628,12 +825,21 @@ final class CastController: ObservableObject {
             let dur = mediaStatus.duration > 0 ? mediaStatus.duration : (payload.duration ?? 0)
             recordProgress(for: payload, position: pos, duration: dur, forcePersist: true)
         }
-        client.stop()
+        pendingAutoCastAfterConnect = false
+        pendingSeekAfterReconnect = nil
+        autoRecoveryCount = 2 // Prevent idle-error auto-recovery from restarting after an explicit stop
         keepAlive.stop()
         mediaStatus.playerState = .idle
         statusBannerIsSuccess = false
         showRestartInBanner = false
         statusBanner = "Playback stopped."
+        if !isConnected, selectedDevice != nil {
+            pendingStopAfterReconnect = true
+            reconnectIfNeeded()
+        } else {
+            pendingStopAfterReconnect = false
+            client.stop()
+        }
     }
 
     func reconnectIfNeeded() {
@@ -753,6 +959,25 @@ final class CastController: ObservableObject {
         history.removeAll { Self.historyDedupKey(for: $0.payload) == key }
         history.insert(CastHistoryItem(payload: payload, timestamp: Date()), at: 0)
         if history.count > 12 { history = Array(history.prefix(12)) }
+        persistHistory()
+    }
+
+    func removeHistoryItem(_ item: CastHistoryItem) {
+        let key = Self.historyDedupKey(for: item.payload)
+        history.removeAll { Self.historyDedupKey(for: $0.payload) == key }
+        clearSavedProgress(for: item.payload)
+        persistHistory()
+    }
+
+    func clearAllHistory() {
+        for item in history {
+            clearSavedProgress(for: item.payload)
+        }
+        history.removeAll()
+        persistHistory()
+    }
+
+    private func persistHistory() {
         if let data = try? JSONEncoder().encode(history) {
             UserDefaults.standard.set(data, forKey: historyKey)
         }

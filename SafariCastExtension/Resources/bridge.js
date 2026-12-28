@@ -179,6 +179,7 @@
           url: detail.url,
           label: detail.label || "Audio",
           language: detail.language || "",
+          isDefault: !!detail.isDefault,
           frameUrl: location.href
         }
       }).catch(() => {});
@@ -293,7 +294,10 @@
     const artwork = getBestArtworkURL() || s.artworkUrl || "";
     const dev = overlayState.device;
     const subs = Array.isArray(overlayState.subtitles) ? overlayState.subtitles.slice(0, 12) : [];
-    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subs.length}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}`;
+    const audioInlineBytes = Array.isArray(s.audioTracks)
+      ? s.audioTracks.reduce((sum, t) => sum + ((t && t.inlineManifest) ? t.inlineManifest.length : 0), 0)
+      : 0;
+    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subs.length}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioInlineBytes}`;
     if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
     try {
       const payload = {
@@ -496,7 +500,8 @@
 
   function updateOverlayPosition() {
     if (!isTopFrame) return;
-    if (overlayDismissedForPage || !overlayState.topStream) {
+    const inFullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    if (document.hidden || inFullscreen || overlayDismissedForPage || !overlayState.topStream) {
       if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
       return;
     }
@@ -508,10 +513,15 @@
     ensureOverlayMounted();
     if (!overlayBtnEl) return;
 
+    const isLocalMode = overlayState.device && overlayState.device.id === "__local__";
     const devName = overlayState.device && overlayState.device.name ? overlayState.device.name : "";
     const shortDev = devName.length > 14 ? `${devName.slice(0, 13)}…` : devName;
     if (overlayLabelEl) {
-      overlayLabelEl.textContent = (rect.width >= 380 && shortDev) ? `Cast · ${shortDev}` : "Cast";
+      if (isLocalMode) {
+        overlayLabelEl.textContent = "SharePlay";
+      } else {
+        overlayLabelEl.textContent = (rect.width >= 380 && shortDev) ? `Cast · ${shortDev}` : "Cast";
+      }
     }
 
     const wasVisible = overlayBtnEl.classList.contains("visible");
@@ -529,11 +539,13 @@
   if (isTopFrame) {
     window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
     window.addEventListener("resize", updateOverlayPosition, { passive: true });
+    document.addEventListener("fullscreenchange", updateOverlayPosition);
+    document.addEventListener("webkitfullscreenchange", updateOverlayPosition);
     setInterval(() => {
-      if (!overlayDismissedForPage && overlayState.topStream) {
+      if (!document.hidden && !overlayDismissedForPage && overlayState.topStream) {
         updateOverlayPosition();
       }
-    }, 900);
+    }, 3000);
     browser.runtime.sendMessage({ type: "GET_OVERLAY_STATE" }).then((st) => {
       if (st && st.type === "OVERLAY_STATE") {
         overlayState = { topStream: st.topStream || null, subtitles: st.subtitles || [], device: st.device || null };

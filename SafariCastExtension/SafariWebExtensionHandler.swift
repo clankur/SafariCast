@@ -6,6 +6,7 @@ private struct DiscoveredCastDevice {
     let id: String
     let name: String
     let model: String
+    let supportsVideo: Bool
 }
 
 /// Discovers Google Cast / Chromecast devices on Wi-Fi via Bonjour for the Safari popup TV picker.
@@ -39,7 +40,10 @@ private final class ExtensionDiscoveryManager {
             self.lock.lock()
             for (k, v) in found { self.cachedDevices[k] = v }
             let list = (found.isEmpty ? Array(self.cachedDevices.values) : Array(found.values))
-                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                .sorted {
+                    if $0.supportsVideo != $1.supportsVideo { return $0.supportsVideo && !$1.supportsVideo }
+                    return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                }
             self.lock.unlock()
             completion(list, lastError)
         }
@@ -73,7 +77,14 @@ private final class ExtensionDiscoveryManager {
                 let id = txt["id"] ?? serviceName
                 let name = txt["fn"] ?? serviceName
                 let model = txt["md"] ?? "Google Cast"
-                found[id] = DiscoveredCastDevice(id: id, name: name, model: model)
+                let supportsVideo: Bool
+                if let caStr = txt["ca"], let ca = Int(caStr) {
+                    supportsVideo = (ca & 0x01) != 0
+                } else {
+                    let lower = model.lowercased()
+                    supportsVideo = !(lower.contains("mini") || lower.contains("audio") || lower.contains("speaker"))
+                }
+                found[id] = DiscoveredCastDevice(id: id, name: name, model: model, supportsVideo: supportsVideo)
             }
         }
 

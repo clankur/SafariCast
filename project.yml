@@ -21,6 +21,10 @@ targets:
     sources:
       - path: SafariCast/Sources
       - path: SafariCast/Resources/Assets.xcassets
+    entitlements:
+      path: SafariCast/SafariCast.entitlements
+      properties:
+        com.apple.developer.group-session: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ankur.safaricast

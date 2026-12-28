@@ -10,6 +10,8 @@ let preparedHeroKey = "";
 
 const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
 const CACHED_DEVICES_KEY = "safaricast_cached_tvs";
+const LOCAL_DEVICE_ID = "__local__";
+const LOCAL_DEVICE_NAME = "SharePlay (This Device)";
 
 function formatDuration(sec) {
   if (!sec || !Number.isFinite(sec) || sec <= 0) return "";
@@ -82,7 +84,13 @@ function showToast(msg, durationMs = 2600) {
 function updateCastButtonLabel() {
   const btn = document.getElementById("heroCastBtn");
   if (!btn) return;
-  btn.textContent = selectedDeviceName ? `Cast to ${selectedDeviceName}` : "Cast to TV";
+  const isLocal = selectedDeviceId === LOCAL_DEVICE_ID;
+  btn.classList.toggle("local-mode", isLocal);
+  if (isLocal) {
+    btn.textContent = "Watch with SharePlay";
+  } else {
+    btn.textContent = selectedDeviceName ? `Cast to ${selectedDeviceName}` : "Cast to TV";
+  }
 }
 
 function renderDevicePicker(scanning = false) {
@@ -90,30 +98,38 @@ function renderDevicePicker(scanning = false) {
   const dot = document.getElementById("tvDot");
   select.innerHTML = "";
 
-  if (!discoveredDevices.length) {
-    dot.className = scanning ? "tv-dot scanning" : "tv-dot";
-    const opt = document.createElement("option");
-    opt.value = "";
-    opt.textContent = scanning ? "Searching for TVs…" : "No TVs found — tap ↻ to rescan";
-    select.appendChild(opt);
-    selectedDeviceId = "";
-    selectedDeviceName = "";
-    updateCastButtonLabel();
-    return;
-  }
+  const allTargets = [
+    ...discoveredDevices,
+    { id: LOCAL_DEVICE_ID, name: LOCAL_DEVICE_NAME, model: "" }
+  ];
 
-  dot.className = "tv-dot ready";
-
-  const hasMatch = discoveredDevices.some((d) => d.id === selectedDeviceId);
+  const hasMatch = allTargets.some((d) => d.id === selectedDeviceId);
   if (!hasMatch) {
-    selectedDeviceId = discoveredDevices[0].id;
-    selectedDeviceName = discoveredDevices[0].name;
+    if (discoveredDevices.length > 0) {
+      selectedDeviceId = discoveredDevices[0].id;
+      selectedDeviceName = discoveredDevices[0].name;
+    } else if (!scanning) {
+      selectedDeviceId = LOCAL_DEVICE_ID;
+      selectedDeviceName = LOCAL_DEVICE_NAME;
+    }
   } else {
-    const found = discoveredDevices.find((d) => d.id === selectedDeviceId);
+    const found = allTargets.find((d) => d.id === selectedDeviceId);
     if (found) selectedDeviceName = found.name;
   }
 
-  for (const d of discoveredDevices) {
+  dot.className = scanning && !discoveredDevices.length && selectedDeviceId !== LOCAL_DEVICE_ID
+    ? "tv-dot scanning"
+    : "tv-dot ready";
+
+  if (!discoveredDevices.length && scanning && selectedDeviceId !== LOCAL_DEVICE_ID) {
+    const scanningOpt = document.createElement("option");
+    scanningOpt.value = "";
+    scanningOpt.textContent = "Searching for TVs…";
+    scanningOpt.selected = true;
+    select.appendChild(scanningOpt);
+  }
+
+  for (const d of allTargets) {
     const opt = document.createElement("option");
     opt.value = d.id;
     opt.textContent = d.model ? `${d.name} (${d.model})` : d.name;
@@ -180,7 +196,10 @@ async function buildDeepLink(stream) {
 }
 
 function deepLinkCacheKey(stream) {
-  return `${stream.url}|${stream.title}|${selectedDeviceId}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}`;
+  const audioInlineBytes = Array.isArray(stream.audioTracks)
+    ? stream.audioTracks.reduce((sum, t) => sum + ((t && t.inlineManifest) ? t.inlineManifest.length : 0), 0)
+    : 0;
+  return `${stream.url}|${stream.title}|${selectedDeviceId}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}|${audioInlineBytes}`;
 }
 
 async function prebuildHeroDeepLink() {
@@ -401,7 +420,9 @@ async function triggerRescan() {
 
 document.getElementById("tvSelect").addEventListener("change", async (e) => {
   const id = e.target.value;
-  const match = discoveredDevices.find((d) => d.id === id);
+  const match = id === LOCAL_DEVICE_ID
+    ? { id: LOCAL_DEVICE_ID, name: LOCAL_DEVICE_NAME }
+    : discoveredDevices.find((d) => d.id === id);
   if (match) {
     selectedDeviceId = match.id;
     selectedDeviceName = match.name;

@@ -91,6 +91,8 @@ struct CastAudioTrack: Identifiable, Hashable {
 }
 
 struct CastPayload: Codable, Hashable {
+    static let localDeviceId = "__local__"
+
     let url: String
     let title: String?
     let artworkURL: String?
@@ -108,6 +110,33 @@ struct CastPayload: Codable, Hashable {
     let inlineAudioManifest: String?
     let audioBaseURL: String?
     let audioPlaylistURL: String?
+
+    var wantsLocalPlayback: Bool {
+        deviceId == Self.localDeviceId
+    }
+
+    /// Strips sensitive browser cookies before sharing a stream payload with other FaceTime participants.
+    func strippedForSharePlay() -> CastPayload {
+        CastPayload(
+            url: url,
+            title: title,
+            artworkURL: artworkURL,
+            contentType: contentType,
+            referer: referer,
+            userAgent: userAgent,
+            cookies: nil,
+            subtitles: subtitles,
+            audioTracks: audioTracks,
+            duration: duration,
+            resolution: resolution,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            inlineManifest: inlineManifest,
+            inlineAudioManifest: inlineAudioManifest,
+            audioBaseURL: audioBaseURL,
+            audioPlaylistURL: audioPlaylistURL
+        )
+    }
 
     var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
@@ -187,13 +216,22 @@ struct CastDevice: Identifiable, Hashable {
     let name: String
     let model: String
     let endpoint: NWEndpoint
+    let supportsVideo: Bool
+
+    init(id: String, name: String, model: String, endpoint: NWEndpoint, supportsVideo: Bool = true) {
+        self.id = id
+        self.name = name
+        self.model = model
+        self.endpoint = endpoint
+        self.supportsVideo = supportsVideo
+    }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
 
     static func == (lhs: CastDevice, rhs: CastDevice) -> Bool {
-        lhs.id == rhs.id && lhs.name == rhs.name && lhs.model == rhs.model
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.model == rhs.model && lhs.supportsVideo == rhs.supportsVideo
     }
 }
 
