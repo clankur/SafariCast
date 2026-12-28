@@ -500,7 +500,8 @@
 
   function updateOverlayPosition() {
     if (!isTopFrame) return;
-    if (overlayDismissedForPage || !overlayState.topStream) {
+    const inFullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    if (document.hidden || inFullscreen || overlayDismissedForPage || !overlayState.topStream) {
       if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
       return;
     }
@@ -538,11 +539,13 @@
   if (isTopFrame) {
     window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
     window.addEventListener("resize", updateOverlayPosition, { passive: true });
+    document.addEventListener("fullscreenchange", updateOverlayPosition);
+    document.addEventListener("webkitfullscreenchange", updateOverlayPosition);
     setInterval(() => {
-      if (!overlayDismissedForPage && overlayState.topStream) {
+      if (!document.hidden && !overlayDismissedForPage && overlayState.topStream) {
         updateOverlayPosition();
       }
-    }, 900);
+    }, 3000);
     browser.runtime.sendMessage({ type: "GET_OVERLAY_STATE" }).then((st) => {
       if (st && st.type === "OVERLAY_STATE") {
         overlayState = { topStream: st.topStream || null, subtitles: st.subtitles || [], device: st.device || null };

@@ -747,14 +747,24 @@ function buildOverlayPayload(tabId, cfg) {
   };
 }
 
-function scheduleOverlayPush(tabId) {
+function scheduleOverlayPush(tabId, force = false) {
   if (tabId == null) return;
   const prev = overlayPushTimers.get(tabId);
   if (prev) clearTimeout(prev);
   const t = setTimeout(async () => {
     overlayPushTimers.delete(tabId);
+    const bucket = tabState.get(tabId);
     const cfg = await getOverlayConfig();
     const payload = buildOverlayPayload(tabId, cfg);
+    if (bucket) {
+      const top = payload.topStream;
+      const audioBytes = top && Array.isArray(top.audioTracks)
+        ? top.audioTracks.reduce((sum, tr) => sum + ((tr && tr.inlineManifest) ? tr.inlineManifest.length : 0), 0)
+        : 0;
+      const sig = `${top ? top.url : ""}|${top ? (top.inlineManifest || "").length : 0}|${top ? (top.inlineAudioManifest || "").length : 0}|${audioBytes}|${payload.subtitles.length}|${cfg.device ? cfg.device.id : ""}`;
+      if (!force && sig === bucket.lastOverlaySig) return;
+      bucket.lastOverlaySig = sig;
+    }
     browser.tabs.sendMessage(tabId, payload).catch(() => {});
   }, 250);
   overlayPushTimers.set(tabId, t);
@@ -837,7 +847,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
   if (msg.type === "TV_SELECTION_CHANGED") {
     const tid = msg.tabId ?? sender?.tab?.id;
-    if (tid != null) scheduleOverlayPush(tid);
+    if (tid != null) scheduleOverlayPush(tid, true);
     return;
   }
 
