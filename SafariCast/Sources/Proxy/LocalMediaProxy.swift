@@ -1,6 +1,8 @@
+import CryptoKit
 import Foundation
 import Network
 import Darwin
+import Security
 
 /// Lightweight local HTTP/1.1 reverse proxy on the device's Wi-Fi LAN IP.
 /// - Rewrites HLS (.m3u8) master & media playlists (even when child playlists or segments use disguised extensions like .jpg/.html or no extension)
@@ -17,10 +19,13 @@ final class LocalMediaProxy {
     }
 
     struct SessionConfig {
+        let hmacKey: SymmetricKey
         let referer: String?
         let origin: String?
         let userAgent: String?
         let cookies: String?
+        let cookieDomain: String?
+        let allowedPrivateHost: String?
         let inlineManifest: String?
         let inlineBaseURL: URL?
         let inlineAudioManifest: String?
@@ -38,6 +43,9 @@ final class LocalMediaProxy {
     private let stateLock = NSLock()
     private var listener: NWListener?
     private var sessions: [String: SessionConfig] = [:]
+    private var sessionOrder: [String] = []
+    private let maxActiveSessions = 4
+    private let maxSubtitleBytes = 24 * 1024 * 1024
 
     // Shared HTTP/2 + Keep-Alive URLSession pool (eliminates per-segment TCP/TLS handshakes!)
     private let relayRouter = PooledRelayRouter()
@@ -206,9 +214,12 @@ final class LocalMediaProxy {
         subtitles: [(label: String, language: String, url: String)] = [],
         useLoopback: Bool = false
     ) -> String {
-        let sid = UUID().uuidString.prefix(8).lowercased()
+        let sid = Self.randomSessionToken()
+        let hmacKey = SymmetricKey(size: .bits256)
         var origin: String?
+        var cookieDomain: String?
         if let ref = referer, let u = URL(string: ref), let scheme = u.scheme, let host = u.host {
+            cookieDomain = host.lowercased()
             if let port = u.port {
                 origin = "\(scheme)://\(host):\(port)"
             } else {
@@ -217,12 +228,23 @@ final class LocalMediaProxy {
         }
         let baseURL = inlineBaseURL.flatMap { URL(string: $0) }
         let audioBase = inlineAudioBaseURL.flatMap { URL(string: $0) } ?? baseURL
+        // Only allow private LAN upstream fetches if the user explicitly cast from a local LAN media server (e.g. NAS/Plex)
+        let allowedPrivateHost: String?
+        if let host = baseURL?.host?.lowercased(), Self.classifyHost(host) == .privateLAN {
+            allowedPrivateHost = host
+        } else {
+            allowedPrivateHost = nil
+        }
+
         stateLock.lock()
         sessions[sid] = SessionConfig(
+            hmacKey: hmacKey,
             referer: referer,
             origin: origin,
             userAgent: userAgent,
             cookies: cookies,
+            cookieDomain: cookieDomain,
+            allowedPrivateHost: allowedPrivateHost,
             inlineManifest: inlineManifest,
             inlineBaseURL: baseURL,
             inlineAudioManifest: inlineAudioManifest,
@@ -232,6 +254,12 @@ final class LocalMediaProxy {
             subtitles: subtitles,
             useLoopback: useLoopback
         )
+        sessionOrder.removeAll { $0 == sid }
+        sessionOrder.append(sid)
+        while sessionOrder.count > maxActiveSessions {
+            let expired = sessionOrder.removeFirst()
+            sessions.removeValue(forKey: expired)
+        }
         stateLock.unlock()
         clearSegmentCache()
         return sid
@@ -280,7 +308,8 @@ final class LocalMediaProxy {
         if payload.isHLS {
             if !proxySubs.isEmpty {
                 let encoded = Self.base64URLEncode(Data(payload.url.utf8))
-                if let u = URL(string: "\(base)/local_master.m3u8?s=\(sid)&u=\(encoded)") {
+                if let sig = signature(forSession: sid, parts: ["local_master", sid, payload.url]),
+                   let u = URL(string: "\(base)/local_master.m3u8?s=\(sid)&u=\(encoded)&sig=\(sig)") {
                     return (u, sid)
                 }
             }
@@ -299,7 +328,8 @@ final class LocalMediaProxy {
 
     /// `kind`: "m3u8" | "seg_ts" | "seg_fmp4" | "key" | "map" | "vtt" | "media"
     func proxiedURL(for upstreamURL: String, sessionId: String, kind: String = "media") -> String? {
-        guard let base = sessionBaseURLString(for: sessionId) else { return nil }
+        guard let base = sessionBaseURLString(for: sessionId),
+              let sig = signature(forSession: sessionId, parts: [sessionId, kind, upstreamURL]) else { return nil }
         let encoded = Self.base64URLEncode(Data(upstreamURL.utf8))
         let path: String
         switch kind {
@@ -316,7 +346,7 @@ final class LocalMediaProxy {
             else if lower.contains(".mp4") { path = "/video.mp4" }
             else { path = "/media" }
         }
-        return "\(base)\(path)?s=\(sessionId)&k=\(kind)&u=\(encoded)"
+        return "\(base)\(path)?s=\(sessionId)&k=\(kind)&u=\(encoded)&sig=\(sig)"
     }
 
     // Backwards-compatible helper
@@ -404,14 +434,26 @@ final class LocalMediaProxy {
             return
         }
 
+        stateLock.lock()
+        let activeSession = sessions[sid]
+        stateLock.unlock()
+
+        guard let session = activeSession else {
+            sendSimple(conn: conn, status: "403 Forbidden", body: "Invalid or expired proxy session")
+            return
+        }
+
+        // Loopback sessions (on-device AVPlayer / SharePlay) must never accept connections from LAN peers
+        if session.useLoopback && !Self.isLoopbackEndpoint(conn.endpoint) {
+            log("Blocked non-loopback peer accessing local playback session")
+            sendSimple(conn: conn, status: "403 Forbidden", body: "Loopback only")
+            return
+        }
+
         // Serve client-side decrypted inline M3U8 playlists and AVPlayer subtitle/master wrappers
         let lowerPath = comps.path.lowercased()
         if lowerPath == "/sub_playlist.m3u8" {
-            stateLock.lock()
-            let session = sessions[sid]
-            stateLock.unlock()
-            guard let session,
-                  let idx = qItems.first(where: { $0.name == "i" })?.value.flatMap(Int.init),
+            guard let idx = qItems.first(where: { $0.name == "i" })?.value.flatMap(Int.init),
                   idx >= 0, idx < session.subtitles.count,
                   let vttURL = proxiedURL(for: session.subtitles[idx].url, sessionId: sid, kind: "vtt") else {
                 sendSimple(conn: conn, status: "404 Not Found", body: "Subtitle playlist not found")
@@ -444,16 +486,14 @@ final class LocalMediaProxy {
         }
 
         if lowerPath == "/local_master.m3u8" {
-            stateLock.lock()
-            let session = sessions[sid]
-            stateLock.unlock()
-            guard let session,
-                  let proxyBase = sessionBaseURLString(for: sid),
+            let sig = qItems.first(where: { $0.name == "sig" })?.value
+            guard let proxyBase = sessionBaseURLString(for: sid),
                   let uEncoded = qItems.first(where: { $0.name == "u" })?.value,
                   let uData = Self.base64URLDecode(uEncoded),
                   let uString = String(data: uData, encoding: .utf8),
+                  Self.verifySignature(sig, key: session.hmacKey, parts: ["local_master", sid, uString]),
                   let videoURI = proxiedURL(for: uString, sessionId: sid, kind: "m3u8") else {
-                sendSimple(conn: conn, status: "404 Not Found", body: "Local master not found")
+                sendSimple(conn: conn, status: "403 Forbidden", body: "Invalid local master signature")
                 return
             }
             var lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
@@ -480,13 +520,6 @@ final class LocalMediaProxy {
         }
 
         if lowerPath == "/inline.m3u8" || lowerPath == "/inline_video.m3u8" || lowerPath == "/inline_audio.m3u8" {
-            stateLock.lock()
-            let session = sessions[sid]
-            stateLock.unlock()
-            guard let session else {
-                sendSimple(conn: conn, status: "404 Not Found", body: "Session not found")
-                return
-            }
             if method == "HEAD" {
                 let resp = [
                     "HTTP/1.1 200 OK",
@@ -626,6 +659,18 @@ final class LocalMediaProxy {
         }
 
         let kind = qItems.first(where: { $0.name == "k" })?.value ?? "media"
+        let sig = qItems.first(where: { $0.name == "sig" })?.value
+        guard Self.verifySignature(sig, key: session.hmacKey, parts: [sid, kind, uString]) else {
+            log("Blocked unsigned/tampered proxy URL request")
+            sendSimple(conn: conn, status: "403 Forbidden", body: "Invalid proxy signature")
+            return
+        }
+
+        guard Self.isAllowedUpstreamURL(upstreamURL, allowedPrivateHost: session.allowedPrivateHost) else {
+            log("Blocked disallowed upstream URL: \(upstreamURL.scheme ?? "nil")://\(upstreamURL.host ?? "nil")")
+            sendSimple(conn: conn, status: "403 Forbidden", body: "Disallowed upstream target")
+            return
+        }
         let pathLower = comps.path.lowercased()
         let urlLower = uString.lowercased()
         let isExplicitBinary = (kind == "seg_ts" || kind == "seg_fmp4" || kind == "key" || kind == "map")
@@ -712,14 +757,16 @@ final class LocalMediaProxy {
             : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         request.setValue(ua, forHTTPHeaderField: "User-Agent")
 
+        let allowCookies = Self.shouldSendCookies(to: url, cookieDomain: session?.cookieDomain)
+
         switch strategy {
         case .full:
             if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
             if let orig = session?.origin, !orig.isEmpty { request.setValue(orig, forHTTPHeaderField: "Origin") }
-            if let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
+            if allowCookies, let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
         case .noOrigin:
             if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
-            if let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
+            if allowCookies, let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
         case .refererOnly:
             if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
         case .bareUA:
@@ -947,6 +994,7 @@ final class LocalMediaProxy {
                 }
                 guard http.statusCode >= 200 && http.statusCode < 300,
                       let data,
+                      data.count <= self.maxSubtitleBytes,
                       let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
                     self.log("Subtitle failed: HTTP \(http.statusCode)")
                     self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle HTTP \(http.statusCode)")
@@ -954,14 +1002,22 @@ final class LocalMediaProxy {
                 }
 
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let vtt: String
-                if trimmed.hasPrefix("WEBVTT") {
-                    vtt = text
-                } else if trimmed.contains("[Events]") || trimmed.contains("Dialogue:") {
-                    vtt = Self.convertASSToVTT(text)
-                } else {
-                    vtt = Self.convertSRTToVTT(text)
+                let headLower = trimmed.prefix(256).lowercased()
+                if headLower.contains("<!doctype html") || headLower.hasPrefix("<html") || headLower.contains("<script") {
+                    self.log("Subtitle rejected: upstream returned HTML instead of captions")
+                    self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Invalid subtitle payload")
+                    return
                 }
+
+                let rawVTT: String
+                if trimmed.hasPrefix("WEBVTT") {
+                    rawVTT = text
+                } else if trimmed.contains("[Events]") || trimmed.contains("Dialogue:") {
+                    rawVTT = Self.convertASSToVTT(text)
+                } else {
+                    rawVTT = Self.convertSRTToVTT(text)
+                }
+                let vtt = Self.sanitizeVTT(rawVTT)
 
                 self.log("Served VTT subtitles (\(vtt.count)B)")
                 let bodyData = Data(vtt.utf8)
@@ -1285,6 +1341,181 @@ final class LocalMediaProxy {
         return "\(h):\(m):\(s).\(cs)"
     }
 
+    // MARK: - Security & URL Validation Helpers
+
+    enum HostClass {
+        case publicInternet
+        case privateLAN
+        case loopbackOrMeta
+    }
+
+    private static func randomSessionToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    private func signature(forSession sid: String, parts: [String]) -> String? {
+        stateLock.lock()
+        let key = sessions[sid]?.hmacKey
+        stateLock.unlock()
+        guard let key else { return nil }
+        return Self.computeSignature(key: key, parts: parts)
+    }
+
+    private static func computeSignature(key: SymmetricKey, parts: [String]) -> String {
+        let message = Data(parts.joined(separator: "\u{1F}").utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: message, using: key)
+        return base64URLEncode(Data(mac.prefix(16)))
+    }
+
+    private static func verifySignature(_ provided: String?, key: SymmetricKey, parts: [String]) -> Bool {
+        guard let provided, !provided.isEmpty else { return false }
+        let expected = computeSignature(key: key, parts: parts)
+        let a = Array(provided.utf8)
+        let b = Array(expected.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= a[i] ^ b[i] }
+        return diff == 0
+    }
+
+    static func classifyHost(_ rawHost: String) -> HostClass {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") { host.removeLast() }
+
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost") {
+            return .loopbackOrMeta
+        }
+
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 {
+            let ip = UInt32(bigEndian: addr4.s_addr)
+            return classifyIPv4(ip)
+        }
+
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+            // :: or ::1
+            let first15Zero = bytes.prefix(15).allSatisfy { $0 == 0 }
+            if first15Zero && (bytes[15] == 0 || bytes[15] == 1) {
+                return .loopbackOrMeta
+            }
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d
+            let isV4Mapped = bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+            if isV4Mapped {
+                let ip = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return classifyIPv4(ip)
+            }
+            // Link-local fe80::/10
+            if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 {
+                return .loopbackOrMeta
+            }
+            // Unique local fc00::/7
+            if (bytes[0] & 0xfe) == 0xfc {
+                return .privateLAN
+            }
+            return .publicInternet
+        }
+
+        if host.hasSuffix(".local") {
+            return .privateLAN
+        }
+        return .publicInternet
+    }
+
+    private static func classifyIPv4(_ ip: UInt32) -> HostClass {
+        let b0 = (ip >> 24) & 0xff
+        let b1 = (ip >> 16) & 0xff
+        if b0 == 127 || b0 == 0 || (b0 == 169 && b1 == 254) {
+            return .loopbackOrMeta
+        }
+        if b0 == 10 || (b0 == 172 && b1 >= 16 && b1 <= 31) || (b0 == 192 && b1 == 168) || (b0 == 100 && b1 >= 64 && b1 <= 127) {
+            return .privateLAN
+        }
+        return .publicInternet
+    }
+
+    static func isAllowedUpstreamURL(_ url: URL, allowedPrivateHost: String? = nil) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        switch classifyHost(host) {
+        case .publicInternet:
+            return true
+        case .privateLAN:
+            return allowedPrivateHost == host
+        case .loopbackOrMeta:
+            return false
+        }
+    }
+
+    private static func isLoopbackEndpoint(_ endpoint: NWEndpoint) -> Bool {
+        guard case .hostPort(let host, _) = endpoint else { return false }
+        switch host {
+        case .ipv4(let v4):
+            let raw = v4.rawValue
+            return raw.count == 4 && raw[0] == 127
+        case .ipv6(let v6):
+            let raw = v6.rawValue
+            guard raw.count == 16 else { return false }
+            let isV6Loopback = raw.prefix(15).allSatisfy { $0 == 0 } && raw[15] == 1
+            let isV4MappedLoopback = raw.prefix(10).allSatisfy { $0 == 0 } && raw[10] == 0xff && raw[11] == 0xff && raw[12] == 127
+            return isV6Loopback || isV4MappedLoopback
+        case .name(let name, _):
+            let lower = name.lowercased()
+            return lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+        @unknown default:
+            return false
+        }
+    }
+
+    private static func shouldSendCookies(to url: URL, cookieDomain: String?) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let targetHost = url.host?.lowercased(),
+              let refHost = cookieDomain?.lowercased(), !refHost.isEmpty else {
+            return false
+        }
+        if targetHost == refHost || targetHost.hasSuffix("." + refHost) || refHost.hasSuffix("." + targetHost) {
+            return true
+        }
+        let refParts = refHost.split(separator: ".")
+        let targetParts = targetHost.split(separator: ".")
+        guard refParts.count >= 2, targetParts.count >= 2 else { return false }
+        let commonSecondLevel: Set<String> = ["co", "com", "org", "net", "gov", "edu", "ac"]
+        let sld = String(refParts[refParts.count - 2])
+        let neededLabels = (commonSecondLevel.contains(sld) && refParts.count >= 3) ? 3 : 2
+        guard refParts.count >= neededLabels, targetParts.count >= neededLabels else { return false }
+        return refParts.suffix(neededLabels).joined(separator: ".") == targetParts.suffix(neededLabels).joined(separator: ".")
+    }
+
+    private static func sanitizeVTT(_ vtt: String) -> String {
+        var cleaned = vtt
+        let patterns = [
+            #"(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>"#,
+            #"(?is)<\s*iframe\b[^>]*>.*?<\s*/\s*iframe\s*>"#,
+            #"(?is)<\s*(script|iframe|object|embed)\b[^>]*>"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                cleaned = regex.stringByReplacingMatches(
+                    in: cleaned,
+                    options: [],
+                    range: NSRange(location: 0, length: (cleaned as NSString).length),
+                    withTemplate: ""
+                )
+            }
+        }
+        return cleaned
+    }
+
     static func base64URLEncode(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
@@ -1371,6 +1602,34 @@ private final class PooledRelayRouter: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         handler(for: dataTask.taskIdentifier)?.handleData(data, task: dataTask)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let origURL = task.originalRequest?.url
+        let origPrivateHost: String?
+        if let h = origURL?.host?.lowercased(), LocalMediaProxy.classifyHost(h) == .privateLAN {
+            origPrivateHost = h
+        } else {
+            origPrivateHost = nil
+        }
+        guard let targetURL = request.url, LocalMediaProxy.isAllowedUpstreamURL(targetURL, allowedPrivateHost: origPrivateHost) else {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        let downgraded = origURL?.scheme?.lowercased() == "https" && targetURL.scheme?.lowercased() != "https"
+        let changedHost = origURL?.host?.lowercased() != targetURL.host?.lowercased()
+        if downgraded || changedHost {
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(sanitized)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

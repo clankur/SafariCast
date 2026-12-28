@@ -115,6 +115,29 @@ struct CastPayload: Codable, Hashable {
         deviceId == Self.localDeviceId
     }
 
+    /// Strips sensitive browser cookies before sharing a stream payload with other FaceTime participants.
+    func strippedForSharePlay() -> CastPayload {
+        CastPayload(
+            url: url,
+            title: title,
+            artworkURL: artworkURL,
+            contentType: contentType,
+            referer: referer,
+            userAgent: userAgent,
+            cookies: nil,
+            subtitles: subtitles,
+            audioTracks: audioTracks,
+            duration: duration,
+            resolution: resolution,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            inlineManifest: inlineManifest,
+            inlineAudioManifest: inlineAudioManifest,
+            audioBaseURL: audioBaseURL,
+            audioPlaylistURL: audioPlaylistURL
+        )
+    }
+
     var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
             return t

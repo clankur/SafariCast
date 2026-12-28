@@ -323,7 +323,7 @@ final class SharePlayCoordinator: ObservableObject {
     private func broadcastPayload(streamId: String, payload: CastPayload) async {
         guard let journal, let messenger else { return }
         do {
-            let transfer = WatchTogetherPayloadTransfer(streamId: streamId, payload: payload)
+            let transfer = WatchTogetherPayloadTransfer(streamId: streamId, payload: payload.strippedForSharePlay())
             _ = try await journal.add(transfer)
             try await messenger.send(WatchTogetherControlMessage.streamChanged(streamId: streamId, title: payload.displayTitle))
             onLog?("[SharePlay] Published payload to GroupSessionJournal (\(payload.displayTitle))")

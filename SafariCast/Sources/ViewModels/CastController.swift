@@ -586,7 +586,12 @@ final class CastController: ObservableObject {
             if !isAudioOnlyReceiver, let subs = payload.subtitles, !subs.isEmpty {
                 // Always proxy subtitles for CORS + .srt/.ass -> .vtt conversion when LAN proxy is available
                 if proxy.startIfNeeded() {
-                    let sid = proxy.registerSession(referer: payload.referer, userAgent: payload.userAgent, cookies: payload.cookies)
+                    let sid = proxy.registerSession(
+                        referer: payload.referer,
+                        userAgent: payload.userAgent,
+                        cookies: payload.cookies,
+                        inlineBaseURL: payload.url
+                    )
                     for (i, sub) in subs.enumerated() {
                         let subURL = proxy.proxiedURL(for: sub.url, sessionId: sid, kind: "vtt") ?? sub.url
                         resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: subURL, label: sub.label, language: sub.language ?? "en"))
