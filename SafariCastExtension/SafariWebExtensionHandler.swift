@@ -110,7 +110,8 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         switch action {
         case "discover_devices":
             ExtensionDiscoveryManager.shared.discoverDevices(timeout: 1.0) { devices, errorMsg in
-                let serialized: [[String: String]] = devices.map {
+                let videoOnly = devices.filter { $0.supportsVideo }
+                let serialized: [[String: String]] = videoOnly.map {
                     ["id": $0.id, "name": $0.name, "model": $0.model]
                 }
                 var payload: [String: Any] = ["ok": true, "devices": serialized]
