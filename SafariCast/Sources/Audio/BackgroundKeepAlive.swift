@@ -13,6 +13,17 @@ final class BackgroundKeepAlive {
     private var cachedArtworkURL: String?
     private var cachedArtwork: MPMediaItemArtwork?
 
+    private struct PublishedNowPlaying {
+        let title: String
+        let subtitle: String
+        let duration: Double
+        let isPlaying: Bool
+        let hasArtwork: Bool
+        let baseTime: Double
+        let publishedAt: Date
+    }
+    private var lastPublished: PublishedNowPlaying?
+
     var onPlay: (() -> Void)?
     var onPause: (() -> Void)?
     var onTogglePlayPause: (() -> Void)?
@@ -38,7 +49,7 @@ final class BackgroundKeepAlive {
                 // Do NOT set .mixWithOthers — iOS disables Lock Screen & Control Center Now Playing controls when .mixWithOthers is active!
                 try session.setCategory(.playback, mode: .moviePlayback, options: [])
                 try session.setActive(true)
-                let wav = Self.makeSilentWAV(seconds: 2)
+                let wav = Self.makeSilentWAV(seconds: 30)
                 let player = try AVAudioPlayer(data: wav)
                 player.numberOfLoops = -1
                 // Non-zero gain on all-zero PCM samples stays 100% digitally silent while ensuring iOS treats the session as active Now Playing
@@ -58,7 +69,7 @@ final class BackgroundKeepAlive {
             audioPlayer?.play()
         }
         loadArtworkIfNeeded(urlString: artworkURL)
-        updateNowPlaying(title: title, subtitle: subtitle, duration: duration, currentTime: currentTime, isPlaying: isPlaying)
+        updateNowPlaying(title: title, subtitle: subtitle, duration: duration, currentTime: currentTime, isPlaying: isPlaying, force: true)
     }
 
     private func loadArtworkIfNeeded(urlString: String?) {
@@ -85,8 +96,35 @@ final class BackgroundKeepAlive {
         }.resume()
     }
 
-    func updateNowPlaying(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool) {
+    func updateNowPlaying(title: String, subtitle: String, duration: Double, currentTime: Double, isPlaying: Bool, force: Bool = false) {
         let clampedTime = duration > 0 ? min(duration, max(0, currentTime)) : max(0, currentTime)
+        let hasArtwork = (cachedArtwork != nil)
+        let now = Date()
+
+        // iOS extrapolates Lock Screen elapsed time automatically via PlaybackRate;
+        // skip redundant MPNowPlayingInfoCenter XPC writes unless metadata/state changed or time drifted >3s.
+        if !force, let prev = lastPublished,
+           prev.title == title,
+           prev.subtitle == subtitle,
+           abs(prev.duration - duration) < 1.0,
+           prev.isPlaying == isPlaying,
+           prev.hasArtwork == hasArtwork {
+            let expectedTime = prev.isPlaying ? prev.baseTime + now.timeIntervalSince(prev.publishedAt) : prev.baseTime
+            if abs(clampedTime - expectedTime) < 3.0 {
+                return
+            }
+        }
+
+        lastPublished = PublishedNowPlaying(
+            title: title,
+            subtitle: subtitle,
+            duration: duration,
+            isPlaying: isPlaying,
+            hasArtwork: hasArtwork,
+            baseTime: clampedTime,
+            publishedAt: now
+        )
+
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: subtitle,
@@ -111,6 +149,7 @@ final class BackgroundKeepAlive {
         audioPlayer?.stop()
         audioPlayer = nil
         isActive = false
+        lastPublished = nil
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = nil
         center.playbackState = .stopped
@@ -128,7 +167,7 @@ final class BackgroundKeepAlive {
                 try session.setCategory(.playback, mode: .moviePlayback, options: [])
                 try session.setActive(true)
                 if audioPlayer == nil {
-                    let wav = Self.makeSilentWAV(seconds: 2)
+                    let wav = Self.makeSilentWAV(seconds: 30)
                     let player = try AVAudioPlayer(data: wav)
                     player.numberOfLoops = -1
                     player.volume = 0.01
