@@ -76,13 +76,13 @@ final class LocalMediaProxy {
         return URLSession(configuration: config, delegate: relayRouter, delegateQueue: nil)
     }()
 
-    // Bounded in-memory LRU cache & 5-segment lookahead prefetcher for HLS video/audio segments
+    // Bounded in-memory LRU cache & 3-segment lookahead prefetcher for HLS video/audio segments
     private let cacheLock = NSLock()
     private var segmentCache: [String: CachedSegmentRelay] = [:]
     private var cacheOrder: [String] = []
     private let maxCacheBytes = 32 * 1024 * 1024
     private let maxCacheEntries = 18
-    private let prefetchAheadCount = 5
+    private let prefetchAheadCount = 3
 
     deinit {
         clearSegmentCache()
@@ -206,6 +206,10 @@ final class LocalMediaProxy {
             log("Listener error: \(error.localizedDescription)")
             return false
         }
+    }
+
+    func clearCache() {
+        clearSegmentCache()
     }
 
     func stop() {

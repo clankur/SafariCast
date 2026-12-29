@@ -13,8 +13,10 @@ struct SafariCastApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
-                        controller.reconnectIfNeeded()
-                    } else if phase == .background || phase == .inactive {
+                        controller.handleAppDidBecomeActive()
+                    } else if phase == .background {
+                        controller.handleAppDidEnterBackground()
+                    } else if phase == .inactive {
                         controller.flushProgressNow()
                     }
                 }

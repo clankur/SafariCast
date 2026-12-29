@@ -27,6 +27,8 @@ final class CastClient {
     private var pendingLoad: (() -> Void)?
     private var pendingSeekTime: Double?
     private var pendingStop: Bool = false
+    private var isInBackground: Bool = false
+    private var lastIncomingMessageAt: Date = Date()
 
     var onConnectionStateChange: ((Bool, String?) -> Void)?
     var onMediaStatus: ((CastMediaStatus) -> Void)?
@@ -55,7 +57,7 @@ final class CastClient {
 
             let tcpOptions = NWProtocolTCP.Options()
             tcpOptions.enableKeepalive = true
-            tcpOptions.keepaliveIdle = 10
+            tcpOptions.keepaliveIdle = 60
 
             let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
             let conn = NWConnection(to: device.endpoint, using: params)
@@ -451,13 +453,32 @@ final class CastClient {
         conn.send(content: msg.framed(), completion: .contentProcessed { _ in })
     }
 
+    func setBackgroundMode(_ inBackground: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.isInBackground != inBackground else { return }
+            self.isInBackground = inBackground
+            if self.appTransportId != nil, self.connection != nil {
+                self.startStatusPolling(gen: self.connectionGeneration)
+                if !inBackground {
+                    // Refresh scrubber immediately when returning to foreground
+                    self.requestMediaStatus()
+                }
+            }
+        }
+    }
+
     private func startHeartbeat(gen: UInt64) {
         heartbeatTimer?.cancel()
+        lastIncomingMessageAt = Date()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionGeneration == gen else { return }
-            self.sendJSON(namespace: self.nsHeartbeat, destination: "receiver-0", payload: ["type": "PING"])
+            // Chromecast already sends PING every ~5s (which we PONG); only emit a sender PING
+            // when the socket has been quiet, halving redundant Wi-Fi radio wakeups.
+            if Date().timeIntervalSince(self.lastIncomingMessageAt) >= 9.0 {
+                self.sendJSON(namespace: self.nsHeartbeat, destination: "receiver-0", payload: ["type": "PING"])
+            }
         }
         heartbeatTimer = timer
         timer.resume()
@@ -466,7 +487,13 @@ final class CastClient {
     private func startStatusPolling(gen: UInt64) {
         statusPollTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 1.5, repeating: 2.0)
+        // Chromecast pushes unsolicited MEDIA_STATUS on play/pause/seek/finish/error;
+        // slow background polling to 25s with generous leeway so Wi-Fi can sleep between HLS chunks.
+        if isInBackground {
+            timer.schedule(deadline: .now() + 25.0, repeating: 25.0, leeway: .seconds(5))
+        } else {
+            timer.schedule(deadline: .now() + 1.5, repeating: 3.0, leeway: .milliseconds(500))
+        }
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionGeneration == gen else { return }
             self.requestMediaStatus()
@@ -520,6 +547,8 @@ final class CastClient {
               let data = utf8.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else { return }
+
+        lastIncomingMessageAt = Date()
 
         switch msg.namespace {
         case nsHeartbeat:

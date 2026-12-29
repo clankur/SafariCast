@@ -295,6 +295,11 @@ final class CastController: ObservableObject {
                         }
                         self.lastKnownPlaybackTime = 0
                         self.keepAlive.stop()
+                        if !self.sharePlay.isLocalModeActive {
+                            self.proxy.stop()
+                        } else {
+                            self.proxy.clearCache()
+                        }
                     }
                 }
             }
@@ -719,7 +724,8 @@ final class CastController: ObservableObject {
             subtitle: selectedDevice?.name ?? "Chromecast",
             duration: dur,
             currentTime: cur,
-            isPlaying: playing
+            isPlaying: playing,
+            force: true
         )
     }
 
@@ -829,6 +835,9 @@ final class CastController: ObservableObject {
         pendingSeekAfterReconnect = nil
         autoRecoveryCount = 2 // Prevent idle-error auto-recovery from restarting after an explicit stop
         keepAlive.stop()
+        if !sharePlay.isLocalModeActive {
+            proxy.stop()
+        }
         mediaStatus.playerState = .idle
         statusBannerIsSuccess = false
         showRestartInBanner = false
@@ -839,6 +848,21 @@ final class CastController: ObservableObject {
         } else {
             pendingStopAfterReconnect = false
             client.stop()
+        }
+    }
+
+    func handleAppDidBecomeActive() {
+        client.setBackgroundMode(false)
+        reconnectIfNeeded()
+        discovery.startIfNeeded()
+    }
+
+    func handleAppDidEnterBackground() {
+        flushProgressNow()
+        client.setBackgroundMode(true)
+        // Stop mDNS Bonjour browsing in background unless actively waiting to discover a requested TV
+        if pendingRequestedDeviceId == nil {
+            discovery.stop()
         }
     }
 
@@ -900,8 +924,9 @@ final class CastController: ObservableObject {
             }
             return
         }
-        savedProgress[key] = SavedPlaybackProgress(position: position, duration: duration, updatedAt: Date())
-        if forcePersist || Date().timeIntervalSince(lastProgressPersistAt) >= 5.0 {
+        let shouldPersist = forcePersist || Date().timeIntervalSince(lastProgressPersistAt) >= 30.0
+        if shouldPersist {
+            savedProgress[key] = SavedPlaybackProgress(position: position, duration: duration, updatedAt: Date())
             persistSavedProgress()
         }
     }
