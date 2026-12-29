@@ -8,6 +8,16 @@ final class CastDiscovery: ObservableObject {
     @Published private(set) var isScanning: Bool = false
     @Published private(set) var statusMessage: String?
 
+    /// Video-capable Cast receivers (Chromecasts, Google TVs, Android TVs, smart displays).
+    var videoDevices: [CastDevice] {
+        devices.filter { $0.supportsVideo }
+    }
+
+    /// Audio-only Cast speakers and speaker groups (Nest Audio, Nest Mini, Google Home, etc.).
+    var speakerDevices: [CastDevice] {
+        devices.filter { !$0.supportsVideo }
+    }
+
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "com.ankur.safaricast.discovery")
 

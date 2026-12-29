@@ -34,6 +34,7 @@ SafariCast runs completely locally on your iPhone or iPad with zero external ser
   - Single persistent HTTP/2 `URLSession` pool (`TCP_NODELAY`, `.interactiveVideo` QoS) with a **5-segment lookahead prefetcher** (32 MB LRU cache, up to 48 MB single-segment delivery).
   - Rewrites HLS playlists (`#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-MEDIA`, `#EXT-X-PLAYLIST-TYPE:VOD`), retries `403/401/400` header fallbacks and transient `5xx/429`/truncations automatically, and strips disguised image/HTML headers before MPEG-TS sync bytes.
   - Converts `.srt` and `.ass`/`.ssa` (stripping bloated vector-drawing typesetting) to `.vtt` on the fly with permissive CORS headers.
+- **Native iOS 27 Control Center / AirPlay Audio Casting to Cast Speakers (`SafariCastMediaDevice`)**: Advertises discovered Google Cast audio speakers (Nest Audio, Nest Mini, Google Home, Speaker Groups) directly inside iOS 27's native Control Center / AirPlay audio output picker using `MediaDeviceExtension` + `RealtimeSampleHandling` + CoreAudio `AudioServerPlugIn`. Captures real-time 48 kHz stereo system audio from music & audio apps (YouTube Music, Spotify, Apple Music, Podcasts, etc.) with locked-screen playback, native hardware volume buttons, zero screen recording, and 100% LAN outbound Google Cast Streaming (`85CDB22F` Opus + AES-128-CTR RTP/RTCP with NACK retransmission).
 - **TV Remote & Quality-of-Life Controls**:
   - Tap-and-drag timeline scrubber, tappable **Jump to Timestamp** (`MM:SS`), customizable **Quick Skip** button (default `+85s`, configurable in Settings), and safe discrete **Mute / − / +** volume buttons (5% step).
   - **Live Audio Track Switcher & Clean Cinema Subtitles**: Switch multi-audio tracks (e.g. Sub / Dub) live on Chromecast without restarting playback, paired with clean bold sans-serif subtitles (no monospace box) and live **Cinema / Yellow / Soft Box** + **Small / Medium / Large** presets in Settings.
@@ -56,7 +57,7 @@ Prebuilt **unsigned** `.ipa` files are published on the [GitHub Releases](https:
 
 1. Download `SafariCast-vX.Y.Z-unsigned.ipa` from [Releases](https://github.com/clankur/SafariCast/releases).
 2. Sideload it onto your iPhone or iPad using **AltStore**, **SideStore**, **Sideloadly**, **Feather**, or **TrollStore**.
-   - **Important (App Extensions)**: Make sure your sideloader signs **both** the main app (`SafariCast.app`) and the embedded Safari extension (`PlugIns/SafariCastExtension.appex`). AltStore, SideStore, and Sideloadly handle embedded extensions automatically when using a paid Apple Developer account (or free Apple ID with available App ID slots—SafariCast uses 2 App IDs: app + extension).
+   - **Important (App Extensions)**: Make sure your sideloader signs **all** embedded extensions (`PlugIns/SafariCastExtension.appex` and `Extensions/SafariCastMediaDevice.appex`) along with `SafariCast.app`. Native Control Center Cast Speaker support (`SafariCastMediaDevice`) requires iOS/iPadOS 27.0+ and the `com.apple.developer.media-device-extension` entitlement.
 3. Complete the [iOS / iPadOS Setup](#ios--ipados-setup) steps below.
 
 ---
@@ -81,7 +82,8 @@ xcodegen generate
 1. Open `SafariCast.xcodeproj` in Xcode.
 2. Select the **SafariCast** target → **Signing & Capabilities** → choose your **Team** and change the **Bundle Identifier** to something unique (e.g., `com.yourname.safaricast`).
 3. Select the **SafariCastExtension** target → **Signing & Capabilities** → choose the **same Team** and set its **Bundle Identifier** to match as a child of the app ID (e.g., `com.yourname.safaricast.extension`).
-4. Connect your iPhone or iPad, select it as the run destination, and press **⌘R** (Run).
+4. Select the **SafariCastMediaDevice** target → **Signing & Capabilities** → choose the **same Team** and set its **Bundle Identifier** to match as a child of the app ID (e.g., `com.yourname.safaricast.mediadevice`).
+5. Connect your iPhone or iPad, select it as the run destination, and press **⌘R** (Run).
 
 **Via Command Line (`xcodebuild` + `devicectl`):**
 ```bash
@@ -106,7 +108,7 @@ xcrun devicectl device install app \
   build/DerivedData/Build/Products/Release-iphoneos/SafariCast.app
 ```
 
-> **Note:** If you customize `PRODUCT_BUNDLE_IDENTIFIER` permanently, update both `SafariCast` and `SafariCastExtension` in `project.yml` (keeping the extension ID as `<app-bundle-id>.extension`) and re-run `xcodegen generate`.
+> **Note:** If you customize `PRODUCT_BUNDLE_IDENTIFIER` permanently, update `SafariCast`, `SafariCastExtension`, and `SafariCastMediaDevice` in `project.yml` (keeping the extension IDs as `<app-bundle-id>.extension` and `<app-bundle-id>.mediadevice`) and re-run `xcodegen generate`.
 
 ### 3. Build an Unsigned `.ipa` (for Sideloading / Distribution)
 ```bash
@@ -161,11 +163,20 @@ SafariCast/
 │       ├── SharePlay/
 │       │   ├── WatchTogetherActivity.swift # GroupActivity + zlib-compressed GroupSessionJournal transfer
 │       │   └── SharePlayCoordinator.swift  # AVPlayer + AVPlaybackCoordinator + live episode sync
-│       ├── Audio/BackgroundKeepAlive.swift # Background keep-alive + Lock Screen / Artwork
-│       ├── ViewModels/CastController.swift # State machine, auto-recovery, resume progress
+│       ├── Shared/
+│       │   └── SystemAudioProtocol.swift   # Loopback TCP framing, Darwin IPC, ReplayKit PCM normalizer
+│       ├── Audio/
+│       │   ├── BackgroundKeepAlive.swift   # Background keep-alive (video Lock Screen & .mixWithOthers audio cast)
+│       │   ├── SystemAudioEncoder.swift    # 48 kHz resampler, streaming WAV header, AudioToolbox AAC + MPEG-TS muxer
+│       │   └── SystemAudioCastServer.swift # Loopback ingest + LAN HTTP live WAV & live AAC HLS server
+│       ├── ViewModels/CastController.swift # State machine, auto-recovery, resume progress, live audio cast
 │       └── Views/
 │           ├── RootView.swift              # Unified YouTube-style 16:9 Cast & SharePlay view, Settings
+│           ├── SystemAudioCastView.swift   # ReplayKit broadcast picker overlay, live waveform stage & controls
 │           └── WatchTogetherPlayerView.swift # Embedded AVPlayerViewController + SharePlay invite sheet
+├── SafariCastBroadcast/                # ReplayKit Broadcast Upload Extension (System-Wide Audio)
+│   ├── Info.plist                      # com.apple.broadcast-services-upload (SafariCast Audio)
+│   └── SampleHandler.swift             # Low-memory .audioApp capture & loopback streamer
 └── SafariCastExtension/                # Safari Web Extension
     ├── SafariWebExtensionHandler.swift # Native messaging: Bonjour TV discovery
     └── Resources/

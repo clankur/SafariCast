@@ -2,14 +2,17 @@ import Foundation
 import Network
 import Security
 
-/// Pure-Swift Google CastV2 TLS client targeting the Default Media Receiver (`CC1AD845`).
+/// Pure-Swift Google CastV2 TLS client supporting both the Default Media Receiver (`CC1AD845`)
+/// and the built-in Cast Streaming Audio Mirroring receiver (`85CDB22F`).
 final class CastClient {
     static let defaultMediaReceiverAppId = "CC1AD845"
+    static let castStreamingAudioAppId   = "85CDB22F"
 
     private let nsConnection = "urn:x-cast:com.google.cast.tp.connection"
     private let nsHeartbeat  = "urn:x-cast:com.google.cast.tp.heartbeat"
     private let nsReceiver   = "urn:x-cast:com.google.cast.receiver"
     private let nsMedia      = "urn:x-cast:com.google.cast.media"
+    private let nsWebRTC     = "urn:x-cast:com.google.cast.webrtc"
 
     private let senderId = "sender-\(Int.random(in: 1000...99999))"
     private let queue = DispatchQueue(label: "com.ankur.safaricast.castclient")
@@ -21,6 +24,7 @@ final class CastClient {
     private var statusPollTimer: DispatchSourceTimer?
     private var nextRequestId: Int = 1
 
+    private var targetAppId: String = CastClient.defaultMediaReceiverAppId
     private var appTransportId: String?
     private var appSessionId: String?
     private var currentMediaSessionId: Int = 0
@@ -31,9 +35,23 @@ final class CastClient {
     var onConnectionStateChange: ((Bool, String?) -> Void)?
     var onMediaStatus: ((CastMediaStatus) -> Void)?
     var onLoadError: ((String) -> Void)?
+    var onAppTransportReady: ((String, String) -> Void)?
+    var onWebRTCMessage: (([String: Any]) -> Void)?
     var onLog: ((String) -> Void)?
 
     private var latestStatus = CastMediaStatus()
+    private var lastLocalIPv4: String?
+    private var lastRemoteIPv4: String?
+
+    /// Returns the local Wi-Fi IPv4 address observed on the active Cast TLS connection (if connected).
+    var localIPv4Address: String? {
+        queue.sync { lastLocalIPv4 }
+    }
+
+    /// Returns the remote speaker IPv4 address observed on the active Cast TLS connection (if connected).
+    var remoteIPv4Address: String? {
+        queue.sync { lastRemoteIPv4 }
+    }
 
     func connect(to device: CastDevice, stopPreviousApp: Bool = false) {
         queue.async { [weak self] in
@@ -65,6 +83,9 @@ final class CastClient {
                 guard let self, self.connectionGeneration == gen else { return }
                 switch state {
                 case .ready:
+                    self.lastLocalIPv4 = Self.extractIPv4(from: conn.currentPath?.localEndpoint)
+                    self.lastRemoteIPv4 = Self.extractIPv4(from: conn.currentPath?.remoteEndpoint)
+                        ?? Self.extractIPv4(from: device.endpoint)
                     self.sendJSON(namespace: self.nsConnection, destination: "receiver-0", payload: ["type": "CONNECT"])
                     self.startHeartbeat(gen: gen)
                     self.requestReceiverStatus()
@@ -75,15 +96,17 @@ final class CastClient {
                 case .failed(let error):
                     self.cleanupTimers()
                     self.connection = nil
+                    self.lastLocalIPv4 = nil
+                    self.lastRemoteIPv4 = nil
                     DispatchQueue.main.async {
                         self.onConnectionStateChange?(false, error.localizedDescription)
                     }
                 case .waiting(let error):
-                    DispatchQueue.main.async {
-                        self.onConnectionStateChange?(false, "Waiting on network: \(error.localizedDescription)")
-                    }
+                    self.log("Cast connection waiting: \(error.localizedDescription)")
                 case .cancelled:
                     self.cleanupTimers()
+                    self.lastLocalIPv4 = nil
+                    self.lastRemoteIPv4 = nil
                     DispatchQueue.main.async {
                         self.onConnectionStateChange?(false, nil)
                     }
@@ -109,6 +132,9 @@ final class CastClient {
         let oldTid = appTransportId
         cleanupTimers()
         connection = nil
+        lastLocalIPv4 = nil
+        lastRemoteIPv4 = nil
+        targetAppId = Self.defaultMediaReceiverAppId
         appTransportId = nil
         appSessionId = nil
         currentMediaSessionId = 0
@@ -150,17 +176,62 @@ final class CastClient {
         conn.cancel()
     }
 
+    /// Launches Google's built-in Cast Streaming Audio Mirroring receiver (`85CDB22F`)
+    /// and notifies `onAppTransportReady` once its transport channel is connected.
+    func launchCastStreamingAudio() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.pendingStop = false
+            self.pendingLoad = nil
+            self.targetAppId = Self.castStreamingAudioAppId
+            self.statusPollTimer?.cancel()
+            self.statusPollTimer = nil
+
+            if let tid = self.appTransportId, let sid = self.appSessionId {
+                DispatchQueue.main.async {
+                    self.onAppTransportReady?(Self.castStreamingAudioAppId, tid)
+                }
+                _ = sid
+                return
+            }
+
+            self.sendJSON(
+                namespace: self.nsReceiver,
+                destination: "receiver-0",
+                payload: [
+                    "type": "LAUNCH",
+                    "appId": Self.castStreamingAudioAppId,
+                    "requestId": self.takeRequestId()
+                ]
+            )
+        }
+    }
+
+    /// Sends a JSON message on `urn:x-cast:com.google.cast.webrtc` to the active Cast Streaming transport.
+    func sendWebRTCJSON(_ payload: [String: Any]) {
+        queue.async { [weak self] in
+            guard let self, let tid = self.appTransportId else {
+                self?.log("sendWebRTCJSON dropped: no active transportId")
+                return
+            }
+            self.sendJSON(namespace: self.nsWebRTC, destination: tid, payload: payload)
+        }
+    }
+
     func loadMedia(
         contentURL: String,
         contentType: String,
         title: String,
+        subtitle: String? = nil,
         artworkURL: String? = nil,
         subtitles: [(id: Int, url: String, label: String, language: String)],
         subtitleStyle: [String: Any]? = nil,
-        startTime: Double = 0
+        startTime: Double = 0,
+        streamType: String = "BUFFERED"
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.targetAppId = Self.defaultMediaReceiverAppId
             self.pendingStop = false
             let gen = self.connectionGeneration
             let performLoad = { [weak self] in
@@ -170,17 +241,30 @@ final class CastClient {
                 self.pendingSeekTime = nil
                 self.latestStatus.audioTracks = []
                 self.latestStatus.activeTrackIds = []
-                var metadata: [String: Any] = [
-                    "metadataType": 0,
-                    "title": title
-                ]
+                let isLive = (streamType.uppercased() == "LIVE")
+                var metadata: [String: Any]
+                if isLive {
+                    metadata = [
+                        "metadataType": 3, // MusicTrackMediaMetadata — clean audio display on TVs & Nest Hubs
+                        "title": title,
+                        "artist": subtitle ?? "Live over Wi-Fi • SafariCast"
+                    ]
+                } else {
+                    metadata = [
+                        "metadataType": 0,
+                        "title": title
+                    ]
+                    if let subtitle, !subtitle.isEmpty {
+                        metadata["subtitle"] = subtitle
+                    }
+                }
                 if let art = artworkURL, !art.isEmpty {
                     metadata["images"] = [["url": art]]
                 }
                 var media: [String: Any] = [
                     "contentId": contentURL,
                     "contentType": contentType,
-                    "streamType": "BUFFERED",
+                    "streamType": streamType,
                     "metadata": metadata
                 ]
                 var activeIds: [Int] = []
@@ -205,9 +289,11 @@ final class CastClient {
                     "type": "LOAD",
                     "requestId": self.takeRequestId(),
                     "media": media,
-                    "autoplay": true,
-                    "currentTime": startTime
+                    "autoplay": true
                 ]
+                if !isLive {
+                    payload["currentTime"] = startTime
+                }
                 if !activeIds.isEmpty {
                     payload["activeTrackIds"] = activeIds
                 }
@@ -534,14 +620,17 @@ final class CastClient {
                     if let muted = volume["muted"] as? Bool { latestStatus.isMuted = muted }
                 }
                 if let apps = status["applications"] as? [[String: Any]],
-                   let app = apps.first(where: { ($0["appId"] as? String) == Self.defaultMediaReceiverAppId }),
+                   let app = apps.first(where: { ($0["appId"] as? String) == self.targetAppId }),
                    let tid = app["transportId"] as? String {
                     let isNew = (appTransportId != tid)
+                    let activeAppId = self.targetAppId
                     appTransportId = tid
                     appSessionId = app["sessionId"] as? String
                     if isNew {
                         sendJSON(namespace: nsConnection, destination: tid, payload: ["type": "CONNECT"])
-                        startStatusPolling(gen: gen)
+                        if activeAppId == Self.defaultMediaReceiverAppId {
+                            startStatusPolling(gen: gen)
+                        }
                     }
                     if self.pendingStop, let sid = self.appSessionId {
                         self.pendingStop = false
@@ -558,6 +647,12 @@ final class CastClient {
                         self.appSessionId = nil
                         self.currentMediaSessionId = 0
                         DispatchQueue.main.async { self.onLog?("[Cast] Queued stop executed") }
+                    } else if activeAppId == Self.castStreamingAudioAppId {
+                        if isNew {
+                            DispatchQueue.main.async {
+                                self.onAppTransportReady?(activeAppId, tid)
+                            }
+                        }
                     } else if let load = pendingLoad {
                         pendingLoad = nil
                         load()
@@ -659,8 +754,38 @@ final class CastClient {
                 }
             }
 
+        case nsWebRTC:
+            DispatchQueue.main.async {
+                self.onWebRTCMessage?(json)
+            }
+
         default:
             break
+        }
+    }
+
+    private func log(_ msg: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onLog?("[Cast] \(msg)")
+        }
+    }
+
+    private static func extractIPv4(from endpoint: NWEndpoint?) -> String? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        switch host {
+        case .ipv4(let addr):
+            let s = addr.debugDescription
+            // Strip optional interface suffix like "192.168.4.24%en0"
+            return s.split(separator: "%").first.map(String.init)
+        case .name(let name, _):
+            let clean = name.split(separator: "%").first.map(String.init) ?? name
+            var sinAddr = in_addr()
+            if inet_pton(AF_INET, clean, &sinAddr) == 1 {
+                return clean
+            }
+            return nil
+        default:
+            return nil
         }
     }
 }

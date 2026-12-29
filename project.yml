@@ -25,6 +25,8 @@ targets:
       path: SafariCast/SafariCast.entitlements
       properties:
         com.apple.developer.group-session: true
+        com.apple.developer.media-device-extension:
+          - media-device-protocol.com.ankur.safaricast.cast
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ankur.safaricast
@@ -35,6 +37,36 @@ targets:
     dependencies:
       - target: SafariCastExtension
         embed: true
+      - target: SafariCastMediaDevice
+        embed: true
+
+  SafariCastMediaDevice:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: SafariCastMediaDevice/CastAudioDriver.h
+      - path: SafariCastMediaDevice/CastAudioDriver.c
+      - path: SafariCastMediaDevice/CastStreamingAudioSender.swift
+      - path: SafariCastMediaDevice/SafariCastMediaDeviceExtension.swift
+      - path: SafariCast/Sources/Cast/CastClient.swift
+      - path: SafariCast/Sources/Cast/CastProtobuf.swift
+      - path: SafariCast/Sources/Models/CastModels.swift
+    entitlements:
+      path: SafariCastMediaDevice/SafariCastMediaDevice.entitlements
+      properties:
+        com.apple.developer.media-device-extension:
+          - media-device-protocol.com.ankur.safaricast.cast
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ankur.safaricast.mediadevice
+        PRODUCT_NAME: SafariCastMediaDevice
+        INFOPLIST_FILE: SafariCastMediaDevice/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_OBJC_BRIDGING_HEADER: SafariCastMediaDevice/SafariCastMediaDevice-Bridging-Header.h
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
 
   SafariCastExtension:
     type: app-extension
@@ -59,3 +91,4 @@ targets:
         INFOPLIST_FILE: SafariCastExtension/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES

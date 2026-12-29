@@ -661,10 +661,10 @@ struct RootView: View {
             }
 
             Section("Cast to TV") {
-                if discovery.devices.isEmpty {
+                if discovery.videoDevices.isEmpty {
                     Text("No Chromecasts found on Wi-Fi")
                 } else {
-                    ForEach(discovery.devices) { device in
+                    ForEach(discovery.videoDevices) { device in
                         Button {
                             let cur = isLocal ? sharePlay.player.currentTime().seconds : controller.mediaStatus.currentTime
                             let start = cur.isFinite && cur >= 5 ? cur : nil
@@ -874,15 +874,16 @@ struct RootView: View {
     }
 
     private var devicePickerCard: some View {
-        HStack(spacing: 12) {
+        let tvs = discovery.videoDevices
+        return HStack(spacing: 12) {
             Circle()
-                .fill(controller.isConnected ? Color.green : (discovery.devices.isEmpty ? Color.orange : Color.blue))
+                .fill(controller.isConnected ? Color.green : (tvs.isEmpty ? Color.orange : Color.blue))
                 .frame(width: 10, height: 10)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(controller.selectedDevice?.name ?? (discovery.devices.isEmpty ? "Searching for Chromecasts…" : "Select a TV"))
+                Text(controller.selectedDevice?.name ?? (tvs.isEmpty ? "Searching for TVs…" : "Select a TV"))
                     .font(.headline)
-                Text(controller.selectedDevice?.model ?? (discovery.statusMessage ?? "\(discovery.devices.count) Cast device(s) on Wi-Fi"))
+                Text(controller.selectedDevice?.model ?? (discovery.statusMessage ?? "\(tvs.count) Cast TV(s) on Wi-Fi"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -890,10 +891,10 @@ struct RootView: View {
             Spacer()
 
             Menu {
-                if discovery.devices.isEmpty {
-                    Text("No Chromecasts found yet")
+                if tvs.isEmpty {
+                    Text("No Cast TVs found yet")
                 } else {
-                    ForEach(discovery.devices) { device in
+                    ForEach(tvs) { device in
                         Button {
                             controller.selectDevice(device, stopPreviousApp: true)
                         } label: {
@@ -1347,7 +1348,7 @@ struct CastLinkSheet: View {
             audioBaseURL: nil,
             audioPlaylistURL: nil
         )
-        if controller.discovery.devices.isEmpty {
+        if controller.discovery.videoDevices.isEmpty {
             controller.watchLocally(payload: payload)
         } else {
             controller.startCasting(payload: payload)

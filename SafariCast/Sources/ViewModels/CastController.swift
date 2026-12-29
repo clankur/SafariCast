@@ -476,12 +476,13 @@ final class CastController: ObservableObject {
     }
 
     func autoSelectPreferredDeviceIfNeeded() {
-        guard !discovery.devices.isEmpty else { return }
+        let videoDevices = discovery.videoDevices
+        guard !videoDevices.isEmpty else { return }
 
         // If Safari requested a specific TV, switch to it as soon as Bonjour discovers it.
         if let reqId = pendingRequestedDeviceId,
-           let requested = discovery.devices.first(where: { $0.id == reqId })
-            ?? discovery.devices.first(where: {
+           let requested = videoDevices.first(where: { $0.id == reqId })
+            ?? videoDevices.first(where: {
                 guard let name = pendingRequestedDeviceName else { return false }
                 return $0.name.caseInsensitiveCompare(name) == .orderedSame
             }) {
@@ -495,7 +496,7 @@ final class CastController: ObservableObject {
 
         guard selectedDevice == nil else { return }
         let lastId = UserDefaults.standard.string(forKey: lastDeviceKey)
-        let match = discovery.devices.first(where: { $0.id == lastId }) ?? discovery.devices.first
+        let match = videoDevices.first(where: { $0.id == lastId }) ?? videoDevices.first
         if let match {
             selectDevice(match)
         }
@@ -549,8 +550,9 @@ final class CastController: ObservableObject {
         // hijack the user back to an old TV when switching TVs or playing from Recent!
         if honorPayloadDevice, let reqId = payload.deviceId, !reqId.isEmpty {
             UserDefaults.standard.set(reqId, forKey: lastDeviceKey)
-            if let match = discovery.devices.first(where: { $0.id == reqId })
-                ?? discovery.devices.first(where: {
+            let videoDevices = discovery.videoDevices
+            if let match = videoDevices.first(where: { $0.id == reqId })
+                ?? videoDevices.first(where: {
                     guard let name = payload.deviceName else { return false }
                     return $0.name.caseInsensitiveCompare(name) == .orderedSame
                 }) {

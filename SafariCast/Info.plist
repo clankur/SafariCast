@@ -35,6 +35,13 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>MDESupportedProtocols</key>
+	<dict>
+		<key>media-device-protocol.com.ankur.safaricast.cast</key>
+		<string>CC1AD845</string>
+	</dict>
+	<key>MDESupportsUniversalURLPlayback</key>
+	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
