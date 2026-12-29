@@ -14,7 +14,7 @@
       "bundleIdentifier": "com.ankur.safaricast",
       "developerName": "clankur",
       "subtitle": "Cast web videos from Safari to Chromecast & Google TV",
-      "localizedDescription": "SafariCast pairs an iOS & iPadOS Safari Web Extension with a pure-Swift CastV2 companion app and local HTTP/2 reverse proxy.\n\n• 1-tap floating Cast button on webpage videos & embedded iframes\n• Auto-updating uBlock Origin + Peter Lowe Ad & Pop-up Shield (every 24h) with per-site toggle\n• Automatic separate A+V HLS pairing & client-side decrypted manifest support\n• Live Multi-Audio Track Switcher & clean Cinema sans-serif subtitles\n• 5-segment lookahead prefetcher (up to 48 MB segments) + Lock Screen controls\n• Automatic per-video Resume Playback & customizable Quick Skip button",
+      "localizedDescription": "SafariCast pairs an iOS & iPadOS Safari Web Extension with a pure-Swift CastV2 companion app, SharePlay Watch Together player, and local HTTP/2 reverse proxy.\n\n• 1-tap floating Cast button on webpage videos & embedded iframes\n• FaceTime SharePlay Watch Together with synchronized playback, late-joiner sync & PiP/Full Screen\n• Unified YouTube-style 16:9 stage with double-tap ±15s seek, interactive scrubber & collapsible mini-player\n• Auto-updating uBlock Origin + Peter Lowe Ad & Pop-up Shield (every 24h) with per-site toggle\n• Automatic separate A+V HLS pairing, multi-audio Sub/Dub switching & clean Cinema subtitles\n• Opt-in home network support (jellyfin.local / Plex / 192.168.x.x) with HMAC-signed proxy security",
       "iconURL": "https://raw.githubusercontent.com/clankur/SafariCast/main/SafariCast/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
       "screenshotURLs": [
         "https://raw.githubusercontent.com/clankur/SafariCast/main/assets/screenshots/on-video-button.jpg",
@@ -24,6 +24,15 @@
       "tintColor": "#2563EB",
       "category": "utilities",
       "versions": [
+        {
+          "version": "1.3.0",
+          "buildVersion": "4",
+          "date": "2026-12-29T00:38:10Z",
+          "localizedDescription": "• Added FaceTime SharePlay Watch Together & in-app AVPlayer (PiP, Full Screen, AirPlay, late-joiner sync & live episode switching)\n• Unified YouTube-style 16:9 stage with double-tap ±15s seek, single Output switcher, Back + mini-player bar & native swipe-to-delete Recents\n• Hardened local proxy with per-session HMAC-SHA256 URL signing, SSRF & cookie-leak protection, plus opt-in Home Network Streams (jellyfin.local / Plex / 192.168.x.x)\n• Improved multi-audio Sub/Dub reliability, Nest speaker audio-only casting, Stop responsiveness & reduced Safari extension memory usage",
+          "downloadURL": "https://github.com/clankur/SafariCast/releases/download/v1.3.0/SafariCast-v1.3.0-unsigned.ipa",
+          "size": 993673,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.2.0",
           "buildVersion": "3",
