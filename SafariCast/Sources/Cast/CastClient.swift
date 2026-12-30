@@ -28,6 +28,7 @@ final class CastClient {
     private var nextRequestId: Int = 1
 
     private var targetAppId: String = CastClient.defaultMediaReceiverAppId
+    private var connectedAppId: String?
     private var appTransportId: String?
     private var appSessionId: String?
     private var currentMediaSessionId: Int = 0
@@ -43,6 +44,8 @@ final class CastClient {
     var onLoadError: ((String) -> Void)?
     var onAppTransportReady: ((String, String) -> Void)?
     var onWebRTCMessage: (([String: Any]) -> Void)?
+    /// Internal test seam for intercepting outbound CastV2 JSON frames without a live TLS socket.
+    var testSendInterceptor: ((_ namespace: String, _ destination: String, _ payload: [String: Any]) -> Void)?
     var onLog: ((String) -> Void)?
 
     private var latestStatus = CastMediaStatus()
@@ -134,6 +137,7 @@ final class CastClient {
         connection = nil
         lastLocalIPv4 = nil
         lastRemoteIPv4 = nil
+        connectedAppId = nil
         appTransportId = nil
         appSessionId = nil
         currentMediaSessionId = 0
@@ -159,6 +163,7 @@ final class CastClient {
         lastLocalIPv4 = nil
         lastRemoteIPv4 = nil
         targetAppId = Self.defaultMediaReceiverAppId
+        connectedAppId = nil
         appTransportId = nil
         appSessionId = nil
         currentMediaSessionId = 0
@@ -211,12 +216,21 @@ final class CastClient {
             self.statusPollTimer?.cancel()
             self.statusPollTimer = nil
 
-            if let tid = self.appTransportId, let sid = self.appSessionId {
+            if self.connectedAppId == Self.castStreamingAudioAppId,
+               let tid = self.appTransportId,
+               let sid = self.appSessionId {
                 DispatchQueue.main.async {
                     self.onAppTransportReady?(Self.castStreamingAudioAppId, tid)
                 }
                 _ = sid
                 return
+            }
+
+            if self.connectedAppId != Self.castStreamingAudioAppId {
+                self.connectedAppId = nil
+                self.appTransportId = nil
+                self.appSessionId = nil
+                self.currentMediaSessionId = 0
             }
 
             self.sendJSON(
@@ -560,8 +574,37 @@ final class CastClient {
     }
 
     private func sendJSON(namespace: String, destination: String, payload: [String: Any]) {
+        if let interceptor = testSendInterceptor {
+            interceptor(namespace, destination, payload)
+            return
+        }
         guard let conn = connection else { return }
         sendJSON(on: conn, namespace: namespace, destination: destination, payload: payload)
+    }
+
+    /// Internal test seam for injecting an inbound CastV2 JSON message on the client's serial queue.
+    func injectIncomingMessageForTesting(
+        namespace: String,
+        sourceId: String = "receiver-0",
+        payload: [String: Any]
+    ) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonStr = String(data: data, encoding: .utf8) else { return }
+        queue.sync {
+            let msg = CastMessage(
+                sourceId: sourceId,
+                destinationId: senderId,
+                namespace: namespace,
+                payloadType: 0,
+                payloadUtf8: jsonStr
+            )
+            handleMessage(msg, gen: connectionGeneration)
+        }
+    }
+
+    /// Flushes any queued operations on the CastClient serial queue (for unit tests).
+    func flushQueueForTesting() {
+        queue.sync {}
     }
 
     private func sendJSON(on conn: NWConnection, namespace: String, destination: String, payload: [String: Any]) {
@@ -672,8 +715,9 @@ final class CastClient {
                 if let apps = status["applications"] as? [[String: Any]],
                    let app = apps.first(where: { ($0["appId"] as? String) == self.targetAppId }),
                    let tid = app["transportId"] as? String {
-                    let isNew = (appTransportId != tid)
+                    let isNew = (appTransportId != tid || connectedAppId != self.targetAppId)
                     let activeAppId = self.targetAppId
+                    connectedAppId = activeAppId
                     appTransportId = tid
                     appSessionId = app["sessionId"] as? String
                     if isNew {
@@ -693,6 +737,7 @@ final class CastClient {
                                 "requestId": self.takeRequestId()
                             ]
                         )
+                        self.connectedAppId = nil
                         self.appTransportId = nil
                         self.appSessionId = nil
                         self.currentMediaSessionId = 0
@@ -728,16 +773,17 @@ final class CastClient {
                             DispatchQueue.main.async { self.onLog?("[Cast] Receiver already idle") }
                         }
                     }
+                    connectedAppId = nil
                     appTransportId = nil
                     appSessionId = nil
                     currentMediaSessionId = 0
                     latestStatus.mediaSessionId = 0
                     latestStatus.playerState = .idle
                 }
-                // Only emit status from RECEIVER_STATUS when we have a real mediaSessionId or
-                // the receiver app is genuinely no longer running; otherwise wait for MEDIA_STATUS
-                // so reconnects don't emit a bogus IDLE transition before the first poll returns.
-                if (appTransportId == nil && pendingLoad == nil) || currentMediaSessionId != 0 {
+                // Only emit status from RECEIVER_STATUS when we have a real mediaSessionId,
+                // Cast Streaming Audio (85CDB22F) is active (for hardware volume sync), or
+                // the receiver app is genuinely no longer running.
+                if (appTransportId == nil && pendingLoad == nil) || currentMediaSessionId != 0 || targetAppId == Self.castStreamingAudioAppId {
                     let snapshot = latestStatus
                     DispatchQueue.main.async {
                         self.onMediaStatus?(snapshot)

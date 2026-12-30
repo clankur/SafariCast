@@ -109,8 +109,31 @@ final class SafariCastMediaDeviceController {
     private let logger = Logger(subsystem: "com.ankur.safaricast.mediadevice", category: "Extension")
     private var routingManager: MediaDeviceRoutingManager?
 
+    private static let traceFileQueue = DispatchQueue(label: "com.ankur.safaricast.mediadevice.tracelog")
+    private static let traceFileURL: URL? = {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("mediadevice_trace.log")
+    }()
+
     nonisolated func trace(_ message: String) {
         logger.notice("\(message, privacy: .public)")
+        guard let url = Self.traceFileURL else { return }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "\(ts) \(message)\n"
+        Self.traceFileQueue.async {
+            if let existing = try? Data(contentsOf: url), existing.count > 32_768 {
+                let tail = existing.suffix(16_384)
+                try? tail.write(to: url, options: .atomic)
+            }
+            if FileManager.default.fileExists(atPath: url.path),
+               let fh = try? FileHandle(forWritingTo: url) {
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: Data(line.utf8))
+                try? fh.close()
+            } else {
+                try? Data(line.utf8).write(to: url, options: .atomic)
+            }
+        }
     }
 
     // Discovery
