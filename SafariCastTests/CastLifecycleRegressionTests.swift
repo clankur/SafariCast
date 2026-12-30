@@ -197,6 +197,86 @@ final class CastLifecycleRegressionTests: XCTestCase {
         )
     }
 
+    func testLoadMediaDoesNotReuseCastStreamingAudioTransport() {
+        let client = CastClient()
+        var sentFrames: [(namespace: String, destination: String, payload: [String: Any])] = []
+        client.testSendInterceptor = { ns, dst, payload in
+            sentFrames.append((ns, dst, payload))
+        }
+
+        // First launch & connect Cast Streaming Audio (85CDB22F)
+        client.launchCastStreamingAudio()
+        client.flushQueueForTesting()
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "volume": ["level": 0.5, "muted": false],
+                    "applications": [[
+                        "appId": CastClient.castStreamingAudioAppId,
+                        "transportId": "audio-85cdb22f-transport",
+                        "sessionId": "audio-85cdb22f-session"
+                    ]]
+                ]
+            ]
+        )
+        sentFrames.removeAll()
+
+        // Calling loadMedia() MUST NOT send LOAD to 85CDB22F's transportId; it must LAUNCH CC1AD845 first
+        client.loadMedia(
+            contentURL: "https://example.com/stream.m3u8",
+            contentType: "application/x-mpegURL",
+            title: "Test Stream",
+            subtitle: nil,
+            artworkURL: nil,
+            subtitles: [],
+            subtitleStyle: nil,
+            startTime: 0,
+            streamType: "BUFFERED"
+        )
+        client.flushQueueForTesting()
+
+        XCTAssertFalse(
+            sentFrames.contains { $0.destination == "audio-85cdb22f-transport" && ($0.payload["type"] as? String) == "LOAD" },
+            "loadMedia must never send LOAD to a stale 85CDB22F Cast Streaming Audio transport"
+        )
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.receiver" &&
+                ($0.payload["type"] as? String) == "LAUNCH" &&
+                ($0.payload["appId"] as? String) == CastClient.defaultMediaReceiverAppId
+            },
+            "loadMedia must send LAUNCH CC1AD845 when switching away from 85CDB22F"
+        )
+
+        // Once CC1AD845 launches, pending LOAD executes on the new CC1AD845 transport
+        sentFrames.removeAll()
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "volume": ["level": 0.5, "muted": false],
+                    "applications": [[
+                        "appId": CastClient.defaultMediaReceiverAppId,
+                        "transportId": "video-cc1ad845-transport",
+                        "sessionId": "video-cc1ad845-session"
+                    ]]
+                ]
+            ]
+        )
+
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.media" &&
+                $0.destination == "video-cc1ad845-transport" &&
+                ($0.payload["type"] as? String) == "LOAD"
+            },
+            "Queued LOAD must execute on the newly launched CC1AD845 transport"
+        )
+    }
+
     func testDefaultMediaReceiverReconnectStillSuppressesBogusIdleBeforeMediaStatus() {
         let client = CastClient()
         client.testSendInterceptor = { _, _, _ in }

@@ -84,9 +84,12 @@ static void EnsureHostTicksPerFrameInitialized(void) {
 }
 
 static void DriverLog(const char *msg) {
+    if (!msg) return;
+    os_unfair_lock_lock(&gStateLock);
     CastAudioDriverLogCallback cb = gLogCallback;
     void *ctx = gCallbackContext;
-    if (cb && msg) {
+    os_unfair_lock_unlock(&gStateLock);
+    if (cb) {
         cb(msg, ctx);
     }
 }
@@ -1329,7 +1332,10 @@ static OSStatus Driver_DoIOOperation(
         return kAudioHardwareBadObjectError;
     }
 
-    if (inOperationID == kAudioServerPlugInIOOperationWriteMix && ioMainBuffer != NULL && inIOBufferFrameSize > 0) {
+    if (inOperationID == kAudioServerPlugInIOOperationWriteMix &&
+        ioMainBuffer != NULL &&
+        inIOBufferFrameSize > 0 &&
+        atomic_load_explicit(&gIORunning, memory_order_acquire)) {
         RingBufferPushRealtime((const float *)ioMainBuffer, inIOBufferFrameSize * kChannelCount);
     }
 
@@ -1408,9 +1414,11 @@ OSStatus CastAudioDriverRegister(
     gIOClientCount = 0;
     gDevicePresent = true;
     bool alreadyRegistered = gIsRegistered;
+    bool wasIORunning = atomic_exchange_explicit(&gIORunning, false, memory_order_acq_rel);
     atomic_store(&gRefCount, 1);
-    atomic_store_explicit(&gIORunning, false, memory_order_release);
-    RingBufferReset();
+    if (!wasIORunning) {
+        RingBufferReset();
+    }
     os_unfair_lock_unlock(&gStateLock);
 
     if (alreadyRegistered) {
@@ -1458,7 +1466,6 @@ OSStatus CastAudioDriverUnregister(void) {
     gLogCallback = NULL;
     gCallbackContext = NULL;
     atomic_store_explicit(&gIORunning, false, memory_order_release);
-    RingBufferReset();
     os_unfair_lock_unlock(&gStateLock);
 
     // Do NOT call AudioServerPlugInRegisterMediaDeviceExtension(NULL, NULL):

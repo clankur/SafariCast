@@ -147,9 +147,11 @@ final class CastClient {
         }
     }
 
-    func disconnect() {
-        queue.async { [weak self] in
-            self?.teardownLocked(sendClose: true)
+    func disconnect(stopActiveApp: Bool = false) {
+        // Capture self strongly for this one-shot teardown so replacing a CastClient reference
+        // immediately after disconnect(stopActiveApp: true) still flushes STOP / CLOSE on `queue`.
+        queue.async {
+            self.teardownLocked(sendClose: true, stopActiveApp: stopActiveApp)
         }
     }
 
@@ -340,9 +342,15 @@ final class CastClient {
                 self.startStatusPolling(gen: gen)
             }
 
-            if self.appTransportId != nil {
+            if self.connectedAppId == Self.defaultMediaReceiverAppId, self.appTransportId != nil {
                 performLoad()
             } else {
+                if self.connectedAppId != Self.defaultMediaReceiverAppId {
+                    self.connectedAppId = nil
+                    self.appTransportId = nil
+                    self.appSessionId = nil
+                    self.currentMediaSessionId = 0
+                }
                 self.pendingLoad = performLoad
                 self.sendJSON(
                     namespace: self.nsReceiver,
@@ -389,6 +397,7 @@ final class CastClient {
                         "requestId": self.takeRequestId()
                     ]
                 )
+                self.connectedAppId = nil
                 self.appTransportId = nil
                 self.appSessionId = nil
                 self.currentMediaSessionId = 0
