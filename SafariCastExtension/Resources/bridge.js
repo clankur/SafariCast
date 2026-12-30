@@ -348,6 +348,7 @@
   let overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: null };
   let preparedOverlayDeepLink = "";
   let preparedOverlayKey = "";
+  let overlayBuildSeq = 0;
   let overlayHostEl = null;
   let overlayBtnEl = null;
   let overlayLabelEl = null;
@@ -416,6 +417,7 @@
   async function rebuildOverlayDeepLink() {
     const s = overlayState.topStream;
     if (!s) {
+      overlayBuildSeq += 1;
       preparedOverlayDeepLink = "";
       preparedOverlayKey = "";
       return;
@@ -438,6 +440,11 @@
       : "";
     const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subSig}|${embeddedSegments.length}|${chapterTrackUrl}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioSig}`;
     if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
+    // Invalidate previous video's cached deep link immediately before async compression
+    // so an immediate tap cannot launch the previous video, and discard out-of-order builds.
+    preparedOverlayDeepLink = "";
+    preparedOverlayKey = "";
+    const buildSeq = ++overlayBuildSeq;
     try {
       const payload = {
         url: s.url,
@@ -460,11 +467,14 @@
         pageMeta
       };
       const param = await encodeOverlayPayloadParam(payload);
+      if (buildSeq !== overlayBuildSeq) return;
       preparedOverlayDeepLink = `safaricast://cast?${param}`;
       preparedOverlayKey = key;
     } catch (_) {
-      preparedOverlayDeepLink = "";
-      preparedOverlayKey = "";
+      if (buildSeq === overlayBuildSeq) {
+        preparedOverlayDeepLink = "";
+        preparedOverlayKey = "";
+      }
     }
   }
 
@@ -677,6 +687,9 @@
   }
 
   if (isTopFrame) {
+    window.addEventListener("hashchange", () => {
+      browser.runtime.sendMessage({ type: "SPA_NAV", url: location.href }).catch(() => {});
+    }, { passive: true });
     window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
     window.addEventListener("resize", updateOverlayPosition, { passive: true });
     document.addEventListener("fullscreenchange", updateOverlayPosition);
@@ -714,6 +727,7 @@
       if (isTopFrame) {
         overlayDismissedForPage = false;
         overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: overlayState.device };
+        overlayBuildSeq += 1;
         preparedOverlayDeepLink = "";
         preparedOverlayKey = "";
         updateOverlayPosition();

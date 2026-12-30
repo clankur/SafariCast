@@ -10,6 +10,7 @@ let selectedDeviceId = "";
 let selectedDeviceName = "";
 let preparedHeroDeepLink = "";
 let preparedHeroKey = "";
+let heroBuildSeq = 0;
 
 const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
 const CACHED_DEVICES_KEY = "safaricast_cached_tvs";
@@ -219,18 +220,26 @@ function deepLinkCacheKey(stream) {
 async function prebuildHeroDeepLink() {
   const top = currentStreams && currentStreams[0];
   if (!top) {
+    heroBuildSeq += 1;
     preparedHeroDeepLink = "";
     preparedHeroKey = "";
     return;
   }
   const key = deepLinkCacheKey(top);
   if (key === preparedHeroKey && preparedHeroDeepLink) return;
+  preparedHeroDeepLink = "";
+  preparedHeroKey = "";
+  const buildSeq = ++heroBuildSeq;
   try {
-    preparedHeroDeepLink = await buildDeepLink(top);
+    const built = await buildDeepLink(top);
+    if (buildSeq !== heroBuildSeq) return;
+    preparedHeroDeepLink = built;
     preparedHeroKey = key;
   } catch (_) {
-    preparedHeroDeepLink = "";
-    preparedHeroKey = "";
+    if (buildSeq === heroBuildSeq) {
+      preparedHeroDeepLink = "";
+      preparedHeroKey = "";
+    }
   }
 }
 
@@ -289,6 +298,9 @@ function renderStreams(data) {
   const otherList = document.getElementById("otherList");
 
   if (!currentStreams.length) {
+    heroBuildSeq += 1;
+    preparedHeroDeepLink = "";
+    preparedHeroKey = "";
     emptyState.classList.remove("hidden");
     heroSection.classList.add("hidden");
     otherSection.classList.add("hidden");

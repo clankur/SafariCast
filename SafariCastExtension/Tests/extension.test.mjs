@@ -79,7 +79,13 @@ function loadBackgroundHarness() {
     return undefined;
   }
 
-  return { send, sentTabMessages };
+  function triggerTabUpdated(tabId, changeInfo, tab = {}) {
+    for (const fn of listeners.onUpdated) {
+      fn(tabId, changeInfo, tab);
+    }
+  }
+
+  return { send, sentTabMessages, triggerTabUpdated };
 }
 
 function loadDetectorHarness({ href = "https://player.example/e/episode-2", fetchImpl = null, cryptoObj = null } = {}) {
@@ -695,4 +701,151 @@ test("detector_main.js: client-side decrypted JSON configs emit all subtitle tra
   const subs = emitted.filter((e) => e.kind === "subtitle");
   assert.equal(subs.length, 3, "All subtitles from parsed player config JSON must be emitted");
   assert.deepEqual(subs.map((s) => s.language).sort(), ["en", "es", "fr"]);
+});
+
+test("background.js: initial #ep=1 hydration preserves Cast button, while switching #ep=1 -> #ep=2 resets tab state", async () => {
+  const { send, sentTabMessages, triggerTabUpdated } = loadBackgroundHarness();
+  const sender = { tab: { id: 1 }, frameId: 0 };
+
+  // Initial page load without hash must NOT emit a spurious SPA_RESET
+  triggerTabUpdated(1, { url: "https://anime.example/watch/show" }, { url: "https://anime.example/watch/show" });
+  assert.equal(
+    sentTabMessages.filter((m) => m.tabId === 1 && m.payload.type === "SPA_RESET").length,
+    0,
+    "First URL observation must never send SPA_RESET"
+  );
+
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: {
+      url: "https://cdn.example/ep1/master.m3u8",
+      contentType: "application/x-mpegURL",
+      duration: 1440,
+      height: 1080,
+      source: "fetch",
+      observedAt: 1000,
+      frameUrl: "https://anime.example/watch/show",
+    },
+  }, sender);
+
+  // Page hydration appending #ep=1 after video loaded must NOT wipe the video or Cast button!
+  triggerTabUpdated(1, { url: "https://anime.example/watch/show#ep=1" }, { url: "https://anime.example/watch/show#ep=1" });
+  let state = await send({ type: "GET_OVERLAY_STATE", tabId: 1 });
+  assert.equal(state.topStream?.url, "https://cdn.example/ep1/master.m3u8", "Hydrating hashless -> #ep=1 must preserve detected video");
+
+  // Navigating from #ep=1 -> #ep=2 must clear Ep 1 and broadcast SPA_RESET
+  const prevMsgCount = sentTabMessages.length;
+  triggerTabUpdated(1, { url: "https://anime.example/watch/show#ep=2" }, { url: "https://anime.example/watch/show#ep=2" });
+  assert.ok(
+    sentTabMessages.slice(prevMsgCount).some((m) => m.tabId === 1 && m.payload.type === "SPA_RESET"),
+    "Switching #ep=1 -> #ep=2 must broadcast SPA_RESET"
+  );
+  state = await send({ type: "GET_OVERLAY_STATE", tabId: 1 });
+  assert.equal(state.topStream, null, "Stale Ep 1 stream must be cleared on #ep=2 navigation");
+
+  // Benign anchor jump from a hashless URL to #comments must NOT wipe the detected video
+  triggerTabUpdated(2, { url: "https://video.example/watch/movie" }, { url: "https://video.example/watch/movie" });
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: {
+      url: "https://cdn.example/movie.m3u8",
+      contentType: "application/x-mpegURL",
+      duration: 5400,
+      height: 1080,
+      source: "fetch",
+      observedAt: 2000,
+      frameUrl: "https://video.example/watch/movie",
+    },
+  }, { tab: { id: 2 }, frameId: 0 });
+  triggerTabUpdated(2, { url: "https://video.example/watch/movie#comments" }, { url: "https://video.example/watch/movie#comments" });
+  const movieState = await send({ type: "GET_OVERLAY_STATE", tabId: 2 });
+  assert.equal(movieState.topStream?.url, "https://cdn.example/movie.m3u8");
+});
+
+test("background.js: newer same-frame episode stream overwrites older video even without URL change, and passive DOM polls cannot steal #1 back", async () => {
+  const { send } = loadBackgroundHarness();
+  const sender = { tab: { id: 1 }, frameId: 3 };
+  const frameUrl = "https://player.example/embed";
+
+  await send({
+    type: "FRAME_PLAYBACK",
+    playback: {
+      isPlaying: true,
+      visibleArea: 240000,
+      duration: 1440,
+      height: 1080,
+      lastInteractionAt: 1000,
+      frameUrl,
+    },
+  }, sender);
+
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: {
+      url: "https://cdn.example/ep1/video.m3u8",
+      contentType: "application/x-mpegURL",
+      duration: 1440,
+      height: 1080,
+      source: "fetch",
+      observedAt: 1000,
+      frameUrl,
+    },
+  }, sender);
+
+  // User clicks Next Episode inside the same iframe without changing page URL
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: {
+      url: "https://cdn.example/ep2/video.m3u8",
+      contentType: "application/x-mpegURL",
+      duration: 1440,
+      height: 1080,
+      source: "fetch",
+      observedAt: 5000,
+      frameUrl,
+    },
+  }, sender);
+
+  // Passive 6-second DOM scan re-reporting paused Ep 1 must not bump Ep 1 above Ep 2
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: {
+      url: "https://cdn.example/ep1/video.m3u8",
+      contentType: "application/x-mpegURL",
+      duration: 1440,
+      height: 1080,
+      source: "dom_video",
+      isPlaying: false,
+      observedAt: 9000,
+      frameUrl,
+    },
+  }, sender);
+
+  const state = await send({ type: "GET_OVERLAY_STATE", tabId: 1 });
+  assert.equal(state.topStream?.url, "https://cdn.example/ep2/video.m3u8", "Newly loaded Ep 2 must overwrite Ep 1 as topStream");
+});
+
+test("background.js: SPA_NAV message clears stale episode when pushState changes route", async () => {
+  const { send, sentTabMessages } = loadBackgroundHarness();
+  const sender = { tab: { id: 1 }, frameId: 0 };
+
+  await send({ type: "SPA_NAV", url: "https://spa.example/watch/ep-1" }, sender);
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: {
+      url: "https://cdn.example/ep1.mp4",
+      contentType: "video/mp4",
+      duration: 1200,
+      height: 1080,
+      source: "fetch",
+      observedAt: 1000,
+      frameUrl: "https://spa.example/watch/ep-1",
+    },
+  }, sender);
+
+  const prevCount = sentTabMessages.length;
+  await send({ type: "SPA_NAV", url: "https://spa.example/watch/ep-2" }, sender);
+  assert.ok(sentTabMessages.slice(prevCount).some((m) => m.payload.type === "SPA_RESET"));
+  const state = await send({ type: "GET_OVERLAY_STATE", tabId: 1 });
+  assert.equal(state.topStream, null);
 });

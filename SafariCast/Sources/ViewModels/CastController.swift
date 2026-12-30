@@ -33,7 +33,7 @@ final class CastController: ObservableObject {
     let discovery = CastDiscovery()
     let sharePlay: SharePlayCoordinator
     let skipEngine = SkipPlaybackEngine()
-    private let client = CastClient()
+    let client = CastClient()
     private let proxy = LocalMediaProxy()
     private let keepAlive = BackgroundKeepAlive()
     private var activeCastProxySessionId: String?
@@ -54,6 +54,9 @@ final class CastController: ObservableObject {
     private var pendingAutoCastAfterConnect = false
     private var pendingStartTime: Double = 0
     private var pendingAutoResumed: Bool = false
+    private var hasUnconfirmedLoad: Bool = false
+    private var inFlightLoadStartTime: Double = 0
+    private var inFlightLoadIsAutoResume: Bool = false
     private var pendingRequestedDeviceId: String?
     private var pendingRequestedDeviceName: String?
     private var useLocalProxy: Bool = true
@@ -287,13 +290,25 @@ final class CastController: ObservableObject {
                             allowAutoSkipInSession: true
                         )
                     }
+                    // If the socket dropped while a new video LOAD was in flight (e.g. stale
+                    // backgrounded TCP socket), re-arm pendingAutoCastAfterConnect so the
+                    // replacement video is actually loaded once reconnect completes!
+                    let droppedDuringLoad = !self.explicitUserStop &&
+                        !self.sharePlay.isLocalModeActive &&
+                        self.currentPayload != nil &&
+                        (self.hasUnconfirmedLoad || self.mediaStatus.playerState == .loading)
+                    if droppedDuringLoad {
+                        self.pendingAutoCastAfterConnect = true
+                        self.pendingStartTime = self.inFlightLoadStartTime
+                        self.pendingAutoResumed = self.inFlightLoadIsAutoResume
+                    }
                     // Auto-reconnect promptly if the socket dropped mid-playback (not after an explicit Stop)
                     if !self.explicitUserStop,
                        !self.sharePlay.isLocalModeActive,
                        self.selectedDevice != nil,
                        self.currentPayload != nil,
-                       self.mediaStatus.playerState == .playing || self.mediaStatus.playerState == .paused || self.mediaStatus.playerState == .buffering || self.mediaStatus.playerState == .loading {
-                        self.scheduleAutoReconnect()
+                       droppedDuringLoad || self.mediaStatus.playerState == .playing || self.mediaStatus.playerState == .paused || self.mediaStatus.playerState == .buffering {
+                        self.scheduleAutoReconnect(immediate: droppedDuringLoad)
                     }
                 }
                 if let error {
@@ -366,6 +381,9 @@ final class CastController: ObservableObject {
                 self.activeSubtitleTrackId = merged.activeTrackIds.first(where: { validSubIds.contains($0) || $0 >= Self.subtitleTrackIdBase })
 
                 if status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering {
+                    if status.mediaSessionId != 0 {
+                        self.hasUnconfirmedLoad = false
+                    }
                     let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
                     if merged.currentTime > 1 {
                         self.lastKnownPlaybackTime = merged.currentTime
@@ -415,6 +433,7 @@ final class CastController: ObservableObject {
                     self.appendLog("[Cast] Playback became IDLE (reason=\(status.idleReason ?? "none"), at=\(Int(resumeAt))s)")
                     let isRecoverableReason = (status.idleReason == "ERROR" || status.idleReason == "INTERRUPTED" || status.idleReason == nil)
                     if isRecoverableReason,
+                       !self.hasUnconfirmedLoad,
                        (prevState == .playing || prevState == .buffering),
                        !nearEnd,
                        !self.explicitUserStop,
@@ -451,6 +470,7 @@ final class CastController: ObservableObject {
                     self.statusBanner = "Direct playback failed (\(reason)) — retrying via Local Proxy..."
                     self.castCurrentPayload(payload)
                 } else {
+                    self.hasUnconfirmedLoad = false
                     self.errorMessage = "TV failed to play stream (\(reason)). Try retrying or picking another stream in Safari."
                 }
             }
@@ -556,20 +576,26 @@ final class CastController: ObservableObject {
         sharePlay.startSharePlay(payload: payload, startTime: resumeStart)
     }
 
-    func selectDevice(_ device: CastDevice, stopPreviousApp: Bool = false) {
+    func selectDevice(_ device: CastDevice, stopPreviousApp: Bool = false, preservePendingCast: Bool = false) {
         let switchingDevice = (selectedDevice?.id != device.id)
         let savedTime = max(mediaStatus.currentTime, lastKnownPlaybackTime)
         UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
         selectedDevice = device
         isConnected = false
-        mediaStatus = CastMediaStatus()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        let prevVol = mediaStatus.volumeLevel
+        let prevMuted = mediaStatus.isMuted
+        mediaStatus = CastMediaStatus(volumeLevel: prevVol, isMuted: prevMuted)
         errorMessage = nil
         statusBannerIsSuccess = false
         statusBanner = "Connecting to \(device.name)..."
         if switchingDevice && currentPayload != nil {
             pendingAutoCastAfterConnect = true
-            pendingStartTime = savedTime
-            pendingAutoResumed = false
+            if !preservePendingCast {
+                pendingStartTime = savedTime
+                pendingAutoResumed = false
+            }
             pendingStopAfterReconnect = false
             hasRetriedWithProxy = false
         }
@@ -593,7 +619,7 @@ final class CastController: ObservableObject {
         saveToHistory(payload)
         skipEngine.prepareForPayload(payload, allowAutoSkipInSession: true)
 
-        if selectedDevice?.id == device.id && isConnected {
+        if selectedDevice?.id == device.id && isConnected && client.hasActiveConnection {
             pendingAutoCastAfterConnect = false
             pendingStartTime = 0
             pendingAutoResumed = false
@@ -603,6 +629,8 @@ final class CastController: ObservableObject {
             UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
             selectedDevice = device
             isConnected = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
             mediaStatus = CastMediaStatus()
             statusBannerIsSuccess = false
             statusBanner = "Connecting to \(device.name)..."
@@ -640,8 +668,19 @@ final class CastController: ObservableObject {
             }) {
             pendingRequestedDeviceId = nil
             pendingRequestedDeviceName = nil
-            if selectedDevice?.id != requested.id || !isConnected {
-                selectDevice(requested)
+            if selectedDevice?.id != requested.id || !isConnected || !client.hasActiveConnection {
+                selectDevice(
+                    requested,
+                    stopPreviousApp: selectedDevice != nil && selectedDevice?.id != requested.id,
+                    preservePendingCast: pendingAutoCastAfterConnect
+                )
+            } else if pendingAutoCastAfterConnect, let payload = currentPayload {
+                pendingAutoCastAfterConnect = false
+                let startAt = pendingStartTime
+                let wasResumed = pendingAutoResumed
+                pendingStartTime = 0
+                pendingAutoResumed = false
+                castCurrentPayload(payload, startTime: startAt, isAutoResume: wasResumed)
             }
             return
         }
@@ -690,13 +729,31 @@ final class CastController: ObservableObject {
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
         pendingStopAfterReconnect = false
+        pendingRequestedDeviceId = nil
+        pendingRequestedDeviceName = nil
+        seekHoldTarget = nil
+        audioTrackHoldTarget = nil
         explicitUserStop = false
         lastKnownPlaybackTime = effectiveStart
         pendingStartTime = effectiveStart
         pendingAutoResumed = autoResumed
+        inFlightLoadStartTime = effectiveStart
+        inFlightLoadIsAutoResume = autoResumed
         autoRecoveryCount = 0
         lastPlayHealthyAt = .distantPast
         errorMessage = nil
+        // Clear outgoing video's playback metadata while preserving TV volume/mute so
+        // stale timestamps or track lists never leak into the new video or selectDevice().
+        mediaStatus = CastMediaStatus(
+            mediaSessionId: 0,
+            playerState: .loading,
+            currentTime: effectiveStart,
+            duration: payload.duration ?? 0,
+            volumeLevel: mediaStatus.volumeLevel,
+            isMuted: mediaStatus.isMuted
+        )
+        activeSubtitleTrackId = nil
+        activeAudioTrackId = nil
         saveToHistory(payload)
         skipEngine.prepareForPayload(payload, allowAutoSkipInSession: true)
 
@@ -704,29 +761,30 @@ final class CastController: ObservableObject {
         // hijack the user back to an old TV when switching TVs or playing from Recent!
         if honorPayloadDevice, let reqId = payload.deviceId, !reqId.isEmpty {
             UserDefaults.standard.set(reqId, forKey: lastDeviceKey)
-            let videoDevices = discovery.videoDevices
-            if let match = videoDevices.first(where: { $0.id == reqId })
-                ?? videoDevices.first(where: {
-                    guard let name = payload.deviceName else { return false }
-                    return $0.name.caseInsensitiveCompare(name) == .orderedSame
-                }) {
-                pendingRequestedDeviceId = nil
-                pendingRequestedDeviceName = nil
-                if selectedDevice?.id != match.id {
+            let selectedMatches = selectedDevice.map { dev in
+                dev.id == reqId || (payload.deviceName.map { dev.name.caseInsensitiveCompare($0) == .orderedSame } ?? false)
+            } ?? false
+            if !selectedMatches {
+                let videoDevices = discovery.videoDevices
+                if let match = videoDevices.first(where: { $0.id == reqId })
+                    ?? videoDevices.first(where: {
+                        guard let name = payload.deviceName else { return false }
+                        return $0.name.caseInsensitiveCompare(name) == .orderedSame
+                    }) {
                     pendingAutoCastAfterConnect = true
-                    selectDevice(match, stopPreviousApp: true)
+                    selectDevice(match, stopPreviousApp: true, preservePendingCast: true)
+                    return
+                } else {
+                    pendingRequestedDeviceId = reqId
+                    pendingRequestedDeviceName = payload.deviceName
+                    pendingAutoCastAfterConnect = true
+                    let label = payload.deviceName ?? "selected TV"
+                    statusBanner = "Finding \(label) on Wi-Fi..."
+                    statusBannerIsSuccess = false
+                    showRestartInBanner = false
+                    discovery.start()
                     return
                 }
-            } else {
-                pendingRequestedDeviceId = reqId
-                pendingRequestedDeviceName = payload.deviceName
-                pendingAutoCastAfterConnect = true
-                let label = payload.deviceName ?? "selected TV"
-                statusBanner = "Finding \(label) on Wi-Fi..."
-                statusBannerIsSuccess = false
-                showRestartInBanner = false
-                discovery.start()
-                return
             }
         }
 
@@ -742,7 +800,10 @@ final class CastController: ObservableObject {
             return
         }
 
-        if !isConnected {
+        if !isConnected || !client.hasActiveConnection {
+            isConnected = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
             pendingAutoCastAfterConnect = true
             statusBanner = "Connecting to \(device.name)..."
             statusBannerIsSuccess = false
@@ -859,6 +920,9 @@ final class CastController: ObservableObject {
             showRestartInBanner = false
         }
         mediaStatus.playerState = .loading
+        hasUnconfirmedLoad = true
+        inFlightLoadStartTime = startTime
+        inFlightLoadIsAutoResume = isAutoResume
         let castTitle = skipEngine.enrichedTitle(fallback: payload.displayTitle)
         let castArtwork = skipEngine.enrichedArtworkURL(fallback: payload.artworkURL)
         client.loadMedia(
@@ -1022,6 +1086,7 @@ final class CastController: ObservableObject {
         }
         pendingAutoCastAfterConnect = false
         pendingSeekAfterReconnect = nil
+        hasUnconfirmedLoad = false
         explicitUserStop = true
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -1066,10 +1131,12 @@ final class CastController: ObservableObject {
         }
     }
 
-    private func scheduleAutoReconnect() {
+    private func scheduleAutoReconnect(immediate: Bool = false) {
         guard reconnectTask == nil, reconnectAttemptCount < 5 else { return }
         let delays: [UInt64] = [1_500_000_000, 3_000_000_000, 6_000_000_000, 10_000_000_000, 15_000_000_000]
-        let delay = delays[min(reconnectAttemptCount, delays.count - 1)]
+        let delay: UInt64 = (immediate && reconnectAttemptCount == 0)
+            ? 150_000_000
+            : delays[min(reconnectAttemptCount, delays.count - 1)]
         reconnectAttemptCount += 1
         let attempt = reconnectAttemptCount
         reconnectTask = Task { [weak self] in
@@ -1078,7 +1145,7 @@ final class CastController: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 self.reconnectTask = nil
-                guard !self.isConnected, !self.explicitUserStop, let device = self.selectedDevice else { return }
+                guard !self.isConnected, !self.client.hasActiveConnection, !self.explicitUserStop, let device = self.selectedDevice else { return }
                 self.appendLog("[Cast] Auto-reconnecting to \(device.name) (attempt \(attempt)/5)...")
                 self.client.connect(to: device)
             }
@@ -1086,7 +1153,7 @@ final class CastController: ObservableObject {
     }
 
     func reconnectIfNeeded() {
-        if let device = selectedDevice, !isConnected {
+        if let device = selectedDevice, !isConnected, !client.hasActiveConnection {
             client.connect(to: device)
         }
     }
