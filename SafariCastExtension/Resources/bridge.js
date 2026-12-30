@@ -330,14 +330,6 @@
       return;
     }
 
-    if (detail.kind === "spa_nav" && isTopFrame && typeof detail.url === "string" && detail.url) {
-      browser.runtime.sendMessage({
-        type: "SPA_NAV",
-        url: detail.url
-      }).catch(() => {});
-      return;
-    }
-
     if (detail.kind === "frame_playback") {
       browser.runtime.sendMessage({
         type: "FRAME_PLAYBACK",
@@ -695,11 +687,9 @@
   }
 
   if (isTopFrame) {
-    const notifySpaNav = () => {
+    window.addEventListener("hashchange", () => {
       browser.runtime.sendMessage({ type: "SPA_NAV", url: location.href }).catch(() => {});
-    };
-    window.addEventListener("hashchange", notifySpaNav, { passive: true });
-    window.addEventListener("popstate", notifySpaNav, { passive: true });
+    }, { passive: true });
     window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
     window.addEventListener("resize", updateOverlayPosition, { passive: true });
     document.addEventListener("fullscreenchange", updateOverlayPosition);

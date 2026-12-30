@@ -703,11 +703,18 @@ test("detector_main.js: client-side decrypted JSON configs emit all subtitle tra
   assert.deepEqual(subs.map((s) => s.language).sort(), ["en", "es", "fr"]);
 });
 
-test("background.js: hash-based episode navigation (#ep=1 -> #ep=2) resets tab state while benign #comments anchor preserves video", async () => {
+test("background.js: initial #ep=1 hydration preserves Cast button, while switching #ep=1 -> #ep=2 resets tab state", async () => {
   const { send, sentTabMessages, triggerTabUpdated } = loadBackgroundHarness();
   const sender = { tab: { id: 1 }, frameId: 0 };
 
-  triggerTabUpdated(1, { url: "https://anime.example/watch/show#ep=1" }, { url: "https://anime.example/watch/show#ep=1" });
+  // Initial page load without hash must NOT emit a spurious SPA_RESET
+  triggerTabUpdated(1, { url: "https://anime.example/watch/show" }, { url: "https://anime.example/watch/show" });
+  assert.equal(
+    sentTabMessages.filter((m) => m.tabId === 1 && m.payload.type === "SPA_RESET").length,
+    0,
+    "First URL observation must never send SPA_RESET"
+  );
+
   await send({
     type: "VIDEO_CANDIDATE",
     candidate: {
@@ -717,19 +724,21 @@ test("background.js: hash-based episode navigation (#ep=1 -> #ep=2) resets tab s
       height: 1080,
       source: "fetch",
       observedAt: 1000,
-      frameUrl: "https://anime.example/watch/show#ep=1",
+      frameUrl: "https://anime.example/watch/show",
     },
   }, sender);
 
+  // Page hydration appending #ep=1 after video loaded must NOT wipe the video or Cast button!
+  triggerTabUpdated(1, { url: "https://anime.example/watch/show#ep=1" }, { url: "https://anime.example/watch/show#ep=1" });
   let state = await send({ type: "GET_OVERLAY_STATE", tabId: 1 });
-  assert.equal(state.topStream?.url, "https://cdn.example/ep1/master.m3u8");
+  assert.equal(state.topStream?.url, "https://cdn.example/ep1/master.m3u8", "Hydrating hashless -> #ep=1 must preserve detected video");
 
-  // Navigating to #ep=2 must clear Ep 1 and broadcast SPA_RESET
+  // Navigating from #ep=1 -> #ep=2 must clear Ep 1 and broadcast SPA_RESET
   const prevMsgCount = sentTabMessages.length;
   triggerTabUpdated(1, { url: "https://anime.example/watch/show#ep=2" }, { url: "https://anime.example/watch/show#ep=2" });
   assert.ok(
     sentTabMessages.slice(prevMsgCount).some((m) => m.tabId === 1 && m.payload.type === "SPA_RESET"),
-    "Hash episode switch must broadcast SPA_RESET"
+    "Switching #ep=1 -> #ep=2 must broadcast SPA_RESET"
   );
   state = await send({ type: "GET_OVERLAY_STATE", tabId: 1 });
   assert.equal(state.topStream, null, "Stale Ep 1 stream must be cleared on #ep=2 navigation");

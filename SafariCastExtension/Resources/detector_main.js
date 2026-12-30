@@ -2173,44 +2173,4 @@
     scanPerformanceResources();
   });
   setInterval(() => scanDOMVideos(false), 6000);
-
-  // Detect SPA episode/video route changes (history.pushState / replaceState) in the top frame
-  // so iOS Safari reliably clears stale candidates even when tabs.onUpdated misses a pushState.
-  if (window === window.top && typeof history !== "undefined") {
-    let lastSpaHref = location.href;
-    const notifyIfNavigated = (isReplace) => {
-      try {
-        const nextHref = location.href;
-        if (!nextHref || nextHref === lastSpaHref) return;
-        if (isReplace) {
-          const prevPath = new URL(lastSpaHref).pathname;
-          const nextPath = new URL(nextHref).pathname;
-          if (prevPath === nextPath) {
-            lastSpaHref = nextHref;
-            return;
-          }
-        }
-        lastSpaHref = nextHref;
-        emit({ kind: "spa_nav", url: nextHref });
-      } catch (_) {}
-    };
-    try {
-      const origPushState = history.pushState;
-      if (typeof origPushState === "function") {
-        history.pushState = function () {
-          const res = origPushState.apply(this, arguments);
-          notifyIfNavigated(false);
-          return res;
-        };
-      }
-      const origReplaceState = history.replaceState;
-      if (typeof origReplaceState === "function") {
-        history.replaceState = function () {
-          const res = origReplaceState.apply(this, arguments);
-          notifyIfNavigated(true);
-          return res;
-        };
-      }
-    } catch (_) {}
-  }
 })();

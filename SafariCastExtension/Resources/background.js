@@ -566,7 +566,7 @@ function scoreAndRankTab(bucket) {
       const fKey = c.frameId != null ? `id:${c.frameId}` : `url:${c.frameUrl || ""}`;
       const range = frameFreshRange.get(fKey);
       const ts = c.freshLoadAt || c.observedAt || 0;
-      if (range && range.count > 1 && range.max > range.min && ts === range.max) {
+      if (range && range.count > 1 && (range.max - range.min) >= 3000 && ts === range.max) {
         score += 25;
       }
     }
@@ -936,11 +936,9 @@ function shouldResetForUrlChange(prevFullUrl, nextFullUrl) {
   const [prevBase, prevHash = ""] = prevFullUrl.split("#");
   const [nextBase, nextHash = ""] = nextFullUrl.split("#");
   if (prevBase !== nextBase) return true;
-  if (prevHash === nextHash) return false;
-  // Reset on hash-based episode/route changes (e.g. #ep=1 -> #ep=2, #/watch/2, #2),
-  // while ignoring benign anchor jumps like #comments from a hashless URL.
-  if (prevHash && nextHash) return true;
-  return /^(?:\/|!|.*(?:ep|episode|video|watch|part|chapter|season|\d))/i.test(nextHash);
+  // Only reset on hash-only changes when switching between two distinct non-empty hashes
+  // (e.g. #ep=1 -> #ep=2). Never reset when going from hashless -> #ep=1 during initial page hydration!
+  return Boolean(prevHash && nextHash && prevHash !== nextHash);
 }
 
 function handleTabNavigation(tabId, newUrl) {
@@ -948,11 +946,7 @@ function handleTabNavigation(tabId, newUrl) {
   const cleanNew = newUrl.split("#")[0];
   const existing = tabState.get(tabId);
   let didReset = false;
-  if (!existing) {
-    didReset = true;
-    try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
-    browser.tabs.sendMessage(tabId, { type: "SPA_RESET" }).catch(() => {});
-  } else {
+  if (existing) {
     const prevFull = existing.pageUrl || existing.pageUrlNoHash || "";
     if (prevFull && shouldResetForUrlChange(prevFull, newUrl)) {
       didReset = true;
