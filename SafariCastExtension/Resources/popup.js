@@ -2,6 +2,9 @@ let activeTabId = null;
 let activeHost = "";
 let currentStreams = [];
 let currentSubtitles = [];
+let currentEmbeddedSegments = [];
+let currentChapterTrackUrl = "";
+let currentPageMeta = null;
 let discoveredDevices = [];
 let selectedDeviceId = "";
 let selectedDeviceName = "";
@@ -172,6 +175,15 @@ async function loadSavedTVState() {
 }
 
 async function buildDeepLink(stream) {
+  let pageMeta = currentPageMeta ? { ...currentPageMeta } : {};
+  if (currentEmbeddedSegments.length) {
+    pageMeta.embeddedSegments = currentEmbeddedSegments.slice(0, 16);
+  }
+  if (currentChapterTrackUrl) {
+    pageMeta.chapterTrackURL = currentChapterTrackUrl;
+  }
+  if (!Object.keys(pageMeta).length) pageMeta = null;
+
   const payload = {
     url: stream.url,
     title: stream.title,
@@ -189,17 +201,19 @@ async function buildDeepLink(stream) {
     inlineManifest: stream.inlineManifest || null,
     inlineAudioManifest: stream.inlineAudioManifest || null,
     audioBaseURL: stream.audioBaseUrl || null,
-    audioPlaylistURL: stream.audioPlaylistUrl || null
+    audioPlaylistURL: stream.audioPlaylistUrl || null,
+    pageMeta
   };
   const param = await encodePayloadParam(payload);
   return `safaricast://cast?${param}`;
 }
 
 function deepLinkCacheKey(stream) {
-  const audioInlineBytes = Array.isArray(stream.audioTracks)
-    ? stream.audioTracks.reduce((sum, t) => sum + ((t && t.inlineManifest) ? t.inlineManifest.length : 0), 0)
-    : 0;
-  return `${stream.url}|${stream.title}|${selectedDeviceId}|${currentSubtitles.length}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}|${audioInlineBytes}`;
+  const subSig = currentSubtitles.slice(0, 12).map((x) => `${x.url}|${x.language || ""}|${x.label || ""}`).join(",");
+  const audioSig = Array.isArray(stream.audioTracks)
+    ? stream.audioTracks.map((t) => `${t ? t.url : ""}:${t ? t.label : ""}:${(t && t.inlineManifest) ? t.inlineManifest.length : 0}`).join(",")
+    : "";
+  return `${stream.url}|${stream.title}|${selectedDeviceId}|${subSig}|${currentEmbeddedSegments.length}|${currentChapterTrackUrl}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}|${audioSig}`;
 }
 
 async function prebuildHeroDeepLink() {
@@ -266,6 +280,8 @@ function renderStreams(data) {
 
   currentStreams = data.streams || [];
   currentSubtitles = data.subtitles || [];
+  currentEmbeddedSegments = Array.isArray(data.embeddedSegments) ? data.embeddedSegments : [];
+  currentChapterTrackUrl = data.chapterTrackUrl || "";
 
   const emptyState = document.getElementById("emptyState");
   const heroSection = document.getElementById("heroSection");
@@ -391,6 +407,7 @@ async function loadPopup() {
     ]);
     if (meta && meta.title) liveTitle = meta.title;
     if (meta && meta.artworkUrl) liveArtwork = meta.artworkUrl;
+    currentPageMeta = (meta && meta.pageMeta && typeof meta.pageMeta === "object") ? meta.pageMeta : null;
   } catch (_) {}
 
   const data = await browser.runtime.sendMessage({

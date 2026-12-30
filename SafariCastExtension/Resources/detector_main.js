@@ -8,20 +8,53 @@
   const origXHRSend = XMLHttpRequest.prototype.send;
   const origWindowOpen = window.open ? window.open.bind(window) : null;
   const origVideoSrcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
+  const origTrackSrcDesc = typeof HTMLTrackElement !== "undefined"
+    ? Object.getOwnPropertyDescriptor(HTMLTrackElement.prototype, "src")
+    : null;
   const origCreateObjectURL = URL.createObjectURL ? URL.createObjectURL.bind(URL) : null;
   const origTextDecode = typeof TextDecoder !== "undefined" ? TextDecoder.prototype.decode : null;
   const origAtob = window.atob ? window.atob.bind(window) : null;
   const origDecodeURIComponent = window.decodeURIComponent;
+  const origObjectAssign = typeof Object.assign === "function" ? Object.assign : null;
+  const origJSONParse = typeof JSON !== "undefined" && typeof JSON.parse === "function" ? JSON.parse : null;
+  const subtleTarget = (typeof SubtleCrypto !== "undefined" && SubtleCrypto.prototype && typeof SubtleCrypto.prototype.decrypt === "function")
+    ? SubtleCrypto.prototype
+    : (window.crypto && window.crypto.subtle && typeof window.crypto.subtle.decrypt === "function" ? window.crypto.subtle : null);
+  const origSubtleDecrypt = subtleTarget ? subtleTarget.decrypt : null;
+
+  const initialWindowKeys = new Set();
+  try {
+    for (const k of Object.getOwnPropertyNames(window)) initialWindowKeys.add(k);
+  } catch (_) {}
 
   let lastEncryptedManifestUrl = "";
   let lastMediaRequestUrl = "";
   let activeDecryptSourceUrl = "";
   let activeDecryptSourceAt = 0;
+  let activeDecryptVideoUrl = "";
+  let activeDecryptVideoAt = 0;
+  let activeDecryptAudioUrl = "";
+  let activeDecryptAudioAt = 0;
+  let activePrefetchAudioUrl = "";
+  let activePrefetchAudioAt = 0;
+  let hlsLoaderChain = Promise.resolve();
   const seenDecryptedHashes = new Set();
   const masterAudioUrls = new Set();
   const masterVideoUrls = new Set();
+  const plaintextManifestUrls = new Set();
   const prefetchedAudioUrls = new Set();
+  const capturedAudioUrls = new Set();
+  const inFlightPrefetchAudioUrls = new Set();
+  const pendingEncryptedAudioMap = new Map();
   const pendingEncryptedQueue = [];
+  const recentEncryptedPayloads = [];
+  const webCryptoRecipesByOrigin = new Map();
+  let latestWebCryptoRecipe = null;
+  const capturedHlsConfigs = [];
+  let ourFetchWrapper = null;
+  let ourXHROpen = null;
+  let ourXHRSend = null;
+  let inJsonScan = false;
 
   // Communication channel between MAIN world and isolated bridge.js
   const EVENT_OUT = "safaricast:candidate:v1";
@@ -31,6 +64,7 @@
   let lastInteractionAt = 0;
   let shieldBlockCount = 0;
   const seenUrls = new Set();
+  const seenSkipSigs = new Set();
 
   function emit(detail) {
     try {
@@ -55,15 +89,31 @@
       scanPerformanceResources();
     } else if (d.type === "SPA_RESET") {
       seenUrls.clear();
+      seenSkipSigs.clear();
       seenDecryptedHashes.clear();
       masterAudioUrls.clear();
       masterVideoUrls.clear();
+      plaintextManifestUrls.clear();
       prefetchedAudioUrls.clear();
+      capturedAudioUrls.clear();
+      inFlightPrefetchAudioUrls.clear();
+      pendingEncryptedAudioMap.clear();
       pendingEncryptedQueue.length = 0;
+      recentEncryptedPayloads.length = 0;
+      webCryptoRecipesByOrigin.clear();
+      latestWebCryptoRecipe = null;
+      capturedHlsConfigs.length = 0;
       lastEncryptedManifestUrl = "";
       lastMediaRequestUrl = "";
       activeDecryptSourceUrl = "";
       activeDecryptSourceAt = 0;
+      activeDecryptVideoUrl = "";
+      activeDecryptVideoAt = 0;
+      activeDecryptAudioUrl = "";
+      activeDecryptAudioAt = 0;
+      activePrefetchAudioUrl = "";
+      activePrefetchAudioAt = 0;
+      hlsLoaderChain = Promise.resolve();
       lastPlaybackSig = "";
     }
   });
@@ -149,23 +199,53 @@
     }
   }
 
+  const EPHEMERAL_PARAMS = new Set(["token", "sig", "signature", "expires", "exp", "auth", "key", "hdnts", "t", "e", "h", "hash", "nonce"]);
+
+  function canonicalMediaUrl(u) {
+    if (!u || typeof u !== "string") return "";
+    const noFrag = u.split("#")[0];
+    try {
+      const parsed = new URL(noFrag);
+      const kept = [];
+      for (const [k, v] of parsed.searchParams.entries()) {
+        if (!EPHEMERAL_PARAMS.has(k.toLowerCase())) {
+          kept.push([k, v]);
+        }
+      }
+      kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+      parsed.search = "";
+      for (const [k, v] of kept) parsed.searchParams.append(k, v);
+      return parsed.href;
+    } catch (_) {
+      return noFrag;
+    }
+  }
+
   function urlNoQuery(u) {
     if (!u || typeof u !== "string") return "";
     return u.split("#")[0].split("?")[0];
   }
 
+  function urlFilename(u) {
+    try {
+      return (new URL(u).pathname.split("/").pop() || "").toLowerCase();
+    } catch (_) {
+      return (String(u || "").split(/[?#]/)[0].split("/").pop() || "").toLowerCase();
+    }
+  }
+
   function matchesUrlSet(set, url) {
     if (!url || !set.size) return false;
     if (set.has(url)) return true;
-    const stripped = urlNoQuery(url);
-    if (!stripped) return false;
+    const canon = canonicalMediaUrl(url);
+    if (!canon) return false;
     for (const entry of set) {
-      if (urlNoQuery(entry) === stripped) return true;
+      if (canonicalMediaUrl(entry) === canon) return true;
     }
     return false;
   }
 
-  function parseM3U8(text, baseUrl) {
+  function parseM3U8(text, baseUrl, fromDecrypted = false) {
     if (!text || typeof text !== "string" || !text.includes("#EXTM3U")) return null;
     const isMaster = text.includes("#EXT-X-STREAM-INF");
     const isMedia = text.includes("#EXTINF");
@@ -174,8 +254,29 @@
     const childUrls = [];
     let isAudioOnly = false;
     let mapUri = "";
+    let audioTrackIdx = 0;
 
     const lines = text.split(/\r?\n/);
+
+    // If baseUrl fell back to location.href (e.g. decrypted master via Blob/TextDecoder),
+    // infer the real CDN base URL from the first absolute http(s) URI inside the master playlist!
+    let effectiveBaseUrl = baseUrl;
+    if (isMaster && (!effectiveBaseUrl || effectiveBaseUrl === location.href)) {
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i].trim();
+        if (!l) continue;
+        if (/^https?:\/\//i.test(l)) {
+          effectiveBaseUrl = l;
+          break;
+        }
+        const m = l.match(/URI="(https?:\/\/[^"]+)"/i);
+        if (m) {
+          effectiveBaseUrl = m[1];
+          break;
+        }
+      }
+    }
+
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
@@ -194,7 +295,7 @@
           const next = lines[j].trim();
           if (next && !next.startsWith("#")) {
             const abs = (() => {
-              try { return new URL(next, baseUrl).href; } catch (_) { return null; }
+              try { return new URL(next, effectiveBaseUrl).href; } catch (_) { return null; }
             })();
             if (abs) childUrls.push(abs);
             break;
@@ -207,22 +308,33 @@
         const uriMatch = line.match(/URI="([^"]+)"/i);
         const nameMatch = line.match(/NAME="([^"]+)"/i);
         const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
+        const groupMatch = line.match(/GROUP-ID="([^"]+)"/i);
         const isDefault = /DEFAULT=YES/i.test(line);
         if (uriMatch) {
           try {
-            const audUrl = new URL(uriMatch[1], baseUrl).href;
+            const audUrl = new URL(uriMatch[1], effectiveBaseUrl).href;
+            if (!/^https?:\/\//i.test(audUrl)) continue;
             masterAudioUrls.add(audUrl);
             emit({
               kind: "audio_track_ref",
               url: audUrl,
-              label: nameMatch ? nameMatch[1] : "Audio",
+              label: nameMatch ? nameMatch[1] : inferSubtitleLabel(audUrl),
               language: langMatch ? langMatch[1] : "",
-              isDefault
+              isDefault,
+              masterUrl: effectiveBaseUrl,
+              groupId: groupMatch ? groupMatch[1] : ""
             });
-            // Pre-cache alternate tokenized/IP-bound audio playlists right from Safari's browser IP
-            // (e.g. iCloud Private Relay) so switching to Dub on Chromecast never hits IP-mismatch ciphertext!
-            if (origFetch && (hasEphemeralTokenURL(audUrl) || hasEphemeralTokenURL(baseUrl))) {
-              prefetchTokenizedAudioTrack(audUrl);
+            // Pre-cache alternate audio playlists from Safari's browser IP:
+            // always prefetch on decrypted masters (since background.js guards encrypted hosts),
+            // and for tokenized/path-tokenized CDN URLs so Sub/Dub switching never fails!
+            const trackIndex = audioTrackIdx++;
+            if (origFetch && (fromDecrypted || hasEphemeralTokenURL(audUrl) || hasEphemeralTokenURL(effectiveBaseUrl) || hasPathTokenURL(audUrl) || hasPathTokenURL(effectiveBaseUrl))) {
+              prefetchTokenizedAudioTrack(audUrl, {
+                groupId: groupMatch ? groupMatch[1] : "",
+                isDefault,
+                trackIndex,
+                fromDecrypted
+              });
             }
           } catch (_) {}
         }
@@ -232,24 +344,26 @@
         const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
         if (uriMatch && !/\.m3u8(\?|$)/i.test(uriMatch[1])) {
           try {
-            const subUrl = new URL(uriMatch[1], baseUrl).href;
-            reportSubtitle(subUrl, nameMatch ? nameMatch[1] : "Subtitles", langMatch ? langMatch[1] : "en");
+            const subUrl = new URL(uriMatch[1], effectiveBaseUrl).href;
+            reportSubtitle(subUrl, nameMatch ? nameMatch[1] : "", langMatch ? langMatch[1] : "", "hls_media");
           } catch (_) {}
         }
       }
     }
 
     if (!isMaster && isMedia) {
-      // Check URL, #EXT-X-MAP, and first segment for audio-only indicators (e.g. -v0-a1, -a0/-a1 without -v1, /audio/, .aac/.m4a)
+      // Check exact master audio ref first, then filename-scoped tokens (avoiding CDN path versions like /_v8/ or hostnames like video.cdn)
       const firstSeg = lines.find((l) => l.trim() && !l.trim().startsWith("#")) || "";
-      const segSample = `${mapUri} ${firstSeg}`.toLowerCase();
-      const fullSample = `${baseUrl} ${segSample}`.toLowerCase();
-      const segHasVideoToken = /[-_/]v[1-9](?:[-_/.]|$)/.test(segSample);
+      const baseFile = urlFilename(baseUrl);
+      const segFile = `${urlFilename(mapUri)} ${urlFilename(firstSeg)}`.trim();
+      const fileSample = `${baseFile} ${segFile}`.toLowerCase();
+      const segHasVideoToken = /[-_]v[1-9](?:[-_.]|$)/.test(segFile);
       if (
+        masterAudioUrls.has(baseUrl) ||
         (matchesUrlSet(masterAudioUrls, baseUrl) && !segHasVideoToken) ||
-        /[-_/]v0[-_/.]/.test(fullSample) ||
-        (/[-_/]a\d+(?:[-_/.]|$)/.test(fullSample) && !/[-_/]v[1-9](?:[-_/.]|$)/.test(fullSample)) ||
-        (/\b(audio|aac|m4a|opus|mp4a)\b/.test(fullSample) && !/\b(video|avc|h264|hevc|1080|720|480)\b/.test(fullSample))
+        /[-_]v0(?:[-_.]|$)/.test(fileSample) ||
+        (/[-_]a\d+(?:[-_.]|$)/.test(fileSample) && !/[-_]v[1-9](?:[-_.]|$)/.test(fileSample)) ||
+        (/\b(audio|aac|m4a|opus|mp4a)\b/.test(fileSample) && !/\b(video|avc|h264|hevc|1080|720|480)\b/.test(fileSample))
       ) {
         isAudioOnly = true;
       }
@@ -269,57 +383,781 @@
     };
   }
 
-  function prefetchTokenizedAudioTrack(audUrl) {
-    if (!origFetch || !audUrl || prefetchedAudioUrls.has(audUrl) || prefetchedAudioUrls.size >= 6) return;
-    prefetchedAudioUrls.add(audUrl);
-    origFetch(audUrl).then((resp) => {
-      if (!resp || !resp.ok) return;
-      return resp.text();
-    }).then((text) => {
-      if (!text || text.length > 180000) return;
-      if (text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
-        let dur = 0;
-        const lines = text.split(/\r?\n/);
-        for (const raw of lines) {
-          const l = raw.trim();
-          if (l.startsWith("#EXTINF:")) {
-            const n = parseFloat(l.slice(8).split(",")[0]);
-            if (Number.isFinite(n) && n > 0) dur += n;
-          }
-        }
-        emit({
-          kind: "decrypted_audio",
-          url: audUrl,
-          baseUrl: audUrl.split("#")[0],
-          audioManifest: text,
-          duration: dur > 0 ? Math.round(dur) : 0
-        });
+  function emitDecryptedAudio(audUrl, text, opts = {}) {
+    if (!audUrl || !text || typeof text !== "string" || text.length < 20 || text.length > 250000) return false;
+    if (text.indexOf("#EXTM3U") === -1 || text.indexOf("#EXTINF:") === -1) return false;
+    const canon = canonicalMediaUrl(audUrl);
+    if (canon) {
+      capturedAudioUrls.add(canon);
+      pendingEncryptedAudioMap.delete(canon);
+      if (opts.plaintextDirect) plaintextManifestUrls.add(canon);
+    }
+    let dur = 0;
+    const lines = text.split(/\r?\n/);
+    for (const raw of lines) {
+      const l = raw.trim();
+      if (l.startsWith("#EXTINF:")) {
+        const n = parseFloat(l.slice(8).split(",")[0]);
+        if (Number.isFinite(n) && n > 0) dur += n;
       }
-    }).catch(() => {});
+    }
+    emit({
+      kind: "decrypted_audio",
+      url: opts.urlOverride || audUrl,
+      baseUrl: audUrl.split("#")[0],
+      audioManifest: text,
+      duration: dur > 0 ? Math.round(dur) : 0,
+      prefetched: !!opts.prefetched,
+      decrypted: !!opts.decrypted,
+      observedAt: Date.now()
+    });
+    return true;
   }
 
-  function reportSubtitle(rawUrl, label, language) {
-    const url = toAbsURL(rawUrl);
-    if (!url) return;
-    if (/thumb|sprite|preview|bif|storyboard|chapter|seek/i.test(url) && !/sub|cap|eng|en\b/i.test(url)) return;
-    emit({
-      kind: "subtitle",
-      url,
-      label: label || inferSubtitleLabel(url),
-      language: language || inferSubtitleLang(url, label)
+  function toUint8(val) {
+    if (!val) return null;
+    try {
+      if (ArrayBuffer.isView(val)) {
+        return new Uint8Array(val.buffer, val.byteOffset, val.byteLength).slice();
+      }
+      if (val instanceof ArrayBuffer || Object.prototype.toString.call(val) === "[object ArrayBuffer]") {
+        return new Uint8Array(val).slice();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function decodeUtf8Bytes(bytes) {
+    if (!bytes || !bytes.length) return "";
+    if (origTextDecode) {
+      try {
+        return origTextDecode.call(new TextDecoder("utf-8"), bytes);
+      } catch (_) {}
+    }
+    return "";
+  }
+
+  function findSubarray(haystack, needle) {
+    if (!haystack || !needle || !needle.length || needle.length > haystack.length) return -1;
+    const matchesAt = (offset) => {
+      if (offset < 0 || offset + needle.length > haystack.length) return false;
+      const len = needle.length;
+      if (haystack[offset] !== needle[0] || haystack[offset + len - 1] !== needle[len - 1]) return false;
+      for (let i = 1; i < len - 1; i++) {
+        if (haystack[offset + i] !== needle[i]) return false;
+      }
+      return true;
+    };
+    const commonOffsets = [0, 4, 8, 12, 16, 20, 24, 32, haystack.length - needle.length];
+    for (const off of commonOffsets) {
+      if (matchesAt(off)) return off;
+    }
+    const maxScan = Math.min(haystack.length - needle.length, 4096);
+    for (let i = 0; i <= maxScan; i++) {
+      if (matchesAt(i)) return i;
+    }
+    return -1;
+  }
+
+  function decodeBase64ToBytes(raw) {
+    if (!raw || typeof raw !== "string" || !origAtob) return null;
+    const cleaned = raw.trim().replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+    if (cleaned.length < 12 || cleaned.length > 400000 || !/^[A-Za-z0-9+/]+=*$/.test(cleaned)) return null;
+    try {
+      const padLen = cleaned.length % 4;
+      const padded = padLen ? cleaned + "=".repeat(4 - padLen) : cleaned;
+      const bin = origAtob(padded);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function decodeHexToBytes(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const cleaned = raw.trim();
+    if (cleaned.length < 16 || cleaned.length > 600000 || cleaned.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(cleaned)) return null;
+    const out = new Uint8Array(cleaned.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(cleaned.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  function recordEncryptedPayload(url, bytes, text) {
+    if (!url || !bytes || !bytes.length || bytes.length > 300000) return;
+    let origin = "";
+    try { origin = new URL(url).origin; } catch (_) {}
+    recentEncryptedPayloads.push({
+      url: url.split("#")[0],
+      origin,
+      bytes,
+      text: typeof text === "string" ? text : "",
+      at: Date.now()
+    });
+    if (recentEncryptedPayloads.length > 8) recentEncryptedPayloads.shift();
+  }
+
+  function cloneAlgorithmTemplate(alg) {
+    if (typeof alg === "string") return { name: alg };
+    if (!alg || typeof alg !== "object") return null;
+    const copy = { name: alg.name };
+    if (typeof alg.tagLength === "number") copy.tagLength = alg.tagLength;
+    if (typeof alg.length === "number") copy.length = alg.length;
+    const aad = toUint8(alg.additionalData);
+    if (aad) copy.additionalData = aad;
+    return copy;
+  }
+
+  function learnWebCryptoRecipe(algorithm, key, dataBytes) {
+    if (!algorithm || !key || !dataBytes || dataBytes.length < 16) return;
+    const algTemplate = cloneAlgorithmTemplate(algorithm);
+    if (!algTemplate || !algTemplate.name) return;
+    const ivField = algorithm && algorithm.iv ? "iv" : (algorithm && algorithm.counter ? "counter" : "");
+    const ivBytes = ivField ? toUint8(algorithm[ivField]) : null;
+    const now = Date.now();
+
+    const matchBuffer = (buf, encoding, extra = {}) => {
+      if (!buf || buf.length < dataBytes.length) return null;
+      const cipherOffset = findSubarray(buf, dataBytes);
+      if (cipherOffset === -1) return null;
+      const cipherTailTrim = buf.length - cipherOffset - dataBytes.length;
+      let ivMode = "none";
+      let ivOffset = -1;
+      let ivLen = 0;
+      let fixedIv = null;
+      if (ivBytes) {
+        const foundIv = findSubarray(buf, ivBytes);
+        if (foundIv !== -1) {
+          ivMode = "slice";
+          ivOffset = foundIv;
+          ivLen = ivBytes.length;
+        } else {
+          ivMode = "fixed";
+          fixedIv = ivBytes.slice();
+        }
+      }
+      return {
+        algTemplate,
+        key,
+        encoding,
+        ivField,
+        ivMode,
+        ivOffset,
+        ivLen,
+        fixedIv,
+        cipherOffset,
+        cipherTailTrim,
+        ...extra
+      };
+    };
+
+    for (let i = recentEncryptedPayloads.length - 1; i >= 0; i--) {
+      const entry = recentEncryptedPayloads[i];
+      if (now - entry.at > 20000) continue;
+
+      let recipe = matchBuffer(entry.bytes, "raw");
+      if (!recipe && entry.text) {
+        const trimmed = entry.text.trim();
+        if (trimmed.startsWith("{") && origJSONParse) {
+          try {
+            const obj = origJSONParse(trimmed);
+            if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+              for (const k of Object.keys(obj)) {
+                const v = obj[k];
+                if (typeof v !== "string" || v.length < 16) continue;
+                for (const [fmt, decoder] of [["base64", decodeBase64ToBytes], ["hex", decodeHexToBytes]]) {
+                  const dec = decoder(v);
+                  if (!dec) continue;
+                  const candidate = matchBuffer(dec, "json", { jsonCipherKey: k, jsonCipherFmt: fmt });
+                  if (candidate) {
+                    if (ivBytes && candidate.ivMode === "fixed") {
+                      for (const ik of Object.keys(obj)) {
+                        if (ik === k || typeof obj[ik] !== "string") continue;
+                        const ivB64 = decodeBase64ToBytes(obj[ik]);
+                        if (ivB64 && ivB64.length === ivBytes.length && findSubarray(ivB64, ivBytes) === 0) {
+                          candidate.ivMode = "json_field";
+                          candidate.jsonIvKey = ik;
+                          candidate.jsonIvFmt = "base64";
+                          break;
+                        }
+                        const ivHex = decodeHexToBytes(obj[ik]);
+                        if (ivHex && ivHex.length === ivBytes.length && findSubarray(ivHex, ivBytes) === 0) {
+                          candidate.ivMode = "json_field";
+                          candidate.jsonIvKey = ik;
+                          candidate.jsonIvFmt = "hex";
+                          break;
+                        }
+                      }
+                    }
+                    recipe = candidate;
+                    break;
+                  }
+                }
+                if (recipe) break;
+              }
+            }
+          } catch (_) {}
+        } else {
+          const b64 = decodeBase64ToBytes(trimmed);
+          if (b64) recipe = matchBuffer(b64, "base64");
+        }
+      }
+
+      if (recipe) {
+        recipe.origin = entry.origin || "*";
+        webCryptoRecipesByOrigin.set(recipe.origin, recipe);
+        latestWebCryptoRecipe = recipe;
+        retryPendingEncryptedAudioWithWebCrypto();
+        return;
+      }
+    }
+  }
+
+  function tryDecryptBytesWithWebCrypto(audUrl, rawBytes, rawText) {
+    if (!origSubtleDecrypt || !window.crypto || !window.crypto.subtle || !rawBytes || !rawBytes.length) {
+      return Promise.resolve(false);
+    }
+    let origin = "";
+    try { origin = new URL(audUrl).origin; } catch (_) {}
+    const recipe = webCryptoRecipesByOrigin.get(origin) || latestWebCryptoRecipe;
+    if (!recipe || !recipe.key) return Promise.resolve(false);
+
+    try {
+      let buf = null;
+      let parsedJson = null;
+      if (recipe.encoding === "raw") {
+        buf = rawBytes;
+      } else if (recipe.encoding === "base64") {
+        buf = decodeBase64ToBytes(rawText || decodeUtf8Bytes(rawBytes));
+      } else if (recipe.encoding === "json" && origJSONParse) {
+        parsedJson = origJSONParse((rawText || decodeUtf8Bytes(rawBytes)).trim());
+        const field = parsedJson && parsedJson[recipe.jsonCipherKey];
+        buf = recipe.jsonCipherFmt === "hex" ? decodeHexToBytes(field) : decodeBase64ToBytes(field);
+      }
+      if (!buf || buf.length <= recipe.cipherOffset + recipe.cipherTailTrim) return Promise.resolve(false);
+
+      const cipherSlice = buf.slice(recipe.cipherOffset, buf.length - recipe.cipherTailTrim);
+      const alg = { ...recipe.algTemplate };
+      if (recipe.ivField) {
+        if (recipe.ivMode === "slice") {
+          if (recipe.ivOffset + recipe.ivLen > buf.length) return Promise.resolve(false);
+          alg[recipe.ivField] = buf.slice(recipe.ivOffset, recipe.ivOffset + recipe.ivLen);
+        } else if (recipe.ivMode === "fixed" && recipe.fixedIv) {
+          alg[recipe.ivField] = recipe.fixedIv.slice();
+        } else if (recipe.ivMode === "json_field" && parsedJson && recipe.jsonIvKey) {
+          const ivRaw = parsedJson[recipe.jsonIvKey];
+          const ivDecoded = recipe.jsonIvFmt === "hex" ? decodeHexToBytes(ivRaw) : decodeBase64ToBytes(ivRaw);
+          if (!ivDecoded) return Promise.resolve(false);
+          alg[recipe.ivField] = ivDecoded;
+        }
+      }
+
+      return origSubtleDecrypt.call(window.crypto.subtle, alg, recipe.key, cipherSlice).then((plainBuf) => {
+        const plainBytes = toUint8(plainBuf);
+        const text = decodeUtf8Bytes(plainBytes);
+        if (text && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+          return emitDecryptedAudio(audUrl, text, { prefetched: true, decrypted: true });
+        }
+        return false;
+      }).catch(() => false);
+    } catch (_) {
+      return Promise.resolve(false);
+    }
+  }
+
+  function retryPendingEncryptedAudioWithWebCrypto() {
+    for (const [canon, entry] of pendingEncryptedAudioMap.entries()) {
+      if (capturedAudioUrls.has(canon) || !entry.rawBytes) continue;
+      tryDecryptBytesWithWebCrypto(entry.url, entry.rawBytes, entry.rawText);
+    }
+  }
+
+  function isHlsConfigObj(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    try {
+      const hasPLoader = typeof obj.pLoader === "function";
+      const hasLoader = typeof obj.loader === "function";
+      if (!hasPLoader && !hasLoader) return false;
+      return (
+        hasPLoader ||
+        "enableWorker" in obj ||
+        "maxBufferLength" in obj ||
+        "xhrSetup" in obj ||
+        "fetchSetup" in obj ||
+        "playlistLoadPolicy" in obj ||
+        "fragLoadPolicy" in obj ||
+        "manifestLoadingTimeOut" in obj ||
+        "lowLatencyMode" in obj ||
+        "startLevel" in obj
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function rememberHlsConfig(cfg) {
+    if (!isHlsConfigObj(cfg)) return;
+    const idx = capturedHlsConfigs.indexOf(cfg);
+    if (idx !== -1) capturedHlsConfigs.splice(idx, 1);
+    capturedHlsConfigs.push(cfg);
+    if (capturedHlsConfigs.length > 8) capturedHlsConfigs.shift();
+  }
+
+  function discoverHlsConfigs() {
+    const visited = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+    let budget = 160;
+    const WRAPPER_KEYS = ["hls", "_hls", "hlsjs", "hlsPlayer", "player", "_player", "tech_", "provider", "current", "instance", "engine", "controller", "media"];
+
+    const inspect = (obj, depth) => {
+      if (!obj || typeof obj !== "object" || depth > 4 || budget <= 0) return;
+      if (visited) {
+        if (visited.has(obj)) return;
+        visited.add(obj);
+      }
+      budget -= 1;
+      try {
+        if (isHlsConfigObj(obj)) {
+          rememberHlsConfig(obj);
+          return;
+        }
+        if (obj.config && isHlsConfigObj(obj.config)) {
+          rememberHlsConfig(obj.config);
+        }
+        for (const k of WRAPPER_KEYS) {
+          let child = null;
+          try { child = obj[k]; } catch (_) {}
+          if (child && typeof child === "object") inspect(child, depth + 1);
+        }
+      } catch (_) {}
+    };
+
+    try {
+      if (window.Hls && window.Hls.DefaultConfig) rememberHlsConfig(window.Hls.DefaultConfig);
+    } catch (_) {}
+
+    // Inspect page-added global properties on window
+    try {
+      const keys = Object.getOwnPropertyNames(window);
+      for (let i = 0; i < keys.length && budget > 0; i++) {
+        const k = keys[i];
+        if (initialWindowKeys.has(k) || k.startsWith("__safariCast")) continue;
+        let val = null;
+        try { val = window[k]; } catch (_) {}
+        if (val && typeof val === "object") inspect(val, 0);
+      }
+    } catch (_) {}
+
+    // Inspect common player registries (jwplayer / videojs)
+    try {
+      if (typeof window.jwplayer === "function") {
+        const jw = window.jwplayer();
+        if (jw && typeof jw === "object") {
+          inspect(jw, 0);
+          if (typeof jw.getProvider === "function") inspect(jw.getProvider(), 1);
+        }
+      }
+    } catch (_) {}
+    try {
+      if (typeof window.videojs === "function" && typeof window.videojs.getAllPlayers === "function") {
+        const players = window.videojs.getAllPlayers() || [];
+        for (const p of players) inspect(p, 0);
+      }
+    } catch (_) {}
+
+    // Inspect <video> elements, their ancestors, and React/Vue component state
+    try {
+      const videos = document.querySelectorAll ? document.querySelectorAll("video") : [];
+      for (let i = 0; i < videos.length && i < 6 && budget > 0; i++) {
+        let el = videos[i];
+        for (let up = 0; el && up < 5 && budget > 0; up++) {
+          inspect(el, 0);
+          let ownKeys = [];
+          try { ownKeys = Object.getOwnPropertyNames(el); } catch (_) {}
+          for (const k of ownKeys) {
+            if (budget <= 0) break;
+            if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+              let fiber = null;
+              try { fiber = el[k]; } catch (_) {}
+              for (let fDepth = 0; fiber && fDepth < 16 && budget > 0; fDepth++) {
+                if (fiber.memoizedProps) inspect(fiber.memoizedProps, 2);
+                let hook = fiber.memoizedState;
+                for (let hCount = 0; hook && hCount < 25 && budget > 0; hCount++) {
+                  if (hook.memoizedState && typeof hook.memoizedState === "object") {
+                    inspect(hook.memoizedState, 2);
+                  }
+                  hook = hook.next;
+                }
+                fiber = fiber.return;
+              }
+            } else if (k.startsWith("__reactProps$") || k === "__vue__" || k === "__vueParentComponent") {
+              let ref = null;
+              try { ref = el[k]; } catch (_) {}
+              if (ref && typeof ref === "object") {
+                inspect(ref, 1);
+                if (ref.setupState) inspect(ref.setupState, 1);
+                if (ref.ctx) inspect(ref.ctx, 1);
+              }
+            }
+          }
+          el = el.parentElement;
+        }
+      }
+    } catch (_) {}
+
+    return capturedHlsConfigs;
+  }
+
+  function tryDecryptWithHlsLoader(audUrl, meta = {}) {
+    const configs = discoverHlsConfigs();
+    if (!configs.length) return Promise.resolve(false);
+
+    const candidates = [];
+    const seenCtors = new Set();
+    // Prioritize custom pLoader constructors (newest first), then custom loader constructors
+    for (let i = configs.length - 1; i >= 0; i--) {
+      const cfg = configs[i];
+      if (typeof cfg.pLoader === "function" && !seenCtors.has(cfg.pLoader)) {
+        seenCtors.add(cfg.pLoader);
+        candidates.push({ cfg, LoaderCtor: cfg.pLoader });
+      }
+    }
+    for (let i = configs.length - 1; i >= 0; i--) {
+      const cfg = configs[i];
+      if (typeof cfg.loader === "function" && !seenCtors.has(cfg.loader)) {
+        seenCtors.add(cfg.loader);
+        candidates.push({ cfg, LoaderCtor: cfg.loader });
+      }
+    }
+    if (!candidates.length) return Promise.resolve(false);
+
+    const canon = canonicalMediaUrl(audUrl);
+    const runCandidate = (idx) => {
+      if (idx >= candidates.length || (canon && capturedAudioUrls.has(canon))) {
+        return Promise.resolve(canon ? capturedAudioUrls.has(canon) : false);
+      }
+      const { cfg, LoaderCtor } = candidates[idx];
+      return new Promise((outerResolve) => {
+        const startLoad = (doneQueue) => {
+          let settled = false;
+          let loader = null;
+          let timer = 0;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (canon) inFlightPrefetchAudioUrls.delete(canon);
+            if (activePrefetchAudioUrl === audUrl) {
+              activePrefetchAudioUrl = "";
+              activePrefetchAudioAt = 0;
+            }
+            try { if (loader && typeof loader.destroy === "function") loader.destroy(); } catch (_) {}
+            doneQueue();
+            outerResolve(ok);
+          };
+          try {
+            if (canon) inFlightPrefetchAudioUrls.add(canon);
+            activePrefetchAudioUrl = audUrl;
+            activePrefetchAudioAt = Date.now();
+            loader = new LoaderCtor(cfg);
+            if (!loader || typeof loader.load !== "function") {
+              finish(false);
+              return;
+            }
+            timer = setTimeout(() => finish(false), 8000);
+            const loadCtx = {
+              url: audUrl,
+              type: "audioTrack",
+              responseType: "text",
+              level: null,
+              id: typeof meta.trackIndex === "number" ? meta.trackIndex : 0,
+              groupId: meta.groupId || "",
+              deliveryDirectives: null
+            };
+            const loadCfg = {
+              loadPolicy: (cfg.playlistLoadPolicy && cfg.playlistLoadPolicy.default) || {
+                maxTimeToFirstByteMs: 8000,
+                maxLoadTimeMs: 8000,
+                timeoutRetry: null,
+                errorRetry: null
+              },
+              timeout: 8000,
+              maxRetry: 0,
+              retryDelay: 0,
+              maxRetryDelay: 0
+            };
+            const callbacks = {
+              onSuccess(response) {
+                try {
+                  const raw = response && response.data;
+                  const text = typeof raw === "string"
+                    ? raw
+                    : decodeUtf8Bytes(toUint8(raw));
+                  if (text && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+                    finish(emitDecryptedAudio(audUrl, text, { prefetched: true, decrypted: true }));
+                    return;
+                  }
+                } catch (_) {}
+                finish(false);
+              },
+              onError() { finish(false); },
+              onTimeout() { finish(false); },
+              onAbort() { finish(false); },
+              onProgress() {}
+            };
+            loader.load(loadCtx, loadCfg, callbacks);
+          } catch (_) {
+            finish(false);
+          }
+        };
+        hlsLoaderChain = hlsLoaderChain.then(() => new Promise((doneQueue) => {
+          startLoad(doneQueue);
+        })).catch(() => {});
+      }).then((ok) => ok ? true : runCandidate(idx + 1));
+    };
+
+    return runCandidate(0);
+  }
+
+  function tryDecryptWithPageTransport(audUrl) {
+    const canon = canonicalMediaUrl(audUrl);
+    if (canon && capturedAudioUrls.has(canon)) return Promise.resolve(true);
+
+    // 1. If the page overrode window.fetch (e.g. a transparent decrypting fetch wrapper), invoke it!
+    if (typeof window.fetch === "function" && window.fetch !== ourFetchWrapper) {
+      if (canon) inFlightPrefetchAudioUrls.add(canon);
+      return Promise.resolve().then(() => window.fetch(audUrl)).then((resp) => {
+        if (!resp || !resp.ok || typeof resp.text !== "function") return false;
+        return resp.text().then((text) => {
+          if (text && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+            return emitDecryptedAudio(audUrl, text, { prefetched: true, decrypted: true });
+          }
+          return false;
+        });
+      }).catch(() => false).then((ok) => {
+        if (canon) inFlightPrefetchAudioUrls.delete(canon);
+        if (ok || (canon && capturedAudioUrls.has(canon))) return true;
+        return tryDecryptWithPageXHR(audUrl);
+      });
+    }
+    return tryDecryptWithPageXHR(audUrl);
+  }
+
+  function tryDecryptWithPageXHR(audUrl) {
+    const canon = canonicalMediaUrl(audUrl);
+    if (canon && capturedAudioUrls.has(canon)) return Promise.resolve(true);
+    if (XMLHttpRequest.prototype.open === ourXHROpen && XMLHttpRequest.prototype.send === ourXHRSend) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (canon) inFlightPrefetchAudioUrls.delete(canon);
+        resolve(ok);
+      };
+      try {
+        if (canon) inFlightPrefetchAudioUrls.add(canon);
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", audUrl, true);
+        xhr.addEventListener("load", () => {
+          try {
+            let text = (!xhr.responseType || xhr.responseType === "text") && typeof xhr.responseText === "string"
+              ? xhr.responseText
+              : decodeUtf8Bytes(toUint8(xhr.response));
+            if (text && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+              finish(emitDecryptedAudio(audUrl, text, { prefetched: true, decrypted: true }));
+              return;
+            }
+          } catch (_) {}
+          finish(false);
+        });
+        xhr.addEventListener("error", () => finish(false));
+        xhr.addEventListener("abort", () => finish(false));
+        xhr.send();
+      } catch (_) {
+        finish(false);
+      }
     });
   }
 
-  function inferSubtitleLabel(url) {
-    const low = (url || "").toLowerCase();
-    if (/(^|[_\-/.])(eng|english|en)([_\-/.0-9]|$)/i.test(low)) return "English";
-    if (/(^|[_\-/.])(spa|spanish|es)([_\-/.0-9]|$)/i.test(low)) return "Spanish";
-    if (/(^|[_\-/.])(fre|fra|french|fr)([_\-/.0-9]|$)/i.test(low)) return "French";
-    if (/(^|[_\-/.])(ger|deu|german|de)([_\-/.0-9]|$)/i.test(low)) return "German";
-    if (/(^|[_\-/.])(jpn|japanese|ja)([_\-/.0-9]|$)/i.test(low)) return "Japanese";
-    if (/(^|[_\-/.])(por|portuguese|pt)([_\-/.0-9]|$)/i.test(low)) return "Portuguese";
-    if (/(^|[_\-/.])(ara|arabic|ar)([_\-/.0-9]|$)/i.test(low)) return "Arabic";
-    if (/(^|[_\-/.])(ita|italian|it)([_\-/.0-9]|$)/i.test(low)) return "Italian";
+  function tryDecryptEncryptedAudio(audUrl) {
+    const canon = canonicalMediaUrl(audUrl);
+    if (!canon || capturedAudioUrls.has(canon)) return Promise.resolve(true);
+    const entry = pendingEncryptedAudioMap.get(canon);
+    if (!entry) return Promise.resolve(false);
+
+    return tryDecryptBytesWithWebCrypto(entry.url, entry.rawBytes, entry.rawText).then((ok) => {
+      if (ok || capturedAudioUrls.has(canon)) return true;
+      return tryDecryptWithHlsLoader(entry.url, entry);
+    }).then((ok) => {
+      if (ok || capturedAudioUrls.has(canon)) return true;
+      return tryDecryptWithPageTransport(entry.url);
+    }).then((ok) => {
+      if (ok || capturedAudioUrls.has(canon)) return true;
+      if (entry.retryCount < 2) {
+        entry.retryCount += 1;
+        setTimeout(() => {
+          if (!capturedAudioUrls.has(canon)) tryDecryptEncryptedAudio(entry.url);
+        }, entry.retryCount === 1 ? 1200 : 3000);
+      }
+      return false;
+    });
+  }
+
+  function prefetchTokenizedAudioTrack(audUrl, meta = {}) {
+    const canon = canonicalMediaUrl(audUrl);
+    if (!origFetch || !audUrl || (canon && capturedAudioUrls.has(canon)) || prefetchedAudioUrls.has(audUrl) || prefetchedAudioUrls.size >= 12) return;
+    prefetchedAudioUrls.add(audUrl);
+    const fetchPayload = (opts) => origFetch(audUrl, opts).then((resp) => {
+      if (!resp) return { ok: false, status: 0, text: "", bytes: null };
+      if (!resp.ok) return { ok: false, status: resp.status, text: "", bytes: null };
+      if (typeof resp.arrayBuffer === "function") {
+        return resp.arrayBuffer().then((buf) => {
+          const bytes = new Uint8Array(buf);
+          return { ok: true, status: resp.status, text: decodeUtf8Bytes(bytes), bytes };
+        });
+      }
+      if (typeof resp.text === "function") {
+        return resp.text().then((text) => ({
+          ok: true,
+          status: resp.status,
+          text: text || "",
+          bytes: typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text || "") : null
+        }));
+      }
+      return { ok: false, status: resp.status, text: "", bytes: null };
+    });
+    fetchPayload(undefined).then((res) => {
+      if (!res.ok && (res.status === 401 || res.status === 403)) {
+        return fetchPayload({ credentials: "include" });
+      }
+      return res;
+    }).then((res) => {
+      if (!res || !res.ok) {
+        // Custom hls.js xhrSetup/fetchSetup or page fetch override may add required auth headers
+        if (res && (res.status === 400 || res.status === 401 || res.status === 403)) {
+          if (canon) {
+            pendingEncryptedAudioMap.set(canon, {
+              url: audUrl,
+              groupId: meta.groupId || "",
+              trackIndex: typeof meta.trackIndex === "number" ? meta.trackIndex : 0,
+              rawBytes: null,
+              rawText: "",
+              retryCount: 0
+            });
+          }
+          tryDecryptEncryptedAudio(audUrl);
+        } else {
+          prefetchedAudioUrls.delete(audUrl);
+        }
+        return;
+      }
+      const text = res.text;
+      if (text && text.length <= 180000 && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+        emitDecryptedAudio(audUrl, text, { prefetched: true, decrypted: false, plaintextDirect: true });
+      } else {
+        // Non-#EXTM3U payload on HTTP 200 means this audio playlist is encrypted:
+        // guard against passing raw ciphertext to LocalMediaProxy, then try generic in-page decryption!
+        emit({ kind: "encrypted_audio_ref", url: audUrl });
+        if (canon && res.bytes && res.bytes.length <= 300000) {
+          pendingEncryptedAudioMap.set(canon, {
+            url: audUrl,
+            groupId: meta.groupId || "",
+            trackIndex: typeof meta.trackIndex === "number" ? meta.trackIndex : 0,
+            rawBytes: res.bytes,
+            rawText: text || "",
+            retryCount: 0
+          });
+          tryDecryptEncryptedAudio(audUrl);
+        }
+      }
+    }).catch(() => {
+      prefetchedAudioUrls.delete(audUrl);
+    });
+  }
+
+  function reportSubtitle(rawUrl, label, language, source = "network", sampleText = "") {
+    const url = toAbsURL(rawUrl);
+    if (!url) return;
+    if (/thumb|sprite|preview|bif|storyboard|chapter|seek/i.test(url) && !/sub|cap|eng|en\b/i.test(url)) return;
+    const explicitLabel = (label || "").trim();
+    const explicitLang = (language || "").trim();
+    const inferredLang = explicitLang || inferSubtitleLang(url, explicitLabel, sampleText);
+    const finalLabel = explicitLabel || inferSubtitleLabel(url, inferredLang);
+    emit({
+      kind: "subtitle",
+      url,
+      label: finalLabel,
+      language: inferredLang || "und",
+      source,
+      hasExplicitMeta: Boolean(explicitLabel || explicitLang)
+    });
+  }
+
+  function sniffScriptLanguage(sampleText) {
+    if (!sampleText || typeof sampleText !== "string") return "";
+    // Strip WebVTT/ASS headers and timestamps before checking character script
+    const body = sampleText.slice(0, 6000).replace(/^WEBVTT.*$/im, "").replace(/\d{1,2}:\d{2}[:.,\d\s\->]+/g, " ");
+    const han = (body.match(/[\u4E00-\u9FFF]/g) || []).length;
+    const kana = (body.match(/[\u3040-\u30FF]/g) || []).length;
+    const hangul = (body.match(/[\uAC00-\uD7AF]/g) || []).length;
+    const arabic = (body.match(/[\u0600-\u06FF]/g) || []).length;
+    const cyrillic = (body.match(/[\u0400-\u04FF]/g) || []).length;
+    if (kana >= 8) return "ja";
+    if (han >= 12 && kana < 4) return "zh";
+    if (hangul >= 10) return "ko";
+    if (arabic >= 12) return "ar";
+    if (cyrillic >= 15) return "ru";
+    return "";
+  }
+
+  function urlPathOnly(url) {
+    try {
+      return new URL(url).pathname.toLowerCase();
+    } catch (_) {
+      return String(url || "").split(/[?#]/)[0].toLowerCase();
+    }
+  }
+
+  function matchLangText(text, isPath = false) {
+    const s = String(text || "").toLowerCase().trim();
+    if (!s) return "";
+    // Non-alphanumeric boundary helper (never allows trailing digits like hex hashes id9b/zh3f)
+    const tok = (pat) => new RegExp(`(?:^|[^a-z0-9])(?:${pat})(?:$|[^a-z0-9])`).test(s);
+    if (/chinese|mandarin|cantonese|simplified|traditional|中文|简体|簡體|繁體|繁体|简中|繁中|中字|国语|國語|汉语|漢語|华语|華語|粵語|粤语|双语|雙語/.test(s) ||
+        tok("zh(?:[-_](?:cn|tw|hk|sg|hans|hant))?|zhcn|zhtw|zho|chi|chs|cht|cmn|yue|hans|hant|cn")) return "zh";
+    if (/arabic|العربية/.test(s) || tok("ara|ar")) return "ar";
+    if (/spanish|español/.test(s) || tok("spa|es(?:[-_](?:419|es|la|mx))?")) return "es";
+    if (/french|français/.test(s) || tok("fra|fre|fr(?:[-_](?:fr|ca))?")) return "fr";
+    if (/german|deutsch/.test(s) || tok("deu|ger|de(?:[-_]de)?")) return "de";
+    if (/japanese|日本語/.test(s) || tok("jpn|ja(?:[-_]jp)?|jp")) return "ja";
+    if (/korean|한국어/.test(s) || tok("kor|ko(?:[-_]kr)?")) return "ko";
+    if (/portuguese|português/.test(s) || tok("por|pt(?:[-_](?:br|pt))?")) return "pt";
+    if (/italian|italiano/.test(s) || tok("ita|it(?:[-_]it)?")) return "it";
+    if (/russian|русский/.test(s) || tok("rus|ru(?:[-_]ru)?")) return "ru";
+    if (/indonesian|bahasa/.test(s) || (!isPath && tok("ind|id")) || tok("ind")) return "id";
+    if (/vietnamese|tiếng việt/.test(s) || tok("vie|vi")) return "vi";
+    if (/thai|ไทย/.test(s) || tok("tha|th")) return "th";
+    if (/turkish|türkçe/.test(s) || tok("tur|tr")) return "tr";
+    if (/polish|polski/.test(s) || tok("pol|pl")) return "pl";
+    if (/romanian|română/.test(s) || tok("ron|rum|ro")) return "ro";
+    if (/english/.test(s) || tok("eng|en(?:[-_](?:us|gb|uk|au|ca))?")) return "en";
+    return "";
+  }
+
+  function inferSubtitleLabel(url, inferredLang = "") {
+    const langMap = {
+      en: "English", zh: "Chinese", es: "Spanish", fr: "French", de: "German",
+      ja: "Japanese", ko: "Korean", pt: "Portuguese", ar: "Arabic", it: "Italian",
+      ru: "Russian", id: "Indonesian", vi: "Vietnamese", th: "Thai", tr: "Turkish",
+      pl: "Polish", ro: "Romanian"
+    };
+    const lang = inferredLang || matchLangText(urlPathOnly(url), true);
+    if (lang && langMap[lang]) return langMap[lang];
     try {
       const seg = new URL(url).pathname.split("/").pop() || "Subtitles";
       return seg.replace(/\.(vtt|srt|ass|ssa)$/i, "");
@@ -328,44 +1166,204 @@
     }
   }
 
-  function inferSubtitleLang(url, label) {
-    const s = `${label || ""} ${url || ""}`.toLowerCase();
-    if (/english|\beng\b|[_\-/.]en([_\-/.0-9]|$)/.test(s)) return "en";
-    if (/spanish|\bspa\b|[_\-/.]es([_\-/.0-9]|$)/.test(s)) return "es";
-    if (/french|\bfra\b|\bfre\b|[_\-/.]fr([_\-/.0-9]|$)/.test(s)) return "fr";
-    if (/german|\bdeu\b|\bger\b|[_\-/.]de([_\-/.0-9]|$)/.test(s)) return "de";
-    if (/japanese|\bjpn\b|[_\-/.]ja([_\-/.0-9]|$)/.test(s)) return "ja";
-    return "en";
+  function inferSubtitleLang(url, label, sampleText = "") {
+    // Strict precedence: explicit label -> script sniff -> URL pathname (never hostname/TLD!)
+    const fromLabel = matchLangText(label, false);
+    if (fromLabel) return fromLabel;
+    const fromScript = sniffScriptLanguage(sampleText);
+    if (fromScript) return fromScript;
+    const fromPath = matchLangText(urlPathOnly(url), true);
+    if (fromPath) return fromPath;
+    return "und";
   }
 
-  function extractSubtitlesFromJSON(text, baseUrl) {
-    if (!text || text.length > 300000) return;
-    if (!/\.(vtt|srt|ass|ssa)/i.test(text) && !/"tracks"|"subtitles"|"captions"/i.test(text)) return;
+  function parseNumericSeconds(val) {
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    if (typeof val === "string") {
+      const s = val.trim();
+      if (!s) return NaN;
+      if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+      const parts = s.split(":").map(Number);
+      if (parts.every((n) => Number.isFinite(n))) {
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      }
+    }
+    return NaN;
+  }
+
+  function classifyChapterTitle(rawTitle, durationSec) {
+    const t = String(rawTitle || "").toLowerCase().trim();
+    if (!t) return null;
+    const has = (...words) => words.some((w) => t.includes(w));
+    const hasWord = (w) => new RegExp(`(^|[^a-z])${w}([^a-z]|$)`).test(t);
+    if (has("opening", "theme") || hasWord("op")) return "opening";
+    if (has("outro", "closing", "credits", "credit", "ending") || hasWord("ed")) return "ending";
+    if (has("intro")) {
+      // Guard against falsely classifying a long cold-open story "Intro" as a skippable opening
+      if (Number.isFinite(durationSec) && durationSec >= 35 && durationSec <= 125) return "opening";
+      return null;
+    }
+    if (has("recap", "previously") && !has("prologue")) return "recap";
+    if (has("next episode", "on the next", "preview", "to be continued")) return "preview";
+    return null;
+  }
+
+  function reportSkipSegments(rawList) {
+    if (!Array.isArray(rawList) || !rawList.length) return;
+    const clean = [];
+    for (const seg of rawList) {
+      if (!seg || typeof seg !== "object") continue;
+      const start = parseNumericSeconds(seg.start);
+      const end = parseNumericSeconds(seg.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      if (start < 0 || end <= start || end - start < 5 || end > 28800) continue;
+      if (start === 0 && end === 0) continue;
+      const kind = String(seg.kind || "").toLowerCase();
+      if (!["opening", "ending", "recap", "preview", "post_credits"].includes(kind)) continue;
+      const roundedStart = Math.round(start * 100) / 100;
+      const roundedEnd = Math.round(end * 100) / 100;
+      const sig = `${kind}|${roundedStart}|${roundedEnd}`;
+      if (seenSkipSigs.has(sig)) continue;
+      seenSkipSigs.add(sig);
+      clean.push({
+        kind,
+        start: roundedStart,
+        end: roundedEnd,
+        title: typeof seg.title === "string" ? seg.title.slice(0, 64) : ""
+      });
+    }
+    if (clean.length) {
+      emit({ kind: "skip_segments", segments: clean });
+    }
+  }
+
+  function reportChapterTrack(rawUrl) {
+    const abs = toAbsURL(rawUrl);
+    if (!abs || seenSkipSigs.has(`chtrack|${abs}`)) return;
+    seenSkipSigs.add(`chtrack|${abs}`);
+    emit({ kind: "chapter_track", url: abs });
+  }
+
+  function looksLikeSubtitleOrSkipJSON(text) {
+    if (!text || typeof text !== "string" || text.length < 24 || text.length > 300000) return false;
+    let first = "";
+    for (let i = 0; i < text.length && i < 32; i++) {
+      const ch = text.charCodeAt(i);
+      if (ch > 32) { first = text[i]; break; }
+    }
+    if (first !== "{" && first !== "[") return false;
+    return /\.(?:vtt|srt|ass|ssa)/i.test(text) || /"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text);
+  }
+
+  function extractSubtitlesFromParsedObj(obj, baseUrl) {
+    if (!obj || typeof obj !== "object") return;
     try {
-      const obj = JSON.parse(text);
+      const foundSegments = [];
+      const tryRangeObj = (val, kind, title) => {
+        if (!val || typeof val !== "object" || Array.isArray(val)) return;
+        const start = parseNumericSeconds(val.start ?? val.startTime ?? val.start_sec ?? val.from);
+        const end = parseNumericSeconds(val.end ?? val.endTime ?? val.end_sec ?? val.to);
+        if (Number.isFinite(start) && Number.isFinite(end) && end > start && !(start === 0 && end === 0)) {
+          foundSegments.push({ kind, start, end, title: title || "" });
+        }
+      };
       const visit = (node, depth) => {
-        if (!node || depth > 6) return;
+        if (!node || depth > 8) return;
         if (Array.isArray(node)) {
           for (const item of node) visit(item, depth + 1);
           return;
         }
         if (typeof node === "object") {
-          const fileUrl = node.file || node.url || node.src || node.uri;
+          const fileUrl = node.file || node.url || node.src || node.uri || node.link || node.path;
           const kind = String(node.kind || node.type || "").toLowerCase();
-          if (typeof fileUrl === "string" && (SUB_EXT_RE.test(fileUrl) || kind === "captions" || kind === "subtitles")) {
+          if (typeof fileUrl === "string" && kind === "chapters") {
+            try {
+              reportChapterTrack(new URL(fileUrl, baseUrl).href);
+            } catch (_) {}
+          } else if (typeof fileUrl === "string" && (SUB_EXT_RE.test(fileUrl) || kind === "captions" || kind === "caption" || kind === "subtitles" || kind === "subtitle")) {
             if (kind !== "thumbnails" && kind !== "metadata") {
               try {
                 const abs = new URL(fileUrl, baseUrl).href;
-                reportSubtitle(abs, node.label || node.name || node.title || "", node.lang || node.language || node.srclang || "");
+                reportSubtitle(
+                  abs,
+                  node.label || node.name || node.title || node.display || node.lang_name || "",
+                  node.lang || node.language || node.srclang || node.langCode || node.languageCode || node.code || node.locale || "",
+                  "json"
+                );
               } catch (_) {}
             }
           }
+          // Support language-keyed subtitle maps: { "en": "sub_1.vtt", "zh-CN": "sub_0.vtt" }
+          for (const k of Object.keys(node)) {
+            const val = node[k];
+            if (typeof val === "string" && SUB_EXT_RE.test(val) && !/^(?:file|url|src|uri|link|path)$/i.test(k)) {
+              try {
+                const abs = new URL(val, baseUrl).href;
+                const keyLang = matchLangText(k, false);
+                reportSubtitle(abs, keyLang ? "" : k, keyLang || k, "json");
+              } catch (_) {}
+            }
+          }
+
+          // Generic direct intro/outro/opening/ending/recap objects
+          tryRangeObj(node.intro, "opening", "Opening");
+          tryRangeObj(node.opening, "opening", "Opening");
+          tryRangeObj(node.op, "opening", "Opening");
+          tryRangeObj(node.outro, "ending", "Ending");
+          tryRangeObj(node.ending, "ending", "Ending");
+          tryRangeObj(node.ed, "ending", "Ending");
+          tryRangeObj(node.recap, "recap", "Recap");
+
+          // Generic chapters array: [{ title/name/label, start/startTime, end/endTime }]
+          if (Array.isArray(node.chapters)) {
+            for (const ch of node.chapters) {
+              if (!ch || typeof ch !== "object") continue;
+              const start = parseNumericSeconds(ch.start ?? ch.startTime ?? ch.start_sec);
+              const end = parseNumericSeconds(ch.end ?? ch.endTime ?? ch.end_sec);
+              const chTitle = ch.title || ch.name || ch.label || "";
+              const mapped = classifyChapterTitle(chTitle, end - start);
+              if (mapped && Number.isFinite(start) && Number.isFinite(end) && end > start) {
+                foundSegments.push({ kind: mapped, start, end, title: chTitle });
+              }
+            }
+          }
+
+          // Generic skipTimes / skip_times array
+          const skipArr = Array.isArray(node.skipTimes) ? node.skipTimes : (Array.isArray(node.skip_times) ? node.skip_times : null);
+          if (skipArr) {
+            for (const entry of skipArr) {
+              if (!entry || typeof entry !== "object") continue;
+              const rawType = String(entry.skipType || entry.type || entry.kind || "").toLowerCase();
+              const mapped =
+                rawType === "op" || rawType === "mixed-op" || rawType === "intro" || rawType === "opening" ? "opening" :
+                rawType === "ed" || rawType === "mixed-ed" || rawType === "outro" || rawType === "ending" ? "ending" :
+                rawType === "recap" ? "recap" :
+                rawType === "post_credits" || rawType === "post-credits" ? "post_credits" : null;
+              if (!mapped) continue;
+              const iv = entry.interval && typeof entry.interval === "object" ? entry.interval : entry;
+              tryRangeObj(iv, mapped, entry.title || "");
+            }
+          }
+
           for (const k of Object.keys(node)) {
             visit(node[k], depth + 1);
           }
         }
       };
       visit(obj, 0);
+      if (foundSegments.length) {
+        reportSkipSegments(foundSegments);
+      }
+    } catch (_) {}
+  }
+
+  function extractSubtitlesFromJSON(text, baseUrl) {
+    if (!text || text.length > 300000) return;
+    if (!/\.(vtt|srt|ass|ssa)/i.test(text) && !/"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text)) return;
+    try {
+      const obj = origJSONParse ? origJSONParse(text) : JSON.parse(text);
+      extractSubtitlesFromParsedObj(obj, baseUrl);
     } catch (_) {
       // Fallback regex scan for quoted subtitle URLs inside JS/JSON payloads
       const re = /https?:\/\/[^\s"'<>\\]+\.(?:vtt|srt|ass|ssa)(?:\?[^\s"'<>\\]*)?/gi;
@@ -406,6 +1404,16 @@
     return /[?&](?:token|sig|signature|expires|exp|auth|key)=|eyJ[A-Za-z0-9_-]{10,}/i.test(url);
   }
 
+  function hasPathTokenURL(url) {
+    if (!url || typeof url !== "string") return false;
+    try {
+      const segs = new URL(url).pathname.split("/").filter(Boolean);
+      return segs.some((s) => s.length >= 24 && /[A-Za-z]/.test(s) && /[0-9_-]/.test(s));
+    } catch (_) {
+      return false;
+    }
+  }
+
   function reportCandidate(rawUrl, meta = {}) {
     if (maybeDecodeDataURI(rawUrl)) return;
     const url = toAbsURL(rawUrl);
@@ -420,11 +1428,13 @@
 
     // Never let audio-only playlists (e.g. /audio/native.m3u8 from PerformanceObserver/fetch) pollute the video picker!
     if (!meta.isMaster && (meta.isAudioOnly || looksAudioOnlyURL(url))) {
+      const inferredLang = inferSubtitleLang(url, "");
+      const inferredLabel = inferredLang !== "und" ? inferSubtitleLabel(url) : "Audio";
       emit({
         kind: "audio_track_ref",
         url,
-        label: "Audio",
-        language: ""
+        label: inferredLabel,
+        language: inferredLang !== "und" ? inferredLang : ""
       });
       return;
     }
@@ -466,60 +1476,167 @@
     });
   }
 
-  function handleDecryptedManifest(text) {
+  function handleDecryptedManifest(text, explicitBaseUrl = "") {
     if (!text || text.length < 20 || text.length > 250000) return;
     if (text.indexOf("#EXTM3U") === -1) return;
     if (text.indexOf("#EXT-X-STREAM-INF") === -1 && text.indexOf("#EXTINF:") === -1) return;
 
-    const hash = `${text.length}:${text.slice(0, 64)}:${text.slice(-48)}`;
+    const mid = Math.floor(text.length / 2);
+    const hash = `${text.length}:${text.slice(0, 64)}:${text.slice(mid, mid + 64)}:${text.slice(-48)}`;
     if (seenDecryptedHashes.has(hash)) return;
     seenDecryptedHashes.add(hash);
 
-    const freshActive = (activeDecryptSourceUrl && Date.now() - activeDecryptSourceAt < 2500) ? activeDecryptSourceUrl : "";
-    if (freshActive) {
-      activeDecryptSourceUrl = "";
-      activeDecryptSourceAt = 0;
+    const now = Date.now();
+    const isMasterText = text.indexOf("#EXT-X-STREAM-INF") !== -1;
+    let textLooksAudio = false;
+    let textHasVideoTok = false;
+    if (!isMasterText) {
+      const mLines = text.split(/\r?\n/);
+      let firstSeg = "";
+      let mapUri = "";
+      for (let i = 0; i < mLines.length && (!firstSeg || !mapUri); i++) {
+        const ml = mLines[i].trim();
+        if (!ml) continue;
+        if (!mapUri && ml.startsWith("#EXT-X-MAP:")) {
+          const mm = ml.match(/URI="([^"]+)"/i);
+          if (mm) mapUri = mm[1];
+        } else if (!firstSeg && !ml.startsWith("#")) {
+          firstSeg = ml;
+        }
+      }
+      const segSample = `${urlFilename(mapUri)} ${urlFilename(firstSeg)}`.toLowerCase();
+      textHasVideoTok = /[-_]v[1-9](?:[-_.]|$)/.test(segSample);
+      textLooksAudio =
+        /[-_]v0(?:[-_.]|$)/.test(segSample) ||
+        (/[-_]a\d+(?:[-_.]|$)/.test(segSample) && !textHasVideoTok) ||
+        (/\b(audio|aac|m4a|opus|mp4a)\b/.test(segSample) && !/\b(video|avc|h264|hevc|1080|720|480)\b/.test(segSample));
     }
-    const queuedUrl = !freshActive && pendingEncryptedQueue.length > 0 ? pendingEncryptedQueue.shift() : "";
-    const baseUrl = freshActive || queuedUrl || lastEncryptedManifestUrl || lastMediaRequestUrl || location.href;
-    const parsed = parseM3U8(text, baseUrl);
-    if (!parsed) return;
 
+    const freshVideo = (activeDecryptVideoUrl && now - activeDecryptVideoAt < 2500) ? activeDecryptVideoUrl : "";
+    const freshAudio = (activeDecryptAudioUrl && now - activeDecryptAudioAt < 2500) ? activeDecryptAudioUrl : "";
+    const freshPrefetchAudio = (activePrefetchAudioUrl && now - activePrefetchAudioAt < 8000) ? activePrefetchAudioUrl : "";
+    const freshActive = (activeDecryptSourceUrl && now - activeDecryptSourceAt < 2500) ? activeDecryptSourceUrl : "";
+
+    let pickedActive = "";
+    if (!explicitBaseUrl) {
+      if (isMasterText || textHasVideoTok) {
+        pickedActive = freshVideo || freshActive;
+      } else if (textLooksAudio) {
+        pickedActive = freshAudio || freshPrefetchAudio || freshActive;
+      } else {
+        pickedActive = freshActive || freshVideo || freshAudio || freshPrefetchAudio;
+      }
+      if (pickedActive) {
+        if (pickedActive === activeDecryptSourceUrl) { activeDecryptSourceUrl = ""; activeDecryptSourceAt = 0; }
+        if (pickedActive === activeDecryptVideoUrl) { activeDecryptVideoUrl = ""; activeDecryptVideoAt = 0; }
+        if (pickedActive === activeDecryptAudioUrl) { activeDecryptAudioUrl = ""; activeDecryptAudioAt = 0; }
+        const qIdx = pendingEncryptedQueue.indexOf(pickedActive);
+        if (qIdx !== -1) pendingEncryptedQueue.splice(qIdx, 1);
+      }
+    }
+    const queuedUrl = (!explicitBaseUrl && !pickedActive && pendingEncryptedQueue.length > 0) ? pendingEncryptedQueue.shift() : "";
+    const baseUrl = explicitBaseUrl || pickedActive || queuedUrl || lastEncryptedManifestUrl || lastMediaRequestUrl || location.href;
     const anchorBase = baseUrl.split("#")[0];
+    const alreadyPlaintext = plaintextManifestUrls.has(canonicalMediaUrl(anchorBase));
+    const parsed = parseM3U8(text, baseUrl, !alreadyPlaintext);
+    if (!parsed) return;
 
     // If this decrypted playlist is an audio-only HLS rendition (e.g. #EXT-X-MEDIA:TYPE=AUDIO or -v0-a1 segments),
     // report it as a separate audio track so LocalMediaProxy can mux it with the video playlist via a synthesized master!
     if (parsed.isMedia && parsed.isAudioOnly) {
-      emit({
-        kind: "decrypted_audio",
-        url: `${anchorBase}#safaricast-audio-${seenDecryptedHashes.size}.m3u8`,
-        baseUrl: anchorBase,
-        audioManifest: text,
-        duration: parsed.duration || 0
+      const isPrefetch = matchesUrlSet(inFlightPrefetchAudioUrls, anchorBase);
+      emitDecryptedAudio(anchorBase, text, {
+        urlOverride: `${anchorBase}#safaricast-audio-${seenDecryptedHashes.size}.m3u8`,
+        prefetched: isPrefetch,
+        decrypted: !alreadyPlaintext
       });
       return;
     }
 
-    // Create a stable synthetic key tied to the real CDN URL (so relative segment URIs resolve cleanly)
+    // Create a stable synthetic key tied to the real CDN URL (so relative segment URIs resolve cleanly).
+    // If this exact URL was already confirmed plaintext via fetch/XHR, tag as "fetch_decoded" so it never poisons encryptedHosts!
     const syntheticUrl = `${anchorBase}#safaricast-decrypted-${seenDecryptedHashes.size}.m3u8`;
 
     reportCandidate(syntheticUrl, {
       contentType: "application/x-mpegurl",
-      source: "decrypted_m3u8",
+      source: alreadyPlaintext ? "fetch_decoded" : "decrypted_m3u8",
       inlineManifest: text,
       ...parsed
     });
   }
 
-  // Generic hooks for client-side decrypted HLS manifests (e.g. WebCrypto / JS decrypted .m3u8)
+  // Generic hooks for client-side decrypted HLS manifests & configs (e.g. WebCrypto / JS decrypted .m3u8 / JSON)
+  if (origObjectAssign) {
+    try {
+      Object.assign = function (target, source) {
+        const res = origObjectAssign.apply(Object, arguments);
+        if (res && typeof res === "object") {
+          try {
+            if (typeof res.pLoader === "function" || typeof res.loader === "function") {
+              rememberHlsConfig(res);
+            }
+          } catch (_) {}
+        }
+        return res;
+      };
+    } catch (_) {}
+  }
+
+  if (subtleTarget && origSubtleDecrypt) {
+    try {
+      subtleTarget.decrypt = function (algorithm, key, data) {
+        const dataBytes = toUint8(data);
+        const promise = origSubtleDecrypt.apply(this, arguments);
+        if (promise && typeof promise.then === "function") {
+          promise.then((plainBuf) => {
+            try {
+              const plainBytes = toUint8(plainBuf);
+              if (!plainBytes || plainBytes.length < 20 || plainBytes.length > 300000) return;
+              const decoded = decodeUtf8Bytes(plainBytes);
+              if (!decoded) return;
+              if (decoded.indexOf("#EXTM3U") !== -1) {
+                if (dataBytes) learnWebCryptoRecipe(algorithm, key, dataBytes);
+                handleDecryptedManifest(decoded);
+              } else if (looksLikeSubtitleOrSkipJSON(decoded)) {
+                extractSubtitlesFromJSON(decoded, location.href);
+              }
+            } catch (_) {}
+          }, () => {});
+        }
+        return promise;
+      };
+    } catch (_) {}
+  }
+
   if (origTextDecode) {
     try {
       TextDecoder.prototype.decode = function () {
         const out = origTextDecode.apply(this, arguments);
-        if (typeof out === "string" && out.length >= 20 && out.length <= 250000 && out.indexOf("#EXTM3U") !== -1) {
-          handleDecryptedManifest(out);
+        if (typeof out === "string" && out.length >= 20 && out.length <= 300000) {
+          if (out.indexOf("#EXTM3U") !== -1) {
+            handleDecryptedManifest(out);
+          } else if (looksLikeSubtitleOrSkipJSON(out)) {
+            extractSubtitlesFromJSON(out, location.href);
+          }
         }
         return out;
+      };
+    } catch (_) {}
+  }
+
+  if (origJSONParse) {
+    try {
+      JSON.parse = function (text, reviver) {
+        const res = origJSONParse.apply(JSON, arguments);
+        if (!inJsonScan && typeof text === "string" && looksLikeSubtitleOrSkipJSON(text)) {
+          inJsonScan = true;
+          try {
+            extractSubtitlesFromParsedObj(res, location.href);
+          } finally {
+            inJsonScan = false;
+          }
+        }
+        return res;
       };
     } catch (_) {}
   }
@@ -556,9 +1673,13 @@
           if (obj && typeof obj.text === "function" && obj.size >= 20 && obj.size <= 250000) {
             const t = (obj.type || "").toLowerCase();
             if (!t || t.includes("mpegurl") || t.includes("text") || t.includes("octet-stream")) {
+              // Capture source URL synchronously before async Blob.text() resolves!
+              const capturedBase = (activeDecryptSourceUrl && Date.now() - activeDecryptSourceAt < 2500)
+                ? activeDecryptSourceUrl
+                : (lastEncryptedManifestUrl || lastMediaRequestUrl || "");
               obj.text().then((txt) => {
                 if (txt && txt.indexOf("#EXTM3U") !== -1) {
-                  handleDecryptedManifest(txt);
+                  handleDecryptedManifest(txt, capturedBase);
                 }
               }).catch(() => {});
             }
@@ -573,13 +1694,27 @@
     const abs = toAbsURL(rawUrl);
     if (!abs) return;
     if (SEGMENT_EXT_RE.test(abs)) return;
+    const isAudioUrl = matchesUrlSet(masterAudioUrls, abs) || looksAudioOnlyURL(abs);
+    if (matchesUrlSet(inFlightPrefetchAudioUrls, abs)) {
+      activePrefetchAudioUrl = abs;
+      activePrefetchAudioAt = Date.now();
+      return;
+    }
     if (
       /\.m3u8(\?|$)/i.test(abs) ||
-      matchesUrlSet(masterAudioUrls, abs) ||
+      isAudioUrl ||
       matchesUrlSet(masterVideoUrls, abs)
     ) {
+      const now = Date.now();
       activeDecryptSourceUrl = abs;
-      activeDecryptSourceAt = Date.now();
+      activeDecryptSourceAt = now;
+      if (isAudioUrl) {
+        activeDecryptAudioUrl = abs;
+        activeDecryptAudioAt = now;
+      } else {
+        activeDecryptVideoUrl = abs;
+        activeDecryptVideoAt = now;
+      }
     }
   }
 
@@ -591,8 +1726,24 @@
         configurable: true,
         enumerable: respDesc.enumerable,
         get: function () {
-          try { notePlaylistResponseRead(this.responseURL || this.__scUrl || ""); } catch (_) {}
-          return respDesc.get.call(this);
+          const val = respDesc.get.call(this);
+          try {
+            const url = this.responseURL || this.__scUrl || "";
+            notePlaylistResponseRead(url);
+            if (url && !matchesUrlSet(inFlightPrefetchAudioUrls, url) && (/\.m3u8(\?|$)/i.test(url) || matchesUrlSet(masterAudioUrls, url) || matchesUrlSet(masterVideoUrls, url))) {
+              if (typeof val === "string" && val.length > 0 && val.length <= 300000 && val.indexOf("#EXTM3U") === -1) {
+                const enc = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(val) : null;
+                if (enc) recordEncryptedPayload(url, enc, val);
+              } else {
+                const bytes = toUint8(val);
+                if (bytes && bytes.length > 0 && bytes.length <= 300000) {
+                  const dec = decodeUtf8Bytes(bytes);
+                  if (!dec || dec.indexOf("#EXTM3U") === -1) recordEncryptedPayload(url, bytes, dec);
+                }
+              }
+            }
+          } catch (_) {}
+          return val;
         }
       });
     }
@@ -602,8 +1753,18 @@
         configurable: true,
         enumerable: respTextDesc.enumerable,
         get: function () {
-          try { notePlaylistResponseRead(this.responseURL || this.__scUrl || ""); } catch (_) {}
-          return respTextDesc.get.call(this);
+          const val = respTextDesc.get.call(this);
+          try {
+            const url = this.responseURL || this.__scUrl || "";
+            notePlaylistResponseRead(url);
+            if (typeof val === "string" && val.length > 0 && val.length <= 300000 && val.indexOf("#EXTM3U") === -1 &&
+                (/\.m3u8(\?|$)/i.test(url) || matchesUrlSet(masterAudioUrls, url) || matchesUrlSet(masterVideoUrls, url)) &&
+                !matchesUrlSet(inFlightPrefetchAudioUrls, url)) {
+              const enc = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(val) : null;
+              if (enc) recordEncryptedPayload(url, enc, val);
+            }
+          } catch (_) {}
+          return val;
         }
       });
     }
@@ -613,15 +1774,17 @@
   // Network Hooks: fetch + XHR + PerformanceObserver
   // -------------------------------------------------------
   if (origFetch) {
-    window.fetch = function (input, init) {
+    ourFetchWrapper = function (input, init) {
       const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
       const absReq = toAbsURL(reqUrl);
-      if (absReq && (/\.m3u8(\?|$)/i.test(absReq) || matchesUrlSet(masterAudioUrls, absReq) || matchesUrlSet(masterVideoUrls, absReq))) {
+      const isOwnPrefetchReq = absReq ? matchesUrlSet(inFlightPrefetchAudioUrls, absReq) : false;
+      if (absReq && !isOwnPrefetchReq && (/\.m3u8(\?|$)/i.test(absReq) || matchesUrlSet(masterAudioUrls, absReq) || matchesUrlSet(masterVideoUrls, absReq))) {
         lastMediaRequestUrl = absReq;
       }
       const p = origFetch(input, init).then((resp) => {
         try {
           const finalUrl = resp.url || reqUrl;
+          const isOwnPrefetch = matchesUrlSet(inFlightPrefetchAudioUrls, finalUrl);
           const lower = (finalUrl || "").toLowerCase();
           const ct = (resp.headers && resp.headers.get("content-type")) || "";
           const ctLower = ct.toLowerCase();
@@ -637,6 +1800,10 @@
                 resp.text = function () {
                   return origText().then((val) => {
                     notePlaylistResponseRead(finalUrl);
+                    if (!isOwnPrefetch && typeof val === "string" && val.length > 0 && val.length <= 300000 && val.indexOf("#EXTM3U") === -1) {
+                      const enc = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(val) : null;
+                      if (enc) recordEncryptedPayload(finalUrl, enc, val);
+                    }
                     return val;
                   });
                 };
@@ -648,6 +1815,13 @@
                 resp.arrayBuffer = function () {
                   return origBuf().then((val) => {
                     notePlaylistResponseRead(finalUrl);
+                    if (!isOwnPrefetch) {
+                      const bytes = toUint8(val);
+                      if (bytes && bytes.length > 0 && bytes.length <= 300000) {
+                        const dec = decodeUtf8Bytes(bytes);
+                        if (!dec || dec.indexOf("#EXTM3U") === -1) recordEncryptedPayload(finalUrl, bytes, dec);
+                      }
+                    }
                     return val;
                   });
                 };
@@ -658,20 +1832,26 @@
           if (isLikelyPlaylistURL) {
             const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
             if (!cl || cl <= 300000) {
-              resp.clone().text().then((text) => {
-                if (!text || text.length > 300000) return;
-                const parsed = parseM3U8(text, finalUrl);
+              const cloned = resp.clone();
+              const readPlaylistBody = typeof cloned.arrayBuffer === "function"
+                ? cloned.arrayBuffer().then((buf) => {
+                    const bytes = new Uint8Array(buf);
+                    return { bytes, text: decodeUtf8Bytes(bytes) };
+                  })
+                : cloned.text().then((text) => ({
+                    bytes: typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text || "") : null,
+                    text: text || ""
+                  }));
+              readPlaylistBody.then(({ bytes, text }) => {
+                if (bytes && bytes.length > 300000) return;
+                if (text && text.length > 300000) return;
+                const parsed = text ? parseM3U8(text, finalUrl) : null;
                 if (parsed) {
+                  plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
                   if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
-                    emit({
-                      kind: "decrypted_audio",
-                      url: finalUrl,
-                      baseUrl: finalUrl.split("#")[0],
-                      audioManifest: text,
-                      duration: parsed.duration || 0
-                    });
-                  } else {
-                    const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
+                    emitDecryptedAudio(finalUrl, text, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
+                  } else if (!isOwnPrefetch) {
+                    const shouldInline = parsed.isMedia && !parsed.isMaster && (hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl)) && text.length <= 160000;
                     reportCandidate(finalUrl, {
                       contentType: "application/x-mpegurl",
                       source: "fetch",
@@ -679,8 +1859,9 @@
                       ...parsed
                     });
                   }
-                } else {
-                  // Non-#EXTM3U body (often client-side encrypted manifest) -> remember base URL and demote raw URL
+                } else if (!isOwnPrefetch) {
+                  // Non-#EXTM3U body (often client-side encrypted manifest) -> remember raw bytes & base URL and demote raw URL
+                  if (bytes && bytes.length > 0) recordEncryptedPayload(finalUrl, bytes, text);
                   lastEncryptedManifestUrl = finalUrl;
                   pendingEncryptedQueue.push(finalUrl);
                   if (pendingEncryptedQueue.length > 12) pendingEncryptedQueue.shift();
@@ -710,14 +1891,8 @@
                   const parsed = parseM3U8(text, finalUrl);
                   if (parsed) {
                     if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
-                      emit({
-                        kind: "decrypted_audio",
-                        url: finalUrl,
-                        baseUrl: finalUrl.split("#")[0],
-                        audioManifest: text,
-                        duration: parsed.duration || 0
-                      });
-                    } else {
+                      emitDecryptedAudio(finalUrl, text, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
+                    } else if (!isOwnPrefetch) {
                       const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
                       reportCandidate(finalUrl, {
                         contentType: "application/x-mpegurl",
@@ -728,7 +1903,7 @@
                     }
                   }
                 } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
-                  reportSubtitle(finalUrl, "", "");
+                  reportSubtitle(finalUrl, "", "", "fetch", text);
                 } else {
                   extractSubtitlesFromJSON(text, finalUrl);
                 }
@@ -740,39 +1915,44 @@
       });
       return p;
     };
+    window.fetch = ourFetchWrapper;
   }
 
-  XMLHttpRequest.prototype.open = function (method, url) {
+  ourXHROpen = function (method, url) {
     this.__scUrl = typeof url === "string" ? url : "";
     const abs = toAbsURL(this.__scUrl);
-    if (abs && (/\.m3u8(\?|$)/i.test(abs) || matchesUrlSet(masterAudioUrls, abs) || matchesUrlSet(masterVideoUrls, abs))) {
+    if (abs && !matchesUrlSet(inFlightPrefetchAudioUrls, abs) && (/\.m3u8(\?|$)/i.test(abs) || matchesUrlSet(masterAudioUrls, abs) || matchesUrlSet(masterVideoUrls, abs))) {
       lastMediaRequestUrl = abs;
     }
     return origXHROpen.apply(this, arguments);
   };
+  XMLHttpRequest.prototype.open = ourXHROpen;
 
-  XMLHttpRequest.prototype.send = function () {
+  ourXHRSend = function () {
     this.addEventListener("load", function () {
       try {
         const finalUrl = this.responseURL || this.__scUrl || "";
+        const isOwnPrefetch = matchesUrlSet(inFlightPrefetchAudioUrls, finalUrl);
         const ct = this.getResponseHeader("content-type") || "";
         const lower = finalUrl.toLowerCase();
         const canReadText = !this.responseType || this.responseType === "text";
-        const respText = canReadText && typeof this.responseText === "string" ? this.responseText : "";
+        let respText = canReadText && typeof this.responseText === "string" ? this.responseText : "";
+        let respBytes = null;
+        // Mobile Safari / hls.js frequently loads plaintext .m3u8 via responseType="arraybuffer";
+        // decode via origTextDecode before assuming the manifest is encrypted!
+        if (!respText && this.responseType === "arraybuffer" && this.response instanceof ArrayBuffer && this.response.byteLength > 0 && this.response.byteLength <= 300000) {
+          respBytes = new Uint8Array(this.response).slice();
+          respText = decodeUtf8Bytes(respBytes);
+        }
         const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
         if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist) {
           const parsed = respText ? parseM3U8(respText, finalUrl) : null;
           if (parsed) {
+            plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
             if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
-              emit({
-                kind: "decrypted_audio",
-                url: finalUrl,
-                baseUrl: finalUrl.split("#")[0],
-                audioManifest: respText,
-                duration: parsed.duration || 0
-              });
-            } else {
-              const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && respText.length <= 160000;
+              emitDecryptedAudio(finalUrl, respText, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
+            } else if (!isOwnPrefetch) {
+              const shouldInline = parsed.isMedia && !parsed.isMaster && (hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl)) && respText.length <= 160000;
               reportCandidate(finalUrl, {
                 contentType: "application/x-mpegurl",
                 source: "xhr",
@@ -780,7 +1960,9 @@
                 ...parsed
               });
             }
-          } else {
+          } else if (!isOwnPrefetch) {
+            const rawBytes = respBytes || (respText && typeof TextEncoder !== "undefined" ? new TextEncoder().encode(respText) : null);
+            if (rawBytes && rawBytes.length > 0) recordEncryptedPayload(finalUrl, rawBytes, respText);
             lastEncryptedManifestUrl = finalUrl;
             pendingEncryptedQueue.push(finalUrl);
             if (pendingEncryptedQueue.length > 12) pendingEncryptedQueue.shift();
@@ -798,14 +1980,8 @@
             const parsed = parseM3U8(respText, finalUrl);
             if (parsed) {
               if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
-                emit({
-                  kind: "decrypted_audio",
-                  url: finalUrl,
-                  baseUrl: finalUrl.split("#")[0],
-                  audioManifest: respText,
-                  duration: parsed.duration || 0
-                });
-              } else {
+                emitDecryptedAudio(finalUrl, respText, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
+              } else if (!isOwnPrefetch) {
                 const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && respText.length <= 160000;
                 reportCandidate(finalUrl, {
                   contentType: "application/x-mpegurl",
@@ -816,7 +1992,7 @@
               }
             }
           } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
-            reportSubtitle(finalUrl, "", "");
+            reportSubtitle(finalUrl, "", "", "xhr", respText);
           } else if (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
             extractSubtitlesFromJSON(respText, finalUrl);
           }
@@ -825,6 +2001,34 @@
     });
     return origXHRSend.apply(this, arguments);
   };
+  XMLHttpRequest.prototype.send = ourXHRSend;
+
+  if (origTrackSrcDesc && origTrackSrcDesc.set) {
+    try {
+      Object.defineProperty(HTMLTrackElement.prototype, "src", {
+        configurable: true,
+        enumerable: origTrackSrcDesc.enumerable,
+        get: origTrackSrcDesc.get,
+        set: function (val) {
+          const el = this;
+          const out = origTrackSrcDesc.set.call(el, val);
+          if (typeof val === "string" && val.trim()) {
+            Promise.resolve().then(() => {
+              try {
+                const kind = (el.kind || "").toLowerCase();
+                if (kind === "chapters") {
+                  reportChapterTrack(val);
+                } else if (!kind || kind === "subtitles" || kind === "captions") {
+                  reportSubtitle(val, el.label || "", el.srclang || "", "dom_track");
+                }
+              } catch (_) {}
+            });
+          }
+          return out;
+        }
+      });
+    } catch (_) {}
+  }
 
   if (origVideoSrcDesc && origVideoSrcDesc.set) {
     try {
@@ -935,8 +2139,10 @@
 
     v.querySelectorAll("track[src]").forEach((t) => {
       const kind = (t.kind || "").toLowerCase();
-      if (!kind || kind === "subtitles" || kind === "captions") {
-        reportSubtitle(t.src, t.label || t.srclang || "Subtitles", t.srclang || "en");
+      if (kind === "chapters") {
+        reportChapterTrack(t.src);
+      } else if (!kind || kind === "subtitles" || kind === "captions") {
+        reportSubtitle(t.src, t.label || "", t.srclang || "", "dom_track");
       }
     });
   }

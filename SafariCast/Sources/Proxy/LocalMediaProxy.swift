@@ -76,13 +76,13 @@ final class LocalMediaProxy {
         return URLSession(configuration: config, delegate: relayRouter, delegateQueue: nil)
     }()
 
-    // Bounded in-memory LRU cache & 3-segment lookahead prefetcher for HLS video/audio segments
+    // Bounded in-memory LRU cache & 5-segment lookahead prefetcher for HLS video/audio segments
     private let cacheLock = NSLock()
     private var segmentCache: [String: CachedSegmentRelay] = [:]
     private var cacheOrder: [String] = []
     private let maxCacheBytes = 32 * 1024 * 1024
     private let maxCacheEntries = 18
-    private let prefetchAheadCount = 3
+    let prefetchAheadCount = 5
 
     deinit {
         clearSegmentCache()
@@ -91,9 +91,13 @@ final class LocalMediaProxy {
 
     private(set) var port: UInt16 = 0
     private(set) var lanIP: String?
+    private var desiredPort: UInt16 = 0
+    private var isExplicitlyStopped = false
 
     var onLog: ((String) -> Void)?
     var onUpstreamAuthFailure: ((String, Int) -> Void)?
+    var onHeuristicSkipSegments: ((String, [SkipSegment]) -> Void)?
+    var onListenerEndpointChanged: (() -> Void)?
 
     var baseURLString: String? {
         guard let ip = lanIP, port > 0 else { return nil }
@@ -124,8 +128,33 @@ final class LocalMediaProxy {
         }
     }
 
-    func startIfNeeded(allowLoopbackFallback: Bool = false) -> Bool {
+    func ensureListening() {
         stateLock.lock()
+        let prevIP = lanIP
+        let prevPort = port
+        let alive = (listener != nil && port > 0)
+        stateLock.unlock()
+
+        let currentIP = Self.currentWiFiIPv4()
+        if alive, let currentIP, currentIP == prevIP {
+            return
+        }
+        if startIfNeeded(preferredPort: prevPort) {
+            stateLock.lock()
+            let newIP = lanIP
+            let newPort = port
+            stateLock.unlock()
+            if prevPort > 0 && (newIP != prevIP || newPort != prevPort) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onListenerEndpointChanged?()
+                }
+            }
+        }
+    }
+
+    func startIfNeeded(allowLoopbackFallback: Bool = false, preferredPort: UInt16 = 0) -> Bool {
+        stateLock.lock()
+        isExplicitlyStopped = false
         if listener != nil, port > 0 {
             if let ip = Self.currentWiFiIPv4() {
                 lanIP = ip
@@ -139,85 +168,130 @@ final class LocalMediaProxy {
         }
         stateLock.unlock()
 
-        stop()
+        stopListenerOnly()
         let resolvedIP = Self.currentWiFiIPv4() ?? (allowLoopbackFallback ? "127.0.0.1" : nil)
         guard let ip = resolvedIP else {
             log("No Wi-Fi IPv4 address available")
             return false
         }
 
-        do {
-            let tcpOptions = NWProtocolTCP.Options()
-            tcpOptions.noDelay = true
-            let params = NWParameters(tls: nil, tcp: tcpOptions)
-            params.allowLocalEndpointReuse = true
-            params.serviceClass = .interactiveVideo
-            let listener = try NWListener(using: params, on: .any)
-            let sem = DispatchSemaphore(value: 0)
-            var startedPort: UInt16 = 0
+        let candidatePorts: [NWEndpoint.Port] = {
+            if preferredPort > 0, let p = NWEndpoint.Port(rawValue: preferredPort) {
+                return [p, .any]
+            }
+            return [.any]
+        }()
 
-            listener.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    startedPort = listener.port?.rawValue ?? 0
-                    sem.signal()
-                case .failed(let err):
-                    self?.log("Listener failed: \(err.localizedDescription)")
-                    self?.stateLock.lock()
-                    if self?.listener === listener {
-                        self?.listener = nil
-                        self?.port = 0
+        for targetPort in candidatePorts {
+            do {
+                let tcpOptions = NWProtocolTCP.Options()
+                tcpOptions.noDelay = true
+                let params = NWParameters(tls: nil, tcp: tcpOptions)
+                params.allowLocalEndpointReuse = true
+                params.serviceClass = .interactiveVideo
+                let listener = try NWListener(using: params, on: targetPort)
+                let sem = DispatchSemaphore(value: 0)
+                var startedPort: UInt16 = 0
+                var signaled = false
+
+                listener.stateUpdateHandler = { [weak self] state in
+                    switch state {
+                    case .ready:
+                        startedPort = listener.port?.rawValue ?? 0
+                        if !signaled { signaled = true; sem.signal() }
+                    case .failed(let err):
+                        self?.log("Listener failed: \(err.localizedDescription)")
+                        self?.handleUnexpectedListenerDrop(listener)
+                        if !signaled { signaled = true; sem.signal() }
+                    case .waiting(let err):
+                        self?.log("Listener waiting: \(err.localizedDescription)")
+                    case .cancelled:
+                        self?.handleUnexpectedListenerDrop(listener)
+                        if !signaled { signaled = true; sem.signal() }
+                    default:
+                        break
                     }
-                    self?.stateLock.unlock()
-                    sem.signal()
-                case .cancelled:
-                    self?.stateLock.lock()
-                    if self?.listener === listener {
-                        self?.listener = nil
-                        self?.port = 0
+                }
+
+                listener.newConnectionHandler = { [weak self] conn in
+                    self?.handleConnection(conn)
+                }
+
+                listener.start(queue: queue)
+                _ = sem.wait(timeout: .now() + 2.0)
+
+                if startedPort > 0 {
+                    stateLock.lock()
+                    self.listener = listener
+                    self.port = startedPort
+                    self.desiredPort = startedPort
+                    self.lanIP = ip
+                    stateLock.unlock()
+                    log("Listening on \(ip):\(startedPort) (HTTP/2 pool + prefetch)")
+                    return true
+                }
+                listener.cancel()
+            } catch {
+                log("Listener error: \(error.localizedDescription)")
+            }
+        }
+        return false
+    }
+
+    private func handleUnexpectedListenerDrop(_ dropped: NWListener) {
+        stateLock.lock()
+        guard listener === dropped else {
+            stateLock.unlock()
+            return
+        }
+        listener = nil
+        port = 0
+        let shouldRestart = !isExplicitlyStopped
+        let retryPort = desiredPort
+        let prevIP = lanIP
+        stateLock.unlock()
+
+        guard shouldRestart else { return }
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillNeeded = !self.isExplicitlyStopped && self.listener == nil
+            self.stateLock.unlock()
+            guard stillNeeded else { return }
+            if self.startIfNeeded(preferredPort: retryPort) {
+                self.stateLock.lock()
+                let newIP = self.lanIP
+                let newPort = self.port
+                self.stateLock.unlock()
+                if retryPort > 0 && (newIP != prevIP || newPort != retryPort) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onListenerEndpointChanged?()
                     }
-                    self?.stateLock.unlock()
-                    sem.signal()
-                default:
-                    break
                 }
             }
-
-            listener.newConnectionHandler = { [weak self] conn in
-                self?.handleConnection(conn)
-            }
-
-            listener.start(queue: queue)
-            _ = sem.wait(timeout: .now() + 2.0)
-
-            guard startedPort > 0 else {
-                listener.cancel()
-                return false
-            }
-
-            stateLock.lock()
-            self.listener = listener
-            self.port = startedPort
-            self.lanIP = ip
-            stateLock.unlock()
-            log("Listening on \(ip):\(startedPort) (HTTP/2 pool + prefetch)")
-            return true
-        } catch {
-            log("Listener error: \(error.localizedDescription)")
-            return false
         }
     }
 
-    func clearCache() {
-        clearSegmentCache()
+    private func stopListenerOnly() {
+        stateLock.lock()
+        let old = listener
+        listener = nil
+        port = 0
+        stateLock.unlock()
+        old?.stateUpdateHandler = nil
+        old?.cancel()
     }
 
     func stop() {
         stateLock.lock()
-        listener?.cancel()
+        isExplicitlyStopped = true
+        let old = listener
         listener = nil
         port = 0
+        desiredPort = 0
         stateLock.unlock()
+        old?.stateUpdateHandler = nil
+        old?.cancel()
         clearSegmentCache()
     }
 
@@ -294,8 +368,8 @@ final class LocalMediaProxy {
         let proxyAudioTracks: [(label: String, language: String, url: String, inlineManifest: String?)] = (payload.audioTracks ?? []).map {
             (label: $0.label, language: $0.language ?? "und", url: $0.url, inlineManifest: $0.inlineManifest)
         }
-        let proxySubs: [(label: String, language: String, url: String)] = (payload.subtitles ?? []).map {
-            (label: $0.label, language: $0.language ?? "en", url: $0.url)
+        let proxySubs: [(label: String, language: String, url: String)] = SubtitleTrack.rankedForEnglishDefault(payload.subtitles ?? []).map {
+            (label: $0.label, language: $0.language ?? "und", url: $0.url)
         }
         let sid = registerSession(
             referer: payload.referer,
@@ -584,10 +658,16 @@ final class LocalMediaProxy {
                 if (hasSeparateAudio || hasLocalSubs), !manifest.contains("#EXT-X-STREAM-INF"), let proxyBase = sessionBaseURLString(for: sid) {
                     var mediaLines: [String] = []
                     if !session.audioTracks.isEmpty {
+                        var usedNames = Set<String>()
                         for (idx, trk) in session.audioTracks.enumerated() {
-                            let safeName = trk.label.replacingOccurrences(of: "\"", with: "")
-                            let safeLang = trk.language.isEmpty ? "und" : trk.language.replacingOccurrences(of: "\"", with: "")
-                            let defFlag = idx == 0 ? "YES" : "NO"
+                            let norm = Self.normalizeAudioTrackMeta(label: trk.label, language: trk.language, index: idx)
+                            var finalName = norm.name
+                            if usedNames.contains(finalName.lowercased()) {
+                                finalName = "\(norm.name) (\(idx + 1))"
+                            }
+                            usedNames.insert(finalName.lowercased())
+                            let safeName = finalName.replacingOccurrences(of: "\"", with: "")
+                            let safeLang = norm.language.replacingOccurrences(of: "\"", with: "")
                             let uri: String
                             if let im = trk.inlineManifest, !im.isEmpty {
                                 uri = "\(proxyBase)/inline_audio.m3u8?s=\(sid)&i=\(idx)"
@@ -596,7 +676,10 @@ final class LocalMediaProxy {
                             } else {
                                 continue
                             }
-                            mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"\(safeName.isEmpty ? "Audio \(idx + 1)" : safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=YES,URI=\"\(uri)\"")
+                            let defFlag = mediaLines.isEmpty ? "YES" : "NO"
+                            // Set AUTOSELECT only on the default track so Chromecast/Google TV (en-US locale)
+                            // doesn't override a Japanese DEFAULT=YES track with English Dub automatically!
+                            mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"\(safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=\(defFlag),URI=\"\(uri)\"")
                         }
                     }
                     if mediaLines.isEmpty && hasSeparateAudio {
@@ -753,14 +836,14 @@ final class LocalMediaProxy {
         stateLock.unlock()
     }
 
-    private func makeRequest(url: URL, method: String, sessionId: String, strategy: HeaderStrategy, range: String?) -> URLRequest {
+    private func makeRequest(url: URL, method: String, sessionId: String, strategy: HeaderStrategy, range: String?, timeout: TimeInterval = 12) -> URLRequest {
         stateLock.lock()
         let session = sessions[sessionId]
         stateLock.unlock()
 
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 25
+        request.timeoutInterval = timeout
         if let range {
             request.setValue(range, forHTTPHeaderField: "Range")
         }
@@ -868,19 +951,56 @@ final class LocalMediaProxy {
         task.resume()
     }
 
-    private func rewriteM3U8(_ content: String, baseURL: URL, sessionId: String) -> String {
+    func rewriteM3U8(_ content: String, baseURL: URL, sessionId: String) -> String {
         let lines = content.components(separatedBy: .newlines)
         let uriRegex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#, options: [])
+        let isMasterPlaylist = content.contains("#EXT-X-STREAM-INF:")
         let usesFMP4 = content.contains("#EXT-X-MAP:")
         let isVODMedia = content.contains("#EXTINF:") && content.contains("#EXT-X-ENDLIST") && !content.contains("#EXT-X-PLAYLIST-TYPE:")
         var insertedPlaylistType = false
+
+        stateLock.lock()
+        let sessSnapshot = sessions[sessionId]
+        stateLock.unlock()
+        let proxyBase = sessionBaseURLString(for: sessionId)
+
+        // For master playlists, pre-compute the single winning audio track per GROUP-ID so Chromecast/Google TV
+        // never auto-switches languages due to multiple AUTOSELECT=YES tracks!
+        var winningAudioLineByGroup: [String: Int] = [:]
+        var audioIndexByGroup: [String: Int] = [:]
+        var usedAudioNamesByGroup: [String: Set<String>] = [:]
+        if isMasterPlaylist {
+            let preferredAudioURL = sessSnapshot?.audioTracks.first?.url.components(separatedBy: "#").first
+            var firstLineByGroup: [String: Int] = [:]
+            var defaultLineByGroup: [String: Int] = [:]
+            for (idx, rawLine) in lines.enumerated() {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("#EXT-X-MEDIA:"), trimmed.uppercased().contains("TYPE=AUDIO") else { continue }
+                let group = Self.extractHLSAttribute("GROUP-ID", from: trimmed) ?? "default"
+                if firstLineByGroup[group] == nil { firstLineByGroup[group] = idx }
+                if trimmed.uppercased().contains("DEFAULT=YES"), defaultLineByGroup[group] == nil {
+                    defaultLineByGroup[group] = idx
+                }
+                if let pref = preferredAudioURL,
+                   let rawURI = Self.extractHLSAttribute("URI", from: trimmed),
+                   let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL.absoluteString,
+                   Self.canonicalMediaURL(resolved) == Self.canonicalMediaURL(pref) {
+                    winningAudioLineByGroup[group] = idx
+                }
+            }
+            for (group, firstIdx) in firstLineByGroup {
+                if winningAudioLineByGroup[group] == nil {
+                    winningAudioLineByGroup[group] = defaultLineByGroup[group] ?? firstIdx
+                }
+            }
+        }
 
         var expectVariantPlaylist = false
         var expectMediaSegment = false
         var discoveredSegments: [(url: String, kind: String)] = []
         var discoveredKeys: [String] = []
 
-        let out: [String] = lines.map { rawLine in
+        let out: [String] = lines.enumerated().map { lineIdx, rawLine in
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return rawLine }
 
@@ -899,6 +1019,65 @@ final class LocalMediaProxy {
                     expectMediaSegment = true
                     expectVariantPlaylist = false
                     return rawLine
+                }
+
+                // Normalize #EXT-X-MEDIA:TYPE=AUDIO attributes & substitute inline-cached audio manifests
+                if isMasterPlaylist && trimmed.hasPrefix("#EXT-X-MEDIA:") && trimmed.uppercased().contains("TYPE=AUDIO") {
+                    let group = Self.extractHLSAttribute("GROUP-ID", from: trimmed) ?? "default"
+                    let isWinner = (winningAudioLineByGroup[group] == lineIdx)
+                    let idxInGroup = audioIndexByGroup[group, default: 0]
+                    audioIndexByGroup[group] = idxInGroup + 1
+                    let rawName = Self.extractHLSAttribute("NAME", from: trimmed) ?? ""
+                    let rawLang = Self.extractHLSAttribute("LANGUAGE", from: trimmed) ?? ""
+                    let norm = Self.normalizeAudioTrackMeta(label: rawName, language: rawLang, index: idxInGroup)
+                    var used = usedAudioNamesByGroup[group, default: []]
+                    var finalName = norm.name
+                    if used.contains(finalName.lowercased()) {
+                        finalName = "\(norm.name) (\(idxInGroup + 1))"
+                    }
+                    used.insert(finalName.lowercased())
+                    usedAudioNamesByGroup[group] = used
+
+                    var mutable = rawLine
+                    let defFlag = isWinner ? "YES" : "NO"
+                    mutable = Self.upsertHLSAttribute("NAME", value: finalName.replacingOccurrences(of: "\"", with: ""), quoted: true, in: mutable)
+                    mutable = Self.upsertHLSAttribute("LANGUAGE", value: norm.language.replacingOccurrences(of: "\"", with: ""), quoted: true, in: mutable)
+                    mutable = Self.upsertHLSAttribute("DEFAULT", value: defFlag, quoted: false, in: mutable)
+                    mutable = Self.upsertHLSAttribute("AUTOSELECT", value: defFlag, quoted: false, in: mutable)
+
+                    if let rawURI = Self.extractHLSAttribute("URI", from: mutable),
+                       let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL.absoluteString {
+                        var replacementURI: String?
+                        if let proxyBase, let tracks = sessSnapshot?.audioTracks,
+                           let matchIdx = tracks.firstIndex(where: {
+                               let clean = $0.url.components(separatedBy: "#").first ?? $0.url
+                               return ($0.inlineManifest?.isEmpty == false) && Self.canonicalMediaURL(clean) == Self.canonicalMediaURL(resolved)
+                           }) {
+                            replacementURI = "\(proxyBase)/inline_audio.m3u8?s=\(sessionId)&i=\(matchIdx)"
+                        } else {
+                            replacementURI = self.proxiedURL(for: resolved, sessionId: sessionId, kind: "m3u8")
+                        }
+                        if let replacementURI {
+                            mutable = Self.upsertHLSAttribute("URI", value: replacementURI, quoted: true, in: mutable)
+                        }
+                    }
+                    return mutable
+                }
+
+                // Prevent embedded non-English (e.g. Chinese) HLS subtitle tracks from auto-enabling on Chromecast!
+                if isMasterPlaylist && trimmed.hasPrefix("#EXT-X-MEDIA:") && trimmed.uppercased().contains("TYPE=SUBTITLES") {
+                    var mutable = rawLine
+                    mutable = Self.upsertHLSAttribute("DEFAULT", value: "NO", quoted: false, in: mutable)
+                    mutable = Self.upsertHLSAttribute("AUTOSELECT", value: "NO", quoted: false, in: mutable)
+                    if let rawURI = Self.extractHLSAttribute("URI", from: mutable),
+                       let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL.absoluteString {
+                        let lower = resolved.lowercased()
+                        let subKind = (lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains(".ssa")) ? "vtt" : "m3u8"
+                        if let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: subKind) {
+                            mutable = Self.upsertHLSAttribute("URI", value: proxied, quoted: true, in: mutable)
+                        }
+                    }
+                    return mutable
                 }
 
                 // Determine URI kind for tags containing URI="..."
@@ -935,14 +1114,18 @@ final class LocalMediaProxy {
                 return mutable
             } else {
                 // Non-comment URI line: child variant playlist or media segment!
-                // Never classify #EXTINF video segments as subtitles even if a CDN disguises segment URLs as .vtt/.jpg/.html
                 let lineLower = trimmed.lowercased()
                 let lineKind: String
                 if expectVariantPlaylist {
                     lineKind = "m3u8"
                     expectVariantPlaylist = false
                 } else if expectMediaSegment {
-                    lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
+                    let pathOnly = lineLower.components(separatedBy: "?").first ?? lineLower
+                    if pathOnly.hasSuffix(".webvtt") {
+                        lineKind = "vtt"
+                    } else {
+                        lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
+                    }
                     expectMediaSegment = false
                 } else if lineLower.contains(".m3u8") {
                     lineKind = "m3u8"
@@ -1011,13 +1194,14 @@ final class LocalMediaProxy {
                 guard http.statusCode >= 200 && http.statusCode < 300,
                       let data,
                       data.count <= self.maxSubtitleBytes,
-                      let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                      let text = Self.decodeSubtitleData(data) else {
                     self.log("Subtitle failed: HTTP \(http.statusCode)")
                     self.sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle HTTP \(http.statusCode)")
                     return
                 }
 
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanedText = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+                let trimmed = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let headLower = trimmed.prefix(256).lowercased()
                 if headLower.contains("<!doctype html") || headLower.hasPrefix("<html") || headLower.contains("<script") {
                     self.log("Subtitle rejected: upstream returned HTML instead of captions")
@@ -1026,12 +1210,21 @@ final class LocalMediaProxy {
                 }
 
                 let rawVTT: String
+                let isASS = trimmed.contains("[Script Info]") ||
+                    trimmed.contains("[V4+ Styles]") ||
+                    trimmed.range(of: #"(?m)^\s*Dialogue\s*:"#, options: .regularExpression) != nil
                 if trimmed.hasPrefix("WEBVTT") {
-                    rawVTT = text
-                } else if trimmed.contains("[Events]") || trimmed.contains("Dialogue:") {
-                    rawVTT = Self.convertASSToVTT(text)
+                    rawVTT = cleanedText
+                } else if isASS {
+                    let heuristics = Self.extractASSSkipHeuristics(cleanedText)
+                    if !heuristics.isEmpty {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onHeuristicSkipSegments?(sessionId, heuristics)
+                        }
+                    }
+                    rawVTT = Self.convertASSToVTT(cleanedText)
                 } else {
-                    rawVTT = Self.convertSRTToVTT(text)
+                    rawVTT = Self.convertSRTToVTT(cleanedText)
                 }
                 let vtt = Self.sanitizeVTT(rawVTT)
 
@@ -1076,9 +1269,16 @@ final class LocalMediaProxy {
 
     private func evictCacheIfNeededLocked() {
         var totalBytes = segmentCache.values.reduce(0) { $0 + $1.approximateByteCount }
-        while (segmentCache.count > maxCacheEntries || totalBytes > maxCacheBytes), !cacheOrder.isEmpty {
-            let oldestKey = cacheOrder.removeFirst()
-            if let removed = segmentCache.removeValue(forKey: oldestKey) {
+        var scanIdx = 0
+        while (segmentCache.count > maxCacheEntries || totalBytes > maxCacheBytes), scanIdx < cacheOrder.count {
+            let candidateKey = cacheOrder[scanIdx]
+            if let entry = segmentCache[candidateKey], entry.hasActiveWaiters {
+                // Never evict a segment relay that Chromecast is actively waiting on!
+                scanIdx += 1
+                continue
+            }
+            cacheOrder.remove(at: scanIdx)
+            if let removed = segmentCache.removeValue(forKey: candidateKey) {
                 totalBytes -= removed.approximateByteCount
                 removed.cancelPrefetchIfUnattached()
             }
@@ -1174,7 +1374,7 @@ final class LocalMediaProxy {
                 for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
                 guard attemptIdx < order.count else { return nil }
                 let strategy = order[attemptIdx]
-                let req = self.makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil)
+                let req = self.makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil, timeout: 10)
                 return (req, strategy, attemptIdx + 1 < order.count)
             },
             onSuccessStrategy: { [weak self] strategy in
@@ -1287,62 +1487,334 @@ final class LocalMediaProxy {
     private static func subtitleMediaLines(for session: SessionConfig, sid: String, proxyBase: String) -> [String] {
         session.subtitles.enumerated().map { idx, sub in
             let safeName = sub.label.replacingOccurrences(of: "\"", with: "")
-            let safeLang = sub.language.isEmpty ? "en" : sub.language.replacingOccurrences(of: "\"", with: "")
+            let safeLang = sub.language.isEmpty ? "und" : sub.language.replacingOccurrences(of: "\"", with: "")
             let defFlag = idx == 0 ? "YES" : "NO"
             let uri = "\(proxyBase)/sub_playlist.m3u8?s=\(sid)&i=\(idx)"
-            return "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"sc-subs\",NAME=\"\(safeName.isEmpty ? "Subtitles \(idx + 1)" : safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=YES,URI=\"\(uri)\""
+            return "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"sc-subs\",NAME=\"\(safeName.isEmpty ? "Subtitles \(idx + 1)" : safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=\(defFlag),URI=\"\(uri)\""
         }
     }
 
+    private static func canonicalMediaURL(_ raw: String) -> String {
+        let noFrag = raw.components(separatedBy: "#").first ?? raw
+        guard var comps = URLComponents(string: noFrag), let items = comps.queryItems, !items.isEmpty else {
+            return noFrag
+        }
+        let ephemeral: Set<String> = ["token", "sig", "signature", "expires", "exp", "auth", "key", "hdnts", "t", "e", "h", "hash", "nonce"]
+        let kept = items
+            .filter { !ephemeral.contains($0.name.lowercased()) }
+            .sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+        comps.queryItems = kept.isEmpty ? nil : kept
+        return comps.url?.absoluteString ?? noFrag
+    }
+
+    private static func extractHLSAttribute(_ key: String, from line: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: "(?:^|[,:])\(key)=(?:\"([^\"]*)\"|([^,\\s]+))", options: [.caseInsensitive]) else { return nil }
+        let ns = line as NSString
+        guard let m = re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        if m.range(at: 1).location != NSNotFound { return ns.substring(with: m.range(at: 1)) }
+        if m.range(at: 2).location != NSNotFound { return ns.substring(with: m.range(at: 2)) }
+        return nil
+    }
+
+    private static func upsertHLSAttribute(_ key: String, value: String, quoted: Bool, in line: String) -> String {
+        let formatted = quoted ? "\(key)=\"\(value)\"" : "\(key)=\(value)"
+        if let re = try? NSRegularExpression(pattern: "([,:])\(key)=(?:\"[^\"]*\"|[^,\\s]+)", options: [.caseInsensitive]) {
+            let ns = line as NSString
+            if let m = re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+                let prefix = ns.substring(with: m.range(at: 1))
+                if let range = Range(m.range, in: line) {
+                    var copy = line
+                    copy.replaceSubrange(range, with: "\(prefix)\(formatted)")
+                    return copy
+                }
+            }
+        }
+        return "\(line),\(formatted)"
+    }
+
+    static func decodeSubtitleData(_ data: Data) -> String? {
+        if data.count >= 2 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.startIndex + 1]
+            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                if let s = String(data: data, encoding: .utf16) { return s }
+            }
+        }
+        return String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .windowsCP1252)
+            ?? String(data: data, encoding: .isoLatin1)
+    }
+
+    static func normalizeAudioTrackMeta(label: String, language: String, index: Int) -> (name: String, language: String) {
+        let rawLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let baseLang = rawLang.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? rawLang
+        let combined = "\(rawLabel) \(rawLang)".lowercased()
+
+        let iso: String
+        let canonicalName: String
+        if baseLang == "ja" || baseLang == "jpn" || baseLang == "jp" || combined.contains("japanese") || combined.contains("日本語") {
+            iso = "ja"; canonicalName = "Japanese"
+        } else if baseLang == "zh" || baseLang == "zho" || baseLang == "chi" || baseLang == "cmn" || baseLang == "yue" ||
+                    combined.contains("chinese") || combined.contains("mandarin") || combined.contains("cantonese") ||
+                    combined.contains("中文") || combined.contains("国语") || combined.contains("國語") || combined.contains("粵語") {
+            iso = "zh"; canonicalName = "Chinese"
+        } else if baseLang == "es" || baseLang == "spa" || combined.contains("spanish") || combined.contains("español") {
+            iso = "es"; canonicalName = "Spanish"
+        } else if baseLang == "fr" || baseLang == "fre" || baseLang == "fra" || combined.contains("french") || combined.contains("français") {
+            iso = "fr"; canonicalName = "French"
+        } else if baseLang == "de" || baseLang == "ger" || baseLang == "deu" || combined.contains("german") || combined.contains("deutsch") {
+            iso = "de"; canonicalName = "German"
+        } else if baseLang == "pt" || baseLang == "por" || combined.contains("portuguese") || combined.contains("português") {
+            iso = "pt"; canonicalName = "Portuguese"
+        } else if baseLang == "it" || baseLang == "ita" || combined.contains("italian") || combined.contains("italiano") {
+            iso = "it"; canonicalName = "Italian"
+        } else if baseLang == "ko" || baseLang == "kor" || combined.contains("korean") || combined.contains("한국어") {
+            iso = "ko"; canonicalName = "Korean"
+        } else if baseLang == "ru" || baseLang == "rus" || combined.contains("russian") || combined.contains("русский") {
+            iso = "ru"; canonicalName = "Russian"
+        } else if baseLang == "ar" || baseLang == "ara" || combined.contains("arabic") {
+            iso = "ar"; canonicalName = "Arabic"
+        } else if baseLang == "hi" || baseLang == "hin" || combined.contains("hindi") {
+            iso = "hi"; canonicalName = "Hindi"
+        } else if baseLang == "id" || baseLang == "ind" || combined.contains("indonesian") {
+            iso = "id"; canonicalName = "Indonesian"
+        } else if baseLang == "vi" || baseLang == "vie" || combined.contains("vietnamese") {
+            iso = "vi"; canonicalName = "Vietnamese"
+        } else if baseLang == "th" || baseLang == "tha" || combined.contains("thai") {
+            iso = "th"; canonicalName = "Thai"
+        } else if baseLang == "tr" || baseLang == "tur" || combined.contains("turkish") {
+            iso = "tr"; canonicalName = "Turkish"
+        } else if baseLang == "pl" || baseLang == "pol" || combined.contains("polish") {
+            iso = "pl"; canonicalName = "Polish"
+        } else if baseLang == "en" || baseLang == "eng" || combined.contains("english") || combined.contains("dub") {
+            iso = "en"; canonicalName = combined.contains("dub") ? "English (Dub)" : "English"
+        } else {
+            iso = (baseLang.count == 2 || baseLang.count == 3) ? baseLang : "und"
+            let isGeneric = rawLabel.isEmpty || rawLabel.lowercased() == "und" || rawLabel.lowercased() == "default" || rawLabel.lowercased() == "audio"
+            canonicalName = isGeneric ? "Audio \(index + 1)" : rawLabel
+        }
+
+        let lowerRaw = rawLabel.lowercased()
+        let isOpaqueCode = rawLabel.isEmpty ||
+            lowerRaw == "und" || lowerRaw == "default" || lowerRaw == "audio" || lowerRaw == "stereo" || lowerRaw == "aac" || lowerRaw == "mp4a" ||
+            lowerRaw.range(of: #"^(?:[a-z]{2,3}(?:[-_][a-z0-9]{2,4})?|(?:track|audio|a)[-_ ]?\d+)$"#, options: .regularExpression) != nil
+        let finalName = isOpaqueCode ? canonicalName : rawLabel
+        return (finalName, iso)
+    }
+
     static func convertSRTToVTT(_ srt: String) -> String {
-        let normalized = srt
+        var normalized = srt
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let pattern = #"(\d{2}:\d{2}:\d{2}),(\d{3})"#
-        let converted = normalized.replacingOccurrences(of: pattern, with: "$1.$2", options: .regularExpression)
-        return "WEBVTT\n\n" + converted
+        // Normalize timestamps: 0:01:02,300 or 00:01:02,300 -> 00:01:02.300
+        if let tsRegex = try? NSRegularExpression(pattern: #"(?m)^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3}).*$"#, options: []) {
+            let ns = normalized as NSString
+            let matches = tsRegex.matches(in: normalized, range: NSRange(location: 0, length: ns.length))
+            var rebuilt = normalized
+            for m in matches.reversed() {
+                let h1 = String(format: "%02d", Int(ns.substring(with: m.range(at: 1))) ?? 0)
+                let m1 = ns.substring(with: m.range(at: 2))
+                let s1 = ns.substring(with: m.range(at: 3))
+                let ms1 = ns.substring(with: m.range(at: 4)).padding(toLength: 3, withPad: "0", startingAt: 0)
+                let h2 = String(format: "%02d", Int(ns.substring(with: m.range(at: 5))) ?? 0)
+                let m2 = ns.substring(with: m.range(at: 6))
+                let s2 = ns.substring(with: m.range(at: 7))
+                let ms2 = ns.substring(with: m.range(at: 8)).padding(toLength: 3, withPad: "0", startingAt: 0)
+                let repl = "\(h1):\(m1):\(s1).\(ms1) --> \(h2):\(m2):\(s2).\(ms2)"
+                if let range = Range(m.range, in: rebuilt) {
+                    rebuilt.replaceSubrange(range, with: repl)
+                }
+            }
+            normalized = rebuilt
+        } else {
+            normalized = normalized.replacingOccurrences(of: #"(\d{2}:\d{2}:\d{2}),(\d{3})"#, with: "$1.$2", options: .regularExpression)
+        }
+        return "WEBVTT\n\n" + normalized
     }
 
     static func convertASSToVTT(_ ass: String) -> String {
         let normalized = ass
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        var cues: [(start: String, end: String, text: String)] = []
+        var cues: [(startSec: Double, endSec: Double, start: String, end: String, text: String)] = []
         let tagRegex = try? NSRegularExpression(pattern: #"\{[^}]*\}"#, options: [])
-        let drawingTagRegex = try? NSRegularExpression(pattern: #"\\p[1-9]"#, options: [])
+        let drawingTagRegex = try? NSRegularExpression(pattern: #"\{[^}]*\\p[1-9][^}]*\}"#, options: [])
 
-        for line in normalized.components(separatedBy: "\n") {
+        // Dynamically parse [Events] Format: header (fallback to standard 10-column ASS order)
+        var startIdx = 1
+        var endIdx = 2
+        var textIdx = 9
+        var columnCount = 10
+        var inEvents = false
+
+        for rawLine in normalized.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                inEvents = (line.lowercased() == "[events]")
+                continue
+            }
+            if inEvents && line.lowercased().hasPrefix("format:") {
+                let cols = line.dropFirst("format:".count)
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                if let si = cols.firstIndex(of: "start"),
+                   let ei = cols.firstIndex(of: "end"),
+                   let ti = cols.firstIndex(of: "text") {
+                    startIdx = si
+                    endIdx = ei
+                    textIdx = ti
+                    columnCount = cols.count
+                }
+                continue
+            }
             guard line.hasPrefix("Dialogue:") else { continue }
             let rest = line.dropFirst("Dialogue:".count).trimmingCharacters(in: .whitespaces)
-            // ASS Dialogue has 9 commas before Text: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-            let parts = rest.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false)
-            guard parts.count == 10 else { continue }
-            var text = String(parts[9])
+            let maxSplits = max(1, columnCount - 1)
+            let parts = rest.split(separator: ",", maxSplits: maxSplits, omittingEmptySubsequences: false)
+            guard parts.count > max(startIdx, endIdx, textIdx) else { continue }
+            var text = String(parts[textIdx])
             // Skip ASS vector drawing commands (\p1...\p9) which bloat anime subtitles to 15+ MB!
             if let drawingTagRegex,
                drawingTagRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
                 continue
             }
-            let start = formatASSTime(String(parts[1]).trimmingCharacters(in: .whitespaces))
-            let end = formatASSTime(String(parts[2]).trimmingCharacters(in: .whitespaces))
+            let rawStart = String(parts[startIdx]).trimmingCharacters(in: .whitespaces)
+            let rawEnd = String(parts[endIdx]).trimmingCharacters(in: .whitespaces)
+            let startSec = parseASSTimeSeconds(rawStart) ?? 0
+            let endSec = parseASSTimeSeconds(rawEnd) ?? 0
+            guard endSec > startSec else { continue }
+            let start = formatASSTime(rawStart)
+            let end = formatASSTime(rawEnd)
             if let tagRegex {
+                text = text
+                    .replacingOccurrences(of: "{\\i1}", with: "\u{E001}")
+                    .replacingOccurrences(of: "{\\i0}", with: "\u{E002}")
                 text = tagRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
             }
             text = text
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\u{E001}", with: "<i>")
+                .replacingOccurrences(of: "\u{E002}", with: "</i>")
                 .replacingOccurrences(of: "\\N", with: "\n")
                 .replacingOccurrences(of: "\\n", with: "\n")
                 .replacingOccurrences(of: "\\h", with: " ")
+                .replacingOccurrences(of: #"\n{2,}"#, with: "\n", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty && text.count <= 400 {
-                cues.append((start, end, text))
+                cues.append((startSec, endSec, start, end, text))
             }
         }
 
+        // Chromecast's WebVTT parser drops out-of-order cues; sort chronologically & deduplicate identical cues
+        cues.sort { a, b in
+            if abs(a.startSec - b.startSec) > 0.001 { return a.startSec < b.startSec }
+            return a.endSec < b.endSec
+        }
+
         var out = "WEBVTT\n\n"
+        var lastKey = ""
         for cue in cues {
+            let key = "\(cue.start)|\(cue.end)|\(cue.text)"
+            if key == lastKey { continue }
+            lastKey = key
             out += "\(cue.start) --> \(cue.end)\n\(cue.text)\n\n"
         }
         return out
+    }
+
+    /// Scans `.ass`/`.ssa` Dialogue styles for contiguous Opening / Ending lyric blocks (Tier 3 local fallback).
+    static func extractASSSkipHeuristics(_ ass: String) -> [SkipSegment] {
+        let normalized = ass
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        var opRanges: [(start: Double, end: Double)] = []
+        var edRanges: [(start: Double, end: Double)] = []
+        var maxEnd: Double = 0
+
+        for line in normalized.components(separatedBy: "\n") {
+            guard line.hasPrefix("Dialogue:") else { continue }
+            let rest = line.dropFirst("Dialogue:".count).trimmingCharacters(in: .whitespaces)
+            let parts = rest.split(separator: ",", maxSplits: 9, omittingEmptySubsequences: false)
+            guard parts.count == 10 else { continue }
+            guard let start = parseASSTimeSeconds(String(parts[1]).trimmingCharacters(in: .whitespaces)),
+                  let end = parseASSTimeSeconds(String(parts[2]).trimmingCharacters(in: .whitespaces)),
+                  end > start else { continue }
+            if end > maxEnd { maxEnd = end }
+
+            let style = String(parts[3]).trimmingCharacters(in: .whitespaces).lowercased()
+            guard !style.isEmpty else { continue }
+
+            let isOP = style.contains("opening") ||
+                style.range(of: #"(^|[^a-z])op([0-9]*|[^a-z]|$)"#, options: .regularExpression) != nil
+            let isED = style.contains("ending") ||
+                style.range(of: #"(^|[^a-z])ed([0-9]*|[^a-z]|$)"#, options: .regularExpression) != nil
+
+            if isOP && !isED {
+                opRanges.append((start, end))
+            } else if isED && !isOP {
+                edRanges.append((start, end))
+            }
+        }
+
+        func bestSongCluster(_ ranges: [(start: Double, end: Double)], kind: SkipSegmentKind) -> SkipSegment? {
+            guard ranges.count >= 4 else { return nil }
+            let sorted = ranges.sorted { $0.start < $1.start }
+            var clusters: [(start: Double, end: Double, count: Int)] = []
+            for r in sorted {
+                if var last = clusters.last, r.start - last.end <= 22.0 {
+                    last.end = max(last.end, r.end)
+                    last.count += 1
+                    clusters[clusters.count - 1] = last
+                } else {
+                    clusters.append((r.start, r.end, 1))
+                }
+            }
+            // Pick the cluster closest to a standard 60-115s OP/ED song with at least 4 lyric lines
+            let candidates = clusters.filter { c in
+                let dur = c.end - c.start
+                return c.count >= 4 && dur >= 50.0 && dur <= 125.0
+            }
+            guard let best = candidates.max(by: { a, b in
+                let da = abs((a.end - a.start) - 88.0)
+                let db = abs((b.end - b.start) - 88.0)
+                return da > db
+            }) else { return nil }
+
+            // Positional sanity check when we know approximate episode length from subtitles
+            if maxEnd > 600 {
+                if kind == .opening && best.start > maxEnd * 0.45 { return nil }
+                if kind == .ending && best.start < maxEnd * 0.55 { return nil }
+            }
+
+            return SkipSegment(
+                kind: kind,
+                startTime: best.start,
+                endTime: best.end,
+                title: kind.displayLabel,
+                source: .subtitleHeuristic,
+                confidence: 0.62,
+                providerEpisodeLength: nil
+            )
+        }
+
+        var out: [SkipSegment] = []
+        if let op = bestSongCluster(opRanges, kind: .opening) { out.append(op) }
+        if let ed = bestSongCluster(edRanges, kind: .ending) { out.append(ed) }
+        return out
+    }
+
+    private static func parseASSTimeSeconds(_ raw: String) -> Double? {
+        let parts = raw.split(separator: ":")
+        guard parts.count == 3,
+              let h = Double(parts[0]),
+              let m = Double(parts[1]),
+              let s = Double(parts[2]) else { return nil }
+        return h * 3600.0 + m * 60.0 + s
     }
 
     private static func formatASSTime(_ raw: String) -> String {
@@ -1526,24 +1998,109 @@ final class LocalMediaProxy {
         return refParts.suffix(neededLabels).joined(separator: ".") == targetParts.suffix(neededLabels).joined(separator: ".")
     }
 
-    private static func sanitizeVTT(_ vtt: String) -> String {
+    /// Sanitizes and normalizes WebVTT so every upstream provider renders with the user's uniform SubtitleStylePreset:
+    /// - Strips BOM, `<script>`/`<iframe>`, upstream `STYLE`/`REGION`/`NOTE` blocks
+    /// - Strips cue-level `align:`/`position:`/`line:`/`size:`/`region:` overrides that scatter captions
+    /// - Strips inline `<font>`, `<c.class>`, `<v speaker>`, and stray `{...}` ASS tags while preserving `<i>`/`<b>`/`<u>`
+    static func sanitizeVTT(_ vtt: String) -> String {
         var cleaned = vtt
-        let patterns = [
-            #"(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>"#,
-            #"(?is)<\s*iframe\b[^>]*>.*?<\s*/\s*iframe\s*>"#,
-            #"(?is)<\s*(script|iframe|object|embed)\b[^>]*>"#
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            // Normalize whitespace-only lines so blank-line cue splitting never merges cues
+            .replacingOccurrences(of: #"(?m)^[ \t]+$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+
+        // Remove unsafe HTML blocks, furigana <rt>, WebVTT karaoke timestamps, and inline style-override tags
+        let regexPatterns: [(String, String)] = [
+            (#"(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>"#, ""),
+            (#"(?is)<\s*iframe\b[^>]*>.*?<\s*/\s*iframe\s*>"#, ""),
+            (#"(?is)<\s*rt\b[^>]*>.*?<\s*/\s*rt\s*>"#, ""),
+            (#"(?is)<\s*(script|iframe|object|embed)\b[^>]*>"#, ""),
+            (#"(?is)<\s*br\s*/?\s*>"#, "\n"),
+            (#"(?is)</?\s*(?:font|c|v|lang|ruby|rp|span|div)(?:\.[^>\s]*)?(?:\s[^>]*)?>"#, ""),
+            (#"<\d{1,2}:\d{2}(?::\d{2})?\.\d{1,3}>"#, ""),
+            (#"\{\\[^}]*\}"#, "")
         ]
-        for pattern in patterns {
+        for (pattern, template) in regexPatterns {
             if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
                 cleaned = regex.stringByReplacingMatches(
                     in: cleaned,
                     options: [],
                     range: NSRange(location: 0, length: (cleaned as NSString).length),
-                    withTemplate: ""
+                    withTemplate: template
                 )
             }
         }
-        return cleaned
+
+        // Normalize basic formatting tags to lowercase and decode common HTML entities
+        cleaned = cleaned
+            .replacingOccurrences(of: "<I>", with: "<i>").replacingOccurrences(of: "</I>", with: "</i>")
+            .replacingOccurrences(of: "<B>", with: "<b>").replacingOccurrences(of: "</B>", with: "</b>")
+            .replacingOccurrences(of: "<U>", with: "<u>").replacingOccurrences(of: "</U>", with: "</u>")
+            .replacingOccurrences(of: "&amp;quot;", with: "\"")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+
+        // Rebuild blocks cleanly: drop header/STYLE/REGION/NOTE blocks, normalize timestamps to HH:MM:SS.mmm, drop empty cues
+        let blocks = cleaned.components(separatedBy: "\n\n")
+        var outBlocks: [String] = ["WEBVTT"]
+        let timingLineRegex = try? NSRegularExpression(
+            pattern: #"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3}).*$"#,
+            options: []
+        )
+
+        func padTime(_ h: String?, _ m: String, _ s: String, _ ms: String) -> String {
+            let hh = String(format: "%02d", Int(h ?? "0") ?? 0)
+            let mm = String(format: "%02d", Int(m) ?? 0)
+            let ss = String(format: "%02d", Int(s) ?? 0)
+            let mmm = ms.padding(toLength: 3, withPad: "0", startingAt: 0)
+            return "\(hh):\(mm):\(ss).\(mmm)"
+        }
+
+        for rawBlock in blocks {
+            let trimmed = rawBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+
+            let lines = trimmed.components(separatedBy: "\n")
+            guard let timingLineRegex else { continue }
+
+            var timingIdx: Int?
+            var normalizedTiming = ""
+            for (idx, rawLine) in lines.enumerated() {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.contains("-->") {
+                    let ns = line as NSString
+                    if let m = timingLineRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+                        let h1 = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)) : nil
+                        let m1 = ns.substring(with: m.range(at: 2))
+                        let s1 = ns.substring(with: m.range(at: 3))
+                        let ms1 = ns.substring(with: m.range(at: 4))
+                        let h2 = m.range(at: 5).location != NSNotFound ? ns.substring(with: m.range(at: 5)) : nil
+                        let m2 = ns.substring(with: m.range(at: 6))
+                        let s2 = ns.substring(with: m.range(at: 7))
+                        let ms2 = ns.substring(with: m.range(at: 8))
+                        normalizedTiming = "\(padTime(h1, m1, s1, ms1)) --> \(padTime(h2, m2, s2, ms2))"
+                        timingIdx = idx
+                        break
+                    }
+                }
+            }
+
+            // No timing line -> header / STYLE / REGION / NOTE block -> skip
+            guard let tIdx = timingIdx else { continue }
+            let payloadLines = lines.dropFirst(tIdx + 1)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !payloadLines.isEmpty else { continue }
+
+            outBlocks.append(([normalizedTiming] + payloadLines).joined(separator: "\n"))
+        }
+
+        return outBlocks.joined(separator: "\n\n") + "\n"
     }
 
     static func base64URLEncode(_ data: Data) -> String {
@@ -1830,6 +2387,13 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         return f
     }
 
+    var hasActiveWaiters: Bool {
+        lock.lock()
+        let active = !waiters.isEmpty
+        lock.unlock()
+        return active
+    }
+
     var approximateByteCount: Int {
         lock.lock()
         let n = bodyData.count + (headerData?.count ?? 0)
@@ -1951,8 +2515,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             lock.unlock()
             completionHandler(.cancel)
             log("\(kind) transient HTTP \(http.statusCode) -> retrying (\(netRetry + 1)/2)")
-            queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.start(attemptIdx: attempt, netRetryCount: netRetry + 1)
+            queue.asyncAfter(deadline: .now() + 0.25) {
+                self.start(attemptIdx: attempt, netRetryCount: netRetry + 1)
             }
             return
         }
@@ -1995,8 +2559,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
                 didRetry = true
                 lock.unlock()
                 log("\(kind) network error (\(err.localizedDescription)) -> retrying (\(nextRetry)/3)")
-                queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                    self?.start(attemptIdx: attempt, netRetryCount: nextRetry)
+                queue.asyncAfter(deadline: .now() + 0.25) {
+                    self.start(attemptIdx: attempt, netRetryCount: nextRetry)
                 }
                 return
             }
@@ -2041,8 +2605,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             didRetry = true
             lock.unlock()
             log("\(kind) truncated (\(gotLen)/\(expectedLen)B) -> retrying (\(nextRetry)/3)")
-            queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.start(attemptIdx: attempt, netRetryCount: nextRetry)
+            queue.asyncAfter(deadline: .now() + 0.25) {
+                self.start(attemptIdx: attempt, netRetryCount: nextRetry)
             }
             return
         }

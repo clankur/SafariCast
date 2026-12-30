@@ -4,9 +4,5 @@
 <dict>
 	<key>com.apple.developer.group-session</key>
 	<true/>
-	<key>com.apple.developer.media-device-extension</key>
-	<array>
-		<string>media-device-protocol.com.ankur.safaricast.cast</string>
-	</array>
 </dict>
 </plist>

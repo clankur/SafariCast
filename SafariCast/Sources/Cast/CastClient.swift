@@ -7,6 +7,9 @@ import Security
 final class CastClient {
     static let defaultMediaReceiverAppId = "CC1AD845"
     static let castStreamingAudioAppId   = "85CDB22F"
+    static let tcpKeepaliveIdleSeconds: Int = 10
+    static let heartbeatIntervalSeconds: TimeInterval = 5.0
+    static let statusPollIntervalSeconds: TimeInterval = 2.0
 
     private let nsConnection = "urn:x-cast:com.google.cast.tp.connection"
     private let nsHeartbeat  = "urn:x-cast:com.google.cast.tp.heartbeat"
@@ -31,8 +34,9 @@ final class CastClient {
     private var pendingLoad: (() -> Void)?
     private var pendingSeekTime: Double?
     private var pendingStop: Bool = false
-    private var isInBackground: Bool = false
-    private var lastIncomingMessageAt: Date = Date()
+    private var missedHeartbeats: Int = 0
+    private var loadInFlightUntil: Date = .distantPast
+    private var connectTimeoutWorkItem: DispatchWorkItem?
 
     var onConnectionStateChange: ((Bool, String?) -> Void)?
     var onMediaStatus: ((CastMediaStatus) -> Void)?
@@ -58,7 +62,8 @@ final class CastClient {
     func connect(to device: CastDevice, stopPreviousApp: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.teardownLocked(sendClose: true, stopActiveApp: stopPreviousApp)
+            // Never send CLOSE to the active media receiver on a reconnect (only send STOP if explicitly switching apps/TVs)
+            self.teardownLocked(sendClose: false, stopActiveApp: stopPreviousApp)
 
             self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
@@ -75,16 +80,25 @@ final class CastClient {
 
             let tcpOptions = NWProtocolTCP.Options()
             tcpOptions.enableKeepalive = true
-            tcpOptions.keepaliveIdle = 60
+            tcpOptions.keepaliveIdle = Self.tcpKeepaliveIdleSeconds
 
             let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
             let conn = NWConnection(to: device.endpoint, using: params)
             self.connection = conn
 
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                guard let self, self.connectionGeneration == gen, self.connection === conn else { return }
+                self.handleSocketDropLocked(conn: conn, gen: gen, reason: "Cast connect timed out")
+            }
+            self.connectTimeoutWorkItem = timeoutWork
+            self.queue.asyncAfter(deadline: .now() + 10.0, execute: timeoutWork)
+
             conn.stateUpdateHandler = { [weak self] state in
                 guard let self, self.connectionGeneration == gen else { return }
                 switch state {
                 case .ready:
+                    self.connectTimeoutWorkItem?.cancel()
+                    self.connectTimeoutWorkItem = nil
                     self.lastLocalIPv4 = Self.extractIPv4(from: conn.currentPath?.localEndpoint)
                     self.lastRemoteIPv4 = Self.extractIPv4(from: conn.currentPath?.remoteEndpoint)
                         ?? Self.extractIPv4(from: device.endpoint)
@@ -96,28 +110,36 @@ final class CastClient {
                         self.onConnectionStateChange?(true, nil)
                     }
                 case .failed(let error):
-                    self.cleanupTimers()
-                    self.connection = nil
-                    self.lastLocalIPv4 = nil
-                    self.lastRemoteIPv4 = nil
-                    DispatchQueue.main.async {
-                        self.onConnectionStateChange?(false, error.localizedDescription)
-                    }
+                    self.handleSocketDropLocked(conn: conn, gen: gen, reason: error.localizedDescription)
                 case .waiting(let error):
                     self.log("Cast connection waiting: \(error.localizedDescription)")
                 case .cancelled:
-                    self.cleanupTimers()
-                    self.lastLocalIPv4 = nil
-                    self.lastRemoteIPv4 = nil
-                    DispatchQueue.main.async {
-                        self.onConnectionStateChange?(false, nil)
-                    }
+                    self.handleSocketDropLocked(conn: conn, gen: gen, reason: nil)
                 default:
                     break
                 }
             }
 
             conn.start(queue: self.queue)
+        }
+    }
+
+    private func handleSocketDropLocked(conn: NWConnection, gen: UInt64, reason: String?) {
+        guard connectionGeneration == gen, connection === conn else { return }
+        connectTimeoutWorkItem?.cancel()
+        connectTimeoutWorkItem = nil
+        cleanupTimers()
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+        connection = nil
+        lastLocalIPv4 = nil
+        lastRemoteIPv4 = nil
+        appTransportId = nil
+        appSessionId = nil
+        currentMediaSessionId = 0
+        receiveBuffer.removeAll()
+        DispatchQueue.main.async {
+            self.onConnectionStateChange?(false, reason)
         }
     }
 
@@ -270,6 +292,7 @@ final class CastClient {
                     "metadata": metadata
                 ]
                 var activeIds: [Int] = []
+                media["textTrackStyle"] = subtitleStyle ?? SubtitleStylePreset.cinema.castTextTrackStyle()
                 if !subtitles.isEmpty {
                     let tracks: [[String: Any]] = subtitles.map { sub in
                         [
@@ -283,7 +306,6 @@ final class CastClient {
                         ]
                     }
                     media["tracks"] = tracks
-                    media["textTrackStyle"] = subtitleStyle ?? SubtitleStylePreset.cinema.castTextTrackStyle()
                     activeIds = [subtitles[0].id]
                 }
 
@@ -299,6 +321,7 @@ final class CastClient {
                 if !activeIds.isEmpty {
                     payload["activeTrackIds"] = activeIds
                 }
+                self.loadInFlightUntil = Date().addingTimeInterval(5.0)
                 self.sendJSON(namespace: self.nsMedia, destination: tid, payload: payload)
                 self.startStatusPolling(gen: gen)
             }
@@ -366,6 +389,12 @@ final class CastClient {
                     self.onLog?(sent ? "[Cast] Media STOP sent (waiting on receiver session)" : "[Cast] Stop queued (waiting for receiver session)")
                 }
             }
+        }
+    }
+
+    func refreshMediaStatus() {
+        queue.async { [weak self] in
+            self?.requestMediaStatus()
         }
     }
 
@@ -444,6 +473,7 @@ final class CastClient {
     func setActiveTracks(_ trackIds: [Int], style: [String: Any]? = nil) {
         queue.async { [weak self] in
             guard let self, let tid = self.appTransportId, self.currentMediaSessionId != 0 else { return }
+            let gen = self.connectionGeneration
             var payload: [String: Any] = [
                 "type": "EDIT_TRACKS_INFO",
                 "mediaSessionId": self.currentMediaSessionId,
@@ -458,6 +488,10 @@ final class CastClient {
                 destination: tid,
                 payload: payload
             )
+            self.queue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.connectionGeneration == gen else { return }
+                self.requestMediaStatus()
+            }
         }
     }
 
@@ -468,15 +502,19 @@ final class CastClient {
     func updateSubtitleStyle(_ style: [String: Any]) {
         queue.async { [weak self] in
             guard let self, let tid = self.appTransportId, self.currentMediaSessionId != 0 else { return }
+            var payload: [String: Any] = [
+                "type": "EDIT_TRACKS_INFO",
+                "mediaSessionId": self.currentMediaSessionId,
+                "textTrackStyle": style,
+                "requestId": self.takeRequestId()
+            ]
+            if !self.latestStatus.activeTrackIds.isEmpty {
+                payload["activeTrackIds"] = self.latestStatus.activeTrackIds
+            }
             self.sendJSON(
                 namespace: self.nsMedia,
                 destination: tid,
-                payload: [
-                    "type": "EDIT_TRACKS_INFO",
-                    "mediaSessionId": self.currentMediaSessionId,
-                    "textTrackStyle": style,
-                    "requestId": self.takeRequestId()
-                ]
+                payload: payload
             )
         }
     }
@@ -536,35 +574,21 @@ final class CastClient {
             payloadType: 0,
             payloadUtf8: jsonStr
         )
-        conn.send(content: msg.framed(), completion: .contentProcessed { _ in })
-    }
-
-    func setBackgroundMode(_ inBackground: Bool) {
-        queue.async { [weak self] in
-            guard let self, self.isInBackground != inBackground else { return }
-            self.isInBackground = inBackground
-            if self.appTransportId != nil, self.connection != nil {
-                self.startStatusPolling(gen: self.connectionGeneration)
-                if !inBackground {
-                    // Refresh scrubber immediately when returning to foreground
-                    self.requestMediaStatus()
-                }
-            }
-        }
+        let gen = self.connectionGeneration
+        conn.send(content: msg.framed(), completion: .contentProcessed { [weak self] error in
+            guard let self, let error else { return }
+            self.handleSocketDropLocked(conn: conn, gen: gen, reason: error.localizedDescription)
+        })
     }
 
     private func startHeartbeat(gen: UInt64) {
         heartbeatTimer?.cancel()
-        lastIncomingMessageAt = Date()
+        missedHeartbeats = 0
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
+        timer.schedule(deadline: .now() + Self.heartbeatIntervalSeconds, repeating: Self.heartbeatIntervalSeconds)
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionGeneration == gen else { return }
-            // Chromecast already sends PING every ~5s (which we PONG); only emit a sender PING
-            // when the socket has been quiet, halving redundant Wi-Fi radio wakeups.
-            if Date().timeIntervalSince(self.lastIncomingMessageAt) >= 9.0 {
-                self.sendJSON(namespace: self.nsHeartbeat, destination: "receiver-0", payload: ["type": "PING"])
-            }
+            self.sendJSON(namespace: self.nsHeartbeat, destination: "receiver-0", payload: ["type": "PING"])
         }
         heartbeatTimer = timer
         timer.resume()
@@ -573,13 +597,7 @@ final class CastClient {
     private func startStatusPolling(gen: UInt64) {
         statusPollTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        // Chromecast pushes unsolicited MEDIA_STATUS on play/pause/seek/finish/error;
-        // slow background polling to 25s with generous leeway so Wi-Fi can sleep between HLS chunks.
-        if isInBackground {
-            timer.schedule(deadline: .now() + 25.0, repeating: 25.0, leeway: .seconds(5))
-        } else {
-            timer.schedule(deadline: .now() + 1.5, repeating: 3.0, leeway: .milliseconds(500))
-        }
+        timer.schedule(deadline: .now() + 1.5, repeating: Self.statusPollIntervalSeconds)
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionGeneration == gen else { return }
             self.requestMediaStatus()
@@ -589,6 +607,8 @@ final class CastClient {
     }
 
     private func cleanupTimers() {
+        connectTimeoutWorkItem?.cancel()
+        connectTimeoutWorkItem = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         statusPollTimer?.cancel()
@@ -603,6 +623,7 @@ final class CastClient {
                 self.drainFrames(gen: gen)
             }
             if isComplete || error != nil {
+                self.handleSocketDropLocked(conn: conn, gen: gen, reason: error?.localizedDescription ?? "Peer closed connection")
                 return
             }
             self.receiveLoop(conn: conn, gen: gen)
@@ -634,7 +655,7 @@ final class CastClient {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else { return }
 
-        lastIncomingMessageAt = Date()
+        missedHeartbeats = 0
 
         switch msg.namespace {
         case nsHeartbeat:
@@ -709,16 +730,25 @@ final class CastClient {
                     }
                     appTransportId = nil
                     appSessionId = nil
+                    currentMediaSessionId = 0
+                    latestStatus.mediaSessionId = 0
+                    latestStatus.playerState = .idle
                 }
-                let snapshot = latestStatus
-                DispatchQueue.main.async {
-                    self.onMediaStatus?(snapshot)
+                // Only emit status from RECEIVER_STATUS when we have a real mediaSessionId or
+                // the receiver app is genuinely no longer running; otherwise wait for MEDIA_STATUS
+                // so reconnects don't emit a bogus IDLE transition before the first poll returns.
+                if (appTransportId == nil && pendingLoad == nil) || currentMediaSessionId != 0 {
+                    let snapshot = latestStatus
+                    DispatchQueue.main.async {
+                        self.onMediaStatus?(snapshot)
+                    }
                 }
             }
 
         case nsMedia:
             if type == "MEDIA_STATUS", let statuses = json["status"] as? [[String: Any]] {
                 if let first = statuses.first {
+                    loadInFlightUntil = .distantPast
                     if let sid = (first["mediaSessionId"] as? NSNumber)?.intValue {
                         currentMediaSessionId = sid
                         latestStatus.mediaSessionId = sid
@@ -745,9 +775,7 @@ final class CastClient {
                                 let lang = t["language"] as? String
                                 return CastAudioTrack(id: tid, name: name, language: lang)
                             }
-                            if !parsedAudio.isEmpty {
-                                latestStatus.audioTracks = parsedAudio
-                            }
+                            latestStatus.audioTracks = parsedAudio
                         }
                     }
                     if let tracks = first["activeTrackIds"] as? [NSNumber] {
@@ -757,7 +785,14 @@ final class CastClient {
                     }
                     latestStatus.idleReason = first["idleReason"] as? String
                 } else {
+                    // Suppress transient empty status while LOAD is still in flight
+                    if Date() < loadInFlightUntil {
+                        return
+                    }
+                    currentMediaSessionId = 0
+                    latestStatus.mediaSessionId = 0
                     latestStatus.playerState = .idle
+                    latestStatus.idleReason = nil
                 }
                 let snapshot = latestStatus
                 DispatchQueue.main.async {

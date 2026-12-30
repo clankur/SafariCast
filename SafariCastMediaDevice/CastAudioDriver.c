@@ -1,5 +1,6 @@
 #include "CastAudioDriver.h"
 
+#include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
@@ -1383,6 +1384,7 @@ OSStatus CastAudioDriverRegister(
     RingBufferReset();
     os_unfair_lock_unlock(&gStateLock);
 
+#if !TARGET_OS_SIMULATOR
     OSStatus status = AudioServerPlugInRegisterMediaDeviceExtension(&gDriverInterfacePtr, ^{
         CastAudioDriverInterruptionCallback cb = NULL;
         void *ctx = NULL;
@@ -1396,6 +1398,9 @@ OSStatus CastAudioDriverRegister(
             cb(ctx);
         }
     });
+#else
+    OSStatus status = kAudioHardwareUnsupportedOperationError;
+#endif
 
     os_unfair_lock_lock(&gStateLock);
     gIsRegistered = (status == noErr);
@@ -1418,7 +1423,11 @@ OSStatus CastAudioDriverUnregister(void) {
     os_unfair_lock_unlock(&gStateLock);
 
     if (wasRegistered) {
+#if !TARGET_OS_SIMULATOR
         return AudioServerPlugInRegisterMediaDeviceExtension(NULL, NULL);
+#else
+        return noErr;
+#endif
     }
     return noErr;
 }

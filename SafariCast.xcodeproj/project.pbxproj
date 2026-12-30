@@ -7,11 +7,15 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		054AC05097D045DB48EF7751 /* SkipChaptersSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E062A577D953E6440F962E0 /* SkipChaptersSheet.swift */; };
 		064F24AED20F4349C001E3B4 /* images in Resources */ = {isa = PBXBuildFile; fileRef = 83F9D1772297BCD33BB0F3A7 /* images */; };
 		08856B66C66AA629E2514FCA /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34A67431C7C1A5F4AAAA15D1 /* RootView.swift */; };
 		0EBF28E4A20607898892AC89 /* CastClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B2826AA13FAA65E24F09428 /* CastClient.swift */; };
+		139D7160187499620FD328D5 /* MetadataLookupService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EEB20360BFD1CA41FBAA372 /* MetadataLookupService.swift */; };
 		17419699D9F7F929A5F975FA /* SafariWebExtensionHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAA38B90BE1B20E554134B1C /* SafariWebExtensionHandler.swift */; };
 		19A8149D7C83A292F368B6E2 /* rules in Resources */ = {isa = PBXBuildFile; fileRef = 28C3285E1C3441DBB9023B7B /* rules */; };
+		2C38269F173C89B82CDB3E2E /* SkipPlaybackEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C858D51154E064B05072C53 /* SkipPlaybackEngine.swift */; };
+		2D673F730D5878AA6962FFF3 /* CastLifecycleRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B13899E2CC9CCDF69F47A8E /* CastLifecycleRegressionTests.swift */; };
 		35AECDBD3FCD5D297645E9BE /* CastModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */; };
 		36D568F3DEE69D6EB707869B /* CastStreamingAudioSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99C23F0ADD544A57C3AF62AB /* CastStreamingAudioSender.swift */; };
 		3A4AD89F57D267577AEEF4DC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A8CBE567C3D36AB1DF2F6C3D /* Assets.xcassets */; };
@@ -19,11 +23,12 @@
 		41019635885F98EBF4B8DC44 /* popup.js in Resources */ = {isa = PBXBuildFile; fileRef = D3AFA2F4A49FEF32193F84F8 /* popup.js */; };
 		52686B13B17721E416B85322 /* SafariCastMediaDeviceExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C023D7637127E6A6F3408C8 /* SafariCastMediaDeviceExtension.swift */; };
 		558AA59A420CB0203D09C5A9 /* SafariCastExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 14CE082FAEBC1CA76DF5CB0A /* SafariCastExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		59211D44F86BB9519EA4DB1C /* SubtitleAndAudioProxyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 579EB5FC04807ACB3694E294 /* SubtitleAndAudioProxyTests.swift */; };
 		5B1E15318E7BB18811FEE18A /* detector_main.js in Resources */ = {isa = PBXBuildFile; fileRef = 7E86EB0FEE747E47FAE03CA7 /* detector_main.js */; };
 		661E7BEE8E1A31FCDB71F551 /* BackgroundKeepAlive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E402B774F86A958E2D1591D /* BackgroundKeepAlive.swift */; };
 		6B42EB7D286C55D9E1C8D819 /* background.js in Resources */ = {isa = PBXBuildFile; fileRef = 627865BD59A24A49011C5971 /* background.js */; };
 		7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */; };
-		8CF519B99DA250B1838DF5C8 /* SafariCastMediaDevice.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = CC9FA427C300DADE280D3DBA /* SafariCastMediaDevice.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		97353DEC2388E0AE5CC66682 /* SkipModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCEFFC39170810B64ACA1015 /* SkipModels.swift */; };
 		9875301B2A6C63DFCF835FDC /* WatchTogetherPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DC27D3E6B548EF0667655BE /* WatchTogetherPlayerView.swift */; };
 		A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B693A398846ECF001C24152 /* SafariCastApp.swift */; };
 		AE983F3E22A3CF2ED5D5FE34 /* CastAudioDriver.c in Sources */ = {isa = PBXBuildFile; fileRef = E281C8BDC4FBC70AC830034B /* CastAudioDriver.c */; };
@@ -32,11 +37,14 @@
 		C7AE84877C0E6B6802A8C2E1 /* SharePlayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA6A88E0142B2A284CE6BC83 /* SharePlayCoordinator.swift */; };
 		C91C615F7ECA77D5D9D92FE2 /* popup.html in Resources */ = {isa = PBXBuildFile; fileRef = 1266364C3F61D9B6D1D11C80 /* popup.html */; };
 		CF503F568662B69ED9AF2E5C /* CastDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23D89274AF678C5249F55D50 /* CastDiscovery.swift */; };
+		D02FEA80C9BFE67F19CCE73B /* SkipMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC53D6CAE06A8EBE2CB8153F /* SkipMetadataTests.swift */; };
+		DB51AC2980E9842AD7F39635 /* BackgroundKeepAliveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E291843B754C9BA76E29DF97 /* BackgroundKeepAliveTests.swift */; };
 		DC6714FD9C46B6CF35B87228 /* bridge.js in Resources */ = {isa = PBXBuildFile; fileRef = 14BD896186D4D52F47A6D774 /* bridge.js */; };
 		E0002A7A51B32B7910D46AFA /* CastController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE5DF87E15472D9C130ACB65 /* CastController.swift */; };
 		E301709AE2F25F9BC7DE26DD /* WatchTogetherActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65165B77CAC7586D0514355D /* WatchTogetherActivity.swift */; };
 		E3032037FCC86F93BA8AD8E3 /* manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = A525D1B60643428F26255903 /* manifest.json */; };
 		EB21A0F41ACD89DD5532C865 /* CastProtobuf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */; };
+		F691C63B8C3BFC1ECE74FB07 /* MediaTitleParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC1FFC617246F84E209E94C1 /* MediaTitleParser.swift */; };
 		FD69A4B8DCF39C66D53846A7 /* CastProtobuf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */; };
 /* End PBXBuildFile section */
 
@@ -48,27 +56,16 @@
 			remoteGlobalIDString = D3CD8F666AC62AE7BC88B08A;
 			remoteInfo = SafariCastExtension;
 		};
-		A505FDB3E6B356C6AF29F111 /* PBXContainerItemProxy */ = {
+		C9A01D19EF7BC90541D657D6 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = A15C49CCF65502F3B4919FF1 /* Project object */;
 			proxyType = 1;
-			remoteGlobalIDString = 60AF362631056101BF378181;
-			remoteInfo = SafariCastMediaDevice;
+			remoteGlobalIDString = F65134A63F610A6B90A0FDA7;
+			remoteInfo = SafariCast;
 		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
-		84B5D0521D4D503B54F5263D /* Embed ExtensionKit Extensions */ = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
-			dstSubfolderSpec = 16;
-			files = (
-				8CF519B99DA250B1838DF5C8 /* SafariCastMediaDevice.appex in Embed ExtensionKit Extensions */,
-			);
-			name = "Embed ExtensionKit Extensions";
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 		C3D4890A2E5776F7D6E424CE /* Embed Foundation Extensions */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -88,16 +85,22 @@
 		1266364C3F61D9B6D1D11C80 /* popup.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = popup.html; sourceTree = "<group>"; };
 		14BD896186D4D52F47A6D774 /* bridge.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = bridge.js; sourceTree = "<group>"; };
 		14CE082FAEBC1CA76DF5CB0A /* SafariCastExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = SafariCastExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		1B13899E2CC9CCDF69F47A8E /* CastLifecycleRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastLifecycleRegressionTests.swift; sourceTree = "<group>"; };
+		1C858D51154E064B05072C53 /* SkipPlaybackEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipPlaybackEngine.swift; sourceTree = "<group>"; };
 		23D89274AF678C5249F55D50 /* CastDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastDiscovery.swift; sourceTree = "<group>"; };
 		28C3285E1C3441DBB9023B7B /* rules */ = {isa = PBXFileReference; lastKnownFileType = folder; name = rules; path = SafariCastExtension/Resources/rules; sourceTree = SOURCE_ROOT; };
 		34A67431C7C1A5F4AAAA15D1 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		3B693A398846ECF001C24152 /* SafariCastApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariCastApp.swift; sourceTree = "<group>"; };
+		49CE5E63638E22B62B22815C /* SafariCastTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = SafariCastTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		579EB5FC04807ACB3694E294 /* SubtitleAndAudioProxyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleAndAudioProxyTests.swift; sourceTree = "<group>"; };
 		627865BD59A24A49011C5971 /* background.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = background.js; sourceTree = "<group>"; };
 		65165B77CAC7586D0514355D /* WatchTogetherActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTogetherActivity.swift; sourceTree = "<group>"; };
 		6DC27D3E6B548EF0667655BE /* WatchTogetherPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTogetherPlayerView.swift; sourceTree = "<group>"; };
+		6E062A577D953E6440F962E0 /* SkipChaptersSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipChaptersSheet.swift; sourceTree = "<group>"; };
 		77EDBAA64AC31938E0BB6481 /* CastProtobuf.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastProtobuf.swift; sourceTree = "<group>"; };
 		7C023D7637127E6A6F3408C8 /* SafariCastMediaDeviceExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariCastMediaDeviceExtension.swift; sourceTree = "<group>"; };
 		7E86EB0FEE747E47FAE03CA7 /* detector_main.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = detector_main.js; sourceTree = "<group>"; };
+		7EEB20360BFD1CA41FBAA372 /* MetadataLookupService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataLookupService.swift; sourceTree = "<group>"; };
 		83F9D1772297BCD33BB0F3A7 /* images */ = {isa = PBXFileReference; lastKnownFileType = folder; name = images; path = SafariCastExtension/Resources/images; sourceTree = SOURCE_ROOT; };
 		919DB707CE8C691FB7D153F9 /* CastAudioDriver.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CastAudioDriver.h; sourceTree = "<group>"; };
 		94767542F473745B25E34371 /* popup.css */ = {isa = PBXFileReference; lastKnownFileType = text.css; path = popup.css; sourceTree = "<group>"; };
@@ -106,12 +109,16 @@
 		A8CBE567C3D36AB1DF2F6C3D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMediaProxy.swift; sourceTree = "<group>"; };
 		CAA38B90BE1B20E554134B1C /* SafariWebExtensionHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariWebExtensionHandler.swift; sourceTree = "<group>"; };
+		CC53D6CAE06A8EBE2CB8153F /* SkipMetadataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipMetadataTests.swift; sourceTree = "<group>"; };
 		CC9FA427C300DADE280D3DBA /* SafariCastMediaDevice.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = SafariCastMediaDevice.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		D3AFA2F4A49FEF32193F84F8 /* popup.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = popup.js; sourceTree = "<group>"; };
 		DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastModels.swift; sourceTree = "<group>"; };
+		DCEFFC39170810B64ACA1015 /* SkipModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipModels.swift; sourceTree = "<group>"; };
 		DE5DF87E15472D9C130ACB65 /* CastController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastController.swift; sourceTree = "<group>"; };
 		E281C8BDC4FBC70AC830034B /* CastAudioDriver.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = CastAudioDriver.c; sourceTree = "<group>"; };
+		E291843B754C9BA76E29DF97 /* BackgroundKeepAliveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundKeepAliveTests.swift; sourceTree = "<group>"; };
 		EA6A88E0142B2A284CE6BC83 /* SharePlayCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharePlayCoordinator.swift; sourceTree = "<group>"; };
+		EC1FFC617246F84E209E94C1 /* MediaTitleParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaTitleParser.swift; sourceTree = "<group>"; };
 		EC30EB857C81C0B5FD2D9CB3 /* SafariCast.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SafariCast.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -157,6 +164,7 @@
 				0974AEC98A22914DEEDFB1DC /* Resources */,
 				A2CC82919B6EB66177119C36 /* SafariCastExtension */,
 				6823BA2C9DDD39F0434A3E1B /* SafariCastMediaDevice */,
+				DE73FAA7563DE0ED57046CEC /* SafariCastTests */,
 				E3E50804BE0F0F02657892F6 /* Sources */,
 				D65343B898AEA0332A59FCE1 /* Products */,
 			);
@@ -185,6 +193,7 @@
 			isa = PBXGroup;
 			children = (
 				34A67431C7C1A5F4AAAA15D1 /* RootView.swift */,
+				6E062A577D953E6440F962E0 /* SkipChaptersSheet.swift */,
 				6DC27D3E6B548EF0667655BE /* WatchTogetherPlayerView.swift */,
 			);
 			path = Views;
@@ -204,6 +213,17 @@
 				CAA38B90BE1B20E554134B1C /* SafariWebExtensionHandler.swift */,
 			);
 			path = SafariCastExtension;
+			sourceTree = "<group>";
+		};
+		A4552CF67AAAA835474A8463 /* Metadata */ = {
+			isa = PBXGroup;
+			children = (
+				EC1FFC617246F84E209E94C1 /* MediaTitleParser.swift */,
+				7EEB20360BFD1CA41FBAA372 /* MetadataLookupService.swift */,
+				DCEFFC39170810B64ACA1015 /* SkipModels.swift */,
+				1C858D51154E064B05072C53 /* SkipPlaybackEngine.swift */,
+			);
+			path = Metadata;
 			sourceTree = "<group>";
 		};
 		C6E13471C312B41A1C289C1B /* Resources */ = {
@@ -231,8 +251,20 @@
 				EC30EB857C81C0B5FD2D9CB3 /* SafariCast.app */,
 				14CE082FAEBC1CA76DF5CB0A /* SafariCastExtension.appex */,
 				CC9FA427C300DADE280D3DBA /* SafariCastMediaDevice.appex */,
+				49CE5E63638E22B62B22815C /* SafariCastTests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		DE73FAA7563DE0ED57046CEC /* SafariCastTests */ = {
+			isa = PBXGroup;
+			children = (
+				E291843B754C9BA76E29DF97 /* BackgroundKeepAliveTests.swift */,
+				1B13899E2CC9CCDF69F47A8E /* CastLifecycleRegressionTests.swift */,
+				CC53D6CAE06A8EBE2CB8153F /* SkipMetadataTests.swift */,
+				579EB5FC04807ACB3694E294 /* SubtitleAndAudioProxyTests.swift */,
+			);
+			path = SafariCastTests;
 			sourceTree = "<group>";
 		};
 		E3E50804BE0F0F02657892F6 /* Sources */ = {
@@ -241,6 +273,7 @@
 				3B693A398846ECF001C24152 /* SafariCastApp.swift */,
 				4E2A3FA67BFFD4CD6494F075 /* Audio */,
 				CD7736FA0A16018372B7C277 /* Cast */,
+				A4552CF67AAAA835474A8463 /* Metadata */,
 				F1E6291A35D7BD38DE10FCB3 /* Models */,
 				10081D80B88853C797EB8B19 /* Proxy */,
 				275A1FDF2F5120CC092539B4 /* SharePlay */,
@@ -279,6 +312,24 @@
 			productReference = CC9FA427C300DADE280D3DBA /* SafariCastMediaDevice.appex */;
 			productType = "com.apple.product-type.extensionkit-extension";
 		};
+		75EB8EC5DE877E080A6C285C /* SafariCastTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7E35A485FE469A81F44F5DD6 /* Build configuration list for PBXNativeTarget "SafariCastTests" */;
+			buildPhases = (
+				D82E5849FF07CE3EDEB0804A /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				F5D3671F86EC268FF7E1568F /* PBXTargetDependency */,
+			);
+			name = SafariCastTests;
+			packageProductDependencies = (
+			);
+			productName = SafariCastTests;
+			productReference = 49CE5E63638E22B62B22815C /* SafariCastTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		D3CD8F666AC62AE7BC88B08A /* SafariCastExtension */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = F63ABAEB6E52378A17FCC26B /* Build configuration list for PBXNativeTarget "SafariCastExtension" */;
@@ -304,13 +355,11 @@
 				D95480EDC42ADC144C3C9EEF /* Sources */,
 				B225C7B3D3C6EA27D05F1E6F /* Resources */,
 				C3D4890A2E5776F7D6E424CE /* Embed Foundation Extensions */,
-				84B5D0521D4D503B54F5263D /* Embed ExtensionKit Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				15D9EDF67F88CA16FE66DE27 /* PBXTargetDependency */,
-				90C6B214BF3535D45239340D /* PBXTargetDependency */,
 			);
 			name = SafariCast;
 			packageProductDependencies = (
@@ -329,6 +378,10 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					60AF362631056101BF378181 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					75EB8EC5DE877E080A6C285C = {
 						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
@@ -357,6 +410,7 @@
 			projectRoot = "";
 			targets = (
 				F65134A63F610A6B90A0FDA7 /* SafariCast */,
+				75EB8EC5DE877E080A6C285C /* SafariCastTests */,
 				60AF362631056101BF378181 /* SafariCastMediaDevice */,
 				D3CD8F666AC62AE7BC88B08A /* SafariCastExtension */,
 			);
@@ -412,6 +466,17 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D82E5849FF07CE3EDEB0804A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DB51AC2980E9842AD7F39635 /* BackgroundKeepAliveTests.swift in Sources */,
+				2D673F730D5878AA6962FFF3 /* CastLifecycleRegressionTests.swift in Sources */,
+				D02FEA80C9BFE67F19CCE73B /* SkipMetadataTests.swift in Sources */,
+				59211D44F86BB9519EA4DB1C /* SubtitleAndAudioProxyTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		D95480EDC42ADC144C3C9EEF /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -423,9 +488,14 @@
 				35AECDBD3FCD5D297645E9BE /* CastModels.swift in Sources */,
 				EB21A0F41ACD89DD5532C865 /* CastProtobuf.swift in Sources */,
 				7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */,
+				F691C63B8C3BFC1ECE74FB07 /* MediaTitleParser.swift in Sources */,
+				139D7160187499620FD328D5 /* MetadataLookupService.swift in Sources */,
 				08856B66C66AA629E2514FCA /* RootView.swift in Sources */,
 				A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */,
 				C7AE84877C0E6B6802A8C2E1 /* SharePlayCoordinator.swift in Sources */,
+				054AC05097D045DB48EF7751 /* SkipChaptersSheet.swift in Sources */,
+				97353DEC2388E0AE5CC66682 /* SkipModels.swift in Sources */,
+				2C38269F173C89B82CDB3E2E /* SkipPlaybackEngine.swift in Sources */,
 				E301709AE2F25F9BC7DE26DD /* WatchTogetherActivity.swift in Sources */,
 				9875301B2A6C63DFCF835FDC /* WatchTogetherPlayerView.swift in Sources */,
 			);
@@ -439,14 +509,31 @@
 			target = D3CD8F666AC62AE7BC88B08A /* SafariCastExtension */;
 			targetProxy = 83452EF6637C15E01655428F /* PBXContainerItemProxy */;
 		};
-		90C6B214BF3535D45239340D /* PBXTargetDependency */ = {
+		F5D3671F86EC268FF7E1568F /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = 60AF362631056101BF378181 /* SafariCastMediaDevice */;
-			targetProxy = A505FDB3E6B356C6AF29F111 /* PBXContainerItemProxy */;
+			target = F65134A63F610A6B90A0FDA7 /* SafariCast */;
+			targetProxy = C9A01D19EF7BC90541D657D6 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		11C731116971A51B8408867E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankur.safaricast.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/SafariCast.app/SafariCast";
+			};
+			name = Debug;
+		};
 		35503B6F5BEAA90B788AF3A4 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -463,6 +550,23 @@
 				PRODUCT_NAME = SafariCast;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		3E2CFD8262E68C7309F40777 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.ankur.safaricast.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/SafariCast.app/SafariCast";
 			};
 			name = Release;
 		};
@@ -705,6 +809,15 @@
 			buildConfigurations = (
 				F17EE2BD7B6684171E001329 /* Debug */,
 				35503B6F5BEAA90B788AF3A4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		7E35A485FE469A81F44F5DD6 /* Build configuration list for PBXNativeTarget "SafariCastTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				11C731116971A51B8408867E /* Debug */,
+				3E2CFD8262E68C7309F40777 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

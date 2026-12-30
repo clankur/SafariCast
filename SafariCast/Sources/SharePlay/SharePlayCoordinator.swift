@@ -24,6 +24,8 @@ final class SharePlayCoordinator: ObservableObject {
     var onLog: ((String) -> Void)?
     var onWillStartLocalPlayback: (() -> Void)?
     var onSaveProgress: ((CastPayload, Double, Double) -> Void)?
+    var onPlaybackTick: ((Double, Double, Bool, Bool) -> Void)?
+    var onRemotePayloadReceived: ((CastPayload, Bool) -> Void)?
 
     private let proxy: LocalMediaProxy
     private let groupStateObserver = GroupStateObserver()
@@ -31,6 +33,8 @@ final class SharePlayCoordinator: ObservableObject {
     private var itemCancellables = Set<AnyCancellable>()
     private var sessionListenerTask: Task<Void, Never>?
     private var sessionTasks: [Task<Void, Never>] = []
+    private var timeObserverToken: Any?
+    private var isSessionHost: Bool = true
 
     private var groupSession: GroupSession<WatchTogetherActivity>?
     private var messenger: GroupSessionMessenger?
@@ -55,11 +59,31 @@ final class SharePlayCoordinator: ObservableObject {
             .store(in: &cancellables)
 
         startListeningForSessions()
+        installTimeObserver()
     }
 
     deinit {
+        if let token = timeObserverToken {
+            player.removeTimeObserver(token)
+        }
         sessionListenerTask?.cancel()
         for task in sessionTasks { task.cancel() }
+    }
+
+    private func installTimeObserver() {
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self, self.isLocalModeActive else { return }
+                let cur = time.seconds
+                guard cur.isFinite && cur >= 0 else { return }
+                let itemDur = self.player.currentItem?.duration.seconds ?? 0
+                let dur = (itemDur.isFinite && itemDur > 0) ? itemDur : (self.activePayload?.duration ?? 0)
+                let playing = self.player.timeControlStatus == .playing
+                let allowAutoSkip = !self.isSharePlayActive || self.isSessionHost
+                self.onPlaybackTick?(cur, dur, playing, allowAutoSkip)
+            }
+        }
     }
 
     // MARK: - Public Actions
@@ -67,6 +91,7 @@ final class SharePlayCoordinator: ObservableObject {
     func watchLocally(payload: CastPayload, startTime: Double = 0) {
         onWillStartLocalPlayback?()
         configureAudioSessionForPlayback()
+        isSessionHost = true
         playbackError = nil
         needsSafariRefresh = false
         statusMessage = nil
@@ -79,6 +104,7 @@ final class SharePlayCoordinator: ObservableObject {
     func startSharePlay(payload: CastPayload, startTime: Double = 0) {
         onWillStartLocalPlayback?()
         configureAudioSessionForPlayback()
+        isSessionHost = true
         playbackError = nil
         needsSafariRefresh = false
         statusMessage = nil
@@ -156,12 +182,16 @@ final class SharePlayCoordinator: ObservableObject {
         isLocalModeActive = false
     }
 
+    func seek(to seconds: Double) {
+        let target = max(0, seconds)
+        let cm = CMTime(seconds: target, preferredTimescale: 600)
+        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
     func seekRelative(_ delta: Double) {
         let cur = player.currentTime().seconds
         guard cur.isFinite else { return }
-        let target = max(0, cur + delta)
-        let cm = CMTime(seconds: target, preferredTimescale: 600)
-        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        seek(to: cur + delta)
     }
 
     func handleProxyAuthFailure(sessionId: String, statusCode: Int) {
@@ -262,6 +292,7 @@ final class SharePlayCoordinator: ObservableObject {
                         self.playbackError = nil
                         self.needsSafariRefresh = false
                         self.statusMessage = nil
+                        self.onRemotePayloadReceived?(transfer.payload, self.isSessionHost)
                         self.loadIntoPlayer(payload: transfer.payload, startTime: 0, autoPlay: true)
                     } catch {
                         self.onLog?("[SharePlay] Failed to decode journal attachment: \(error.localizedDescription)")
@@ -288,11 +319,13 @@ final class SharePlayCoordinator: ObservableObject {
 
         let activity = session.activity
         if pendingHostStreamId == activity.streamId, let hostPayload = pendingHostPayload {
+            isSessionHost = true
             pendingHostStreamId = nil
             pendingHostPayload = nil
             await broadcastPayload(streamId: activity.streamId, payload: hostPayload)
         } else {
             // Joining as a participant: wait for journal payload, or fall back to plain URL if provided
+            isSessionHost = false
             isWaitingForHostStream = true
             statusMessage = "Syncing stream with SharePlay…"
             if let fallback = activity.fallbackStreamURL, !fallback.isEmpty {

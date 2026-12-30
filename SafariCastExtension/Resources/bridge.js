@@ -46,6 +46,14 @@
     }
   }
 
+  // Notify background when a subframe mounts or unloads so stale Sub/Dub iframe tracks are pruned
+  if (!isTopFrame) {
+    browser.runtime.sendMessage({ type: "FRAME_INIT", frameUrl: location.href }).catch(() => {});
+    window.addEventListener("pagehide", () => {
+      browser.runtime.sendMessage({ type: "FRAME_UNLOAD", frameUrl: location.href }).catch(() => {});
+    }, { once: true });
+  }
+
   // Ask background if Shield is active for this site
   browser.runtime.sendMessage({ type: "GET_SHIELD_STATE", host }).then((resp) => {
     if (resp && typeof resp.enabled === "boolean") {
@@ -78,6 +86,94 @@
     } catch (_) {
       return "";
     }
+  }
+
+  function getBestPageMeta() {
+    if (!isTopFrame) return null;
+    const meta = {};
+    const externalIds = {};
+
+    const extractIdsFromUrl = (raw) => {
+      if (!raw || typeof raw !== "string") return;
+      if (!externalIds.imdbId) {
+        const m = raw.match(/imdb\.com\/title\/(tt\d{6,10})/i);
+        if (m) externalIds.imdbId = m[1].toLowerCase();
+      }
+      if (!externalIds.malId) {
+        const m = raw.match(/myanimelist\.net\/anime\/(\d+)/i);
+        if (m) externalIds.malId = Number(m[1]);
+      }
+      if (!externalIds.aniListId) {
+        const m = raw.match(/anilist\.co\/anime\/(\d+)/i);
+        if (m) externalIds.aniListId = Number(m[1]);
+      }
+    };
+
+    // 1. Canonical URL (only keep if non-root so homepage canonicals don't erase episode paths)
+    const canonEl = document.querySelector('link[rel="canonical"]');
+    const canonHref = canonEl ? toAbsHttpUrl(canonEl.getAttribute("href")) : "";
+    if (canonHref) {
+      try {
+        const cu = new URL(canonHref);
+        if (cu.pathname && cu.pathname !== "/") {
+          meta.canonicalURL = canonHref;
+        }
+      } catch (_) {}
+    }
+
+    // 2. JSON-LD structured metadata (TVEpisode / Episode / TVSeries / Movie)
+    const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+    for (let i = 0; i < ldScripts.length && i < 8; i++) {
+      const txt = (ldScripts[i].textContent || "").trim();
+      if (!txt || txt.length > 100000) continue;
+      try {
+        const parsed = JSON.parse(txt);
+        const nodes = Array.isArray(parsed) ? parsed : (Array.isArray(parsed["@graph"]) ? parsed["@graph"] : [parsed]);
+        for (const n of nodes) {
+          if (!n || typeof n !== "object") continue;
+          const t = String(n["@type"] || "").toLowerCase();
+          if (typeof n.sameAs === "string") extractIdsFromUrl(n.sameAs);
+          if (Array.isArray(n.sameAs)) n.sameAs.forEach(extractIdsFromUrl);
+          if (typeof n.url === "string") extractIdsFromUrl(n.url);
+
+          if (t.includes("episode") || t.includes("series") || t.includes("movie")) {
+            if (!meta.mediaType) {
+              meta.mediaType = t.includes("movie") ? "movie" : "tv";
+            }
+            if (n.partOfSeries && typeof n.partOfSeries === "object") {
+              if (!meta.seriesName && typeof n.partOfSeries.name === "string") meta.seriesName = n.partOfSeries.name.trim();
+              extractIdsFromUrl(n.partOfSeries.sameAs || n.partOfSeries.url);
+            }
+            if (n.partOfSeason && typeof n.partOfSeason === "object") {
+              const sNum = Number(n.partOfSeason.seasonNumber);
+              if (Number.isInteger(sNum) && sNum > 0 && !meta.season) meta.season = sNum;
+            }
+            const epNum = Number(n.episodeNumber);
+            if (Number.isInteger(epNum) && epNum > 0 && !meta.episode) meta.episode = epNum;
+            const sDirect = Number(n.seasonNumber);
+            if (Number.isInteger(sDirect) && sDirect > 0 && !meta.season) meta.season = sDirect;
+            if (!meta.seriesName && (t.includes("series") || t.includes("movie")) && typeof n.name === "string") {
+              meta.seriesName = n.name.trim();
+            }
+            if (!meta.year && typeof n.datePublished === "string") {
+              const ym = n.datePublished.match(/\b(19\d{2}|20\d{2})\b/);
+              if (ym) meta.year = Number(ym[1]);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Generic public external ID links (IMDb / MAL / AniList) in the page DOM
+    const links = document.querySelectorAll('a[href*="imdb.com/title/tt"], a[href*="myanimelist.net/anime/"], a[href*="anilist.co/anime/"]');
+    for (let i = 0; i < links.length && i < 20; i++) {
+      extractIdsFromUrl(links[i].getAttribute("href"));
+    }
+
+    if (Object.keys(externalIds).length) {
+      meta.externalIds = externalIds;
+    }
+    return Object.keys(meta).length ? meta : null;
   }
 
   function getBestArtworkURL() {
@@ -166,6 +262,9 @@
           baseUrl: detail.baseUrl || location.href,
           audioManifest: detail.audioManifest || "",
           duration: detail.duration || 0,
+          prefetched: !!detail.prefetched,
+          decrypted: !!detail.decrypted,
+          observedAt: detail.observedAt || Date.now(),
           frameUrl: location.href
         }
       }).catch(() => {});
@@ -180,8 +279,19 @@
           label: detail.label || "Audio",
           language: detail.language || "",
           isDefault: !!detail.isDefault,
+          masterUrl: detail.masterUrl || "",
+          groupId: detail.groupId || "",
           frameUrl: location.href
         }
+      }).catch(() => {});
+      return;
+    }
+
+    if (detail.kind === "encrypted_audio_ref" && detail.url) {
+      browser.runtime.sendMessage({
+        type: "ENCRYPTED_AUDIO_REF",
+        url: detail.url,
+        frameUrl: location.href
       }).catch(() => {});
       return;
     }
@@ -192,10 +302,30 @@
         type: "SUBTITLE_CANDIDATE",
         subtitle: {
           url: detail.url,
-          label: detail.label || "Subtitles",
-          language: detail.language || "en",
+          label: detail.label || "",
+          language: detail.language || "und",
+          source: detail.source || "network",
+          hasExplicitMeta: !!detail.hasExplicitMeta,
           frameUrl: location.href
         }
+      }).catch(() => {});
+      return;
+    }
+
+    if (detail.kind === "skip_segments" && Array.isArray(detail.segments)) {
+      browser.runtime.sendMessage({
+        type: "SKIP_SEGMENTS",
+        segments: detail.segments,
+        frameUrl: location.href
+      }).catch(() => {});
+      return;
+    }
+
+    if (detail.kind === "chapter_track" && typeof detail.url === "string" && /^https?:\/\//i.test(detail.url)) {
+      browser.runtime.sendMessage({
+        type: "CHAPTER_TRACK",
+        url: detail.url,
+        frameUrl: location.href
       }).catch(() => {});
       return;
     }
@@ -215,7 +345,7 @@
   // On-Video Floating 1-Tap Cast Button (Top Frame Only)
   // -------------------------------------------------------
   let overlayDismissedForPage = false;
-  let overlayState = { topStream: null, subtitles: [], device: null };
+  let overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: null };
   let preparedOverlayDeepLink = "";
   let preparedOverlayKey = "";
   let overlayHostEl = null;
@@ -294,10 +424,19 @@
     const artwork = getBestArtworkURL() || s.artworkUrl || "";
     const dev = overlayState.device;
     const subs = Array.isArray(overlayState.subtitles) ? overlayState.subtitles.slice(0, 12) : [];
-    const audioInlineBytes = Array.isArray(s.audioTracks)
-      ? s.audioTracks.reduce((sum, t) => sum + ((t && t.inlineManifest) ? t.inlineManifest.length : 0), 0)
-      : 0;
-    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subs.length}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioInlineBytes}`;
+    const embeddedSegments = Array.isArray(overlayState.embeddedSegments) ? overlayState.embeddedSegments.slice(0, 16) : [];
+    const chapterTrackUrl = overlayState.chapterTrackUrl || "";
+    const domMeta = getBestPageMeta();
+    let pageMeta = domMeta ? { ...domMeta } : {};
+    if (embeddedSegments.length) pageMeta.embeddedSegments = embeddedSegments;
+    if (chapterTrackUrl) pageMeta.chapterTrackURL = chapterTrackUrl;
+    if (!Object.keys(pageMeta).length) pageMeta = null;
+
+    const subSig = subs.map((x) => `${x.url}|${x.language || ""}|${x.label || ""}`).join(",");
+    const audioSig = Array.isArray(s.audioTracks)
+      ? s.audioTracks.map((t) => `${t ? t.url : ""}:${t ? t.label : ""}:${(t && t.inlineManifest) ? t.inlineManifest.length : 0}`).join(",")
+      : "";
+    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subSig}|${embeddedSegments.length}|${chapterTrackUrl}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioSig}`;
     if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
     try {
       const payload = {
@@ -317,7 +456,8 @@
         inlineManifest: s.inlineManifest || null,
         inlineAudioManifest: s.inlineAudioManifest || null,
         audioBaseURL: s.audioBaseUrl || null,
-        audioPlaylistURL: s.audioPlaylistUrl || null
+        audioPlaylistURL: s.audioPlaylistUrl || null,
+        pageMeta
       };
       const param = await encodeOverlayPayloadParam(payload);
       preparedOverlayDeepLink = `safaricast://cast?${param}`;
@@ -548,7 +688,13 @@
     }, 3000);
     browser.runtime.sendMessage({ type: "GET_OVERLAY_STATE" }).then((st) => {
       if (st && st.type === "OVERLAY_STATE") {
-        overlayState = { topStream: st.topStream || null, subtitles: st.subtitles || [], device: st.device || null };
+        overlayState = {
+          topStream: st.topStream || null,
+          subtitles: st.subtitles || [],
+          embeddedSegments: Array.isArray(st.embeddedSegments) ? st.embeddedSegments : [],
+          chapterTrackUrl: st.chapterTrackUrl || "",
+          device: st.device || null
+        };
         rebuildOverlayDeepLink();
         updateOverlayPosition();
       }
@@ -567,7 +713,7 @@
       window.dispatchEvent(new CustomEvent(EVENT_CMD, { detail: { type: "SPA_RESET" } }));
       if (isTopFrame) {
         overlayDismissedForPage = false;
-        overlayState = { topStream: null, subtitles: [], device: overlayState.device };
+        overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: overlayState.device };
         preparedOverlayDeepLink = "";
         preparedOverlayKey = "";
         updateOverlayPosition();
@@ -576,6 +722,8 @@
       overlayState = {
         topStream: msg.topStream || null,
         subtitles: Array.isArray(msg.subtitles) ? msg.subtitles : [],
+        embeddedSegments: Array.isArray(msg.embeddedSegments) ? msg.embeddedSegments : [],
+        chapterTrackUrl: msg.chapterTrackUrl || "",
         device: msg.device || null
       };
       rebuildOverlayDeepLink();
@@ -583,7 +731,8 @@
     } else if (msg.type === "GET_PAGE_META" && isTopFrame) {
       return Promise.resolve({
         title: getBestPageTitle(),
-        artworkUrl: getBestArtworkURL()
+        artworkUrl: getBestArtworkURL(),
+        pageMeta: getBestPageMeta()
       });
     } else if (msg.type === "OPEN_SAFARICAST" && isTopFrame && typeof msg.url === "string" && msg.url.startsWith("safaricast://")) {
       // Trigger synchronously (no setTimeout) so Safari preserves user activation for custom URL schemes
