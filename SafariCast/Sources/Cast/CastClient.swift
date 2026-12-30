@@ -10,6 +10,7 @@ final class CastClient {
     static let tcpKeepaliveIdleSeconds: Int = 10
     static let heartbeatIntervalSeconds: TimeInterval = 5.0
     static let statusPollIntervalSeconds: TimeInterval = 2.0
+    static let maxMissedHeartbeats: Int = 4
 
     private let nsConnection = "urn:x-cast:com.google.cast.tp.connection"
     private let nsHeartbeat  = "urn:x-cast:com.google.cast.tp.heartbeat"
@@ -31,12 +32,19 @@ final class CastClient {
     private var appTransportId: String?
     private var appSessionId: String?
     private var currentMediaSessionId: Int = 0
+    private var supersededMediaSessionId: Int = 0
+    private var pendingLoadRequestId: Int = 0
     private var pendingLoad: (() -> Void)?
+    private var pendingLoadRetry: (() -> Void)?
     private var pendingSeekTime: Double?
     private var pendingStop: Bool = false
     private var missedHeartbeats: Int = 0
     private var loadInFlightUntil: Date = .distantPast
     private var connectTimeoutWorkItem: DispatchWorkItem?
+    private var loadConfirmWorkItem: DispatchWorkItem?
+
+    /// Test-only interceptor for outgoing CastV2 JSON messages (nil in production).
+    var testSendHandler: ((String, String, [String: Any]) -> Void)?
 
     var onConnectionStateChange: ((Bool, String?) -> Void)?
     var onMediaStatus: ((CastMediaStatus) -> Void)?
@@ -57,6 +65,11 @@ final class CastClient {
     /// Returns the remote speaker IPv4 address observed on the active Cast TLS connection (if connected).
     var remoteIPv4Address: String? {
         queue.sync { lastRemoteIPv4 }
+    }
+
+    /// True while a Cast TLS connection is either connecting or ready.
+    var hasActiveConnection: Bool {
+        queue.sync { connection != nil }
     }
 
     func connect(to device: CastDevice, stopPreviousApp: Bool = false) {
@@ -137,6 +150,11 @@ final class CastClient {
         appTransportId = nil
         appSessionId = nil
         currentMediaSessionId = 0
+        supersededMediaSessionId = 0
+        pendingLoadRequestId = 0
+        pendingLoad = nil
+        pendingLoadRetry = nil
+        loadInFlightUntil = .distantPast
         receiveBuffer.removeAll()
         DispatchQueue.main.async {
             self.onConnectionStateChange?(false, reason)
@@ -162,7 +180,11 @@ final class CastClient {
         appTransportId = nil
         appSessionId = nil
         currentMediaSessionId = 0
+        supersededMediaSessionId = 0
+        pendingLoadRequestId = 0
         pendingLoad = nil
+        pendingLoadRetry = nil
+        loadInFlightUntil = .distantPast
         pendingSeekTime = nil
         pendingStop = false
         receiveBuffer.removeAll()
@@ -257,79 +279,104 @@ final class CastClient {
             guard let self else { return }
             self.targetAppId = Self.defaultMediaReceiverAppId
             self.pendingStop = false
+            self.loadConfirmWorkItem?.cancel()
+            self.loadConfirmWorkItem = nil
             let gen = self.connectionGeneration
-            let performLoad = { [weak self] in
-                guard let self, self.connectionGeneration == gen, let tid = self.appTransportId else { return }
-                // Clear stale session & tracks so any seek or track picker reflects the new stream
-                self.currentMediaSessionId = 0
-                self.pendingSeekTime = nil
-                self.latestStatus.audioTracks = []
-                self.latestStatus.activeTrackIds = []
-                let isLive = (streamType.uppercased() == "LIVE")
-                var metadata: [String: Any]
-                if isLive {
-                    metadata = [
-                        "metadataType": 3, // MusicTrackMediaMetadata — clean audio display on TVs & Nest Hubs
-                        "title": title,
-                        "artist": subtitle ?? "Live over Wi-Fi • SafariCast"
-                    ]
-                } else {
-                    metadata = [
-                        "metadataType": 0,
-                        "title": title
-                    ]
-                    if let subtitle, !subtitle.isEmpty {
-                        metadata["subtitle"] = subtitle
-                    }
-                }
-                if let art = artworkURL, !art.isEmpty {
-                    metadata["images"] = [["url": art]]
-                }
-                var media: [String: Any] = [
-                    "contentId": contentURL,
-                    "contentType": contentType,
-                    "streamType": streamType,
-                    "metadata": metadata
-                ]
-                var activeIds: [Int] = []
-                media["textTrackStyle"] = subtitleStyle ?? SubtitleStylePreset.cinema.castTextTrackStyle()
-                if !subtitles.isEmpty {
-                    let tracks: [[String: Any]] = subtitles.map { sub in
-                        [
-                            "trackId": sub.id,
-                            "type": "TEXT",
-                            "subtype": "SUBTITLES",
-                            "trackContentId": sub.url,
-                            "trackContentType": "text/vtt",
-                            "name": sub.label,
-                            "language": sub.language
-                        ]
-                    }
-                    media["tracks"] = tracks
-                    activeIds = [subtitles[0].id]
-                }
 
-                var payload: [String: Any] = [
-                    "type": "LOAD",
-                    "requestId": self.takeRequestId(),
-                    "media": media,
-                    "autoplay": true
-                ]
-                if !isLive {
-                    payload["currentTime"] = startTime
+            func makePerformLoad(allowRelaunchOnClose: Bool) -> (() -> Void) {
+                return { [weak self] in
+                    guard let self, self.connectionGeneration == gen, let tid = self.appTransportId else { return }
+                    // Remember the previous mediaSessionId so stale polls / IDLE(INTERRUPTED) from the
+                    // outgoing video are fenced off until the new video's MEDIA_STATUS arrives.
+                    if self.currentMediaSessionId != 0 {
+                        self.supersededMediaSessionId = self.currentMediaSessionId
+                    }
+                    self.currentMediaSessionId = 0
+                    self.pendingSeekTime = nil
+                    self.latestStatus.audioTracks = []
+                    self.latestStatus.activeTrackIds = []
+                    let isLive = (streamType.uppercased() == "LIVE")
+                    var metadata: [String: Any]
+                    if isLive {
+                        metadata = [
+                            "metadataType": 3, // MusicTrackMediaMetadata — clean audio display on TVs & Nest Hubs
+                            "title": title,
+                            "artist": subtitle ?? "Live over Wi-Fi • SafariCast"
+                        ]
+                    } else {
+                        metadata = [
+                            "metadataType": 0,
+                            "title": title
+                        ]
+                        if let subtitle, !subtitle.isEmpty {
+                            metadata["subtitle"] = subtitle
+                        }
+                    }
+                    if let art = artworkURL, !art.isEmpty {
+                        metadata["images"] = [["url": art]]
+                    }
+                    var media: [String: Any] = [
+                        "contentId": contentURL,
+                        "contentType": contentType,
+                        "streamType": streamType,
+                        "metadata": metadata
+                    ]
+                    var activeIds: [Int] = []
+                    media["textTrackStyle"] = subtitleStyle ?? SubtitleStylePreset.cinema.castTextTrackStyle()
+                    if !subtitles.isEmpty {
+                        let tracks: [[String: Any]] = subtitles.map { sub in
+                            [
+                                "trackId": sub.id,
+                                "type": "TEXT",
+                                "subtype": "SUBTITLES",
+                                "trackContentId": sub.url,
+                                "trackContentType": "text/vtt",
+                                "name": sub.label,
+                                "language": sub.language
+                            ]
+                        }
+                        media["tracks"] = tracks
+                        activeIds = [subtitles[0].id]
+                    }
+
+                    let reqId = self.takeRequestId()
+                    var payload: [String: Any] = [
+                        "type": "LOAD",
+                        "requestId": reqId,
+                        "media": media,
+                        "autoplay": true
+                    ]
+                    if !isLive {
+                        payload["currentTime"] = startTime
+                    }
+                    if !activeIds.isEmpty {
+                        payload["activeTrackIds"] = activeIds
+                    }
+                    self.pendingLoadRequestId = reqId
+                    self.loadInFlightUntil = Date().addingTimeInterval(6.0)
+                    self.pendingLoadRetry = allowRelaunchOnClose ? makePerformLoad(allowRelaunchOnClose: false) : nil
+                    self.sendJSON(namespace: self.nsMedia, destination: tid, payload: payload)
+                    self.startStatusPolling(gen: gen)
+
+                    // If CC1AD845 silently exited without sending CLOSE, verify receiver status after 3.5s
+                    // so RECEIVER_STATUS can trigger an automatic relaunch with pendingLoadRetry.
+                    self.loadConfirmWorkItem?.cancel()
+                    let confirmWork = DispatchWorkItem { [weak self] in
+                        guard let self,
+                              self.connectionGeneration == gen,
+                              self.pendingLoadRequestId == reqId,
+                              self.pendingLoadRetry != nil else { return }
+                        self.requestReceiverStatus()
+                    }
+                    self.loadConfirmWorkItem = confirmWork
+                    self.queue.asyncAfter(deadline: .now() + 3.5, execute: confirmWork)
                 }
-                if !activeIds.isEmpty {
-                    payload["activeTrackIds"] = activeIds
-                }
-                self.loadInFlightUntil = Date().addingTimeInterval(5.0)
-                self.sendJSON(namespace: self.nsMedia, destination: tid, payload: payload)
-                self.startStatusPolling(gen: gen)
             }
 
             if self.appTransportId != nil {
-                performLoad()
+                makePerformLoad(allowRelaunchOnClose: true)()
             } else {
-                self.pendingLoad = performLoad
+                self.pendingLoad = makePerformLoad(allowRelaunchOnClose: false)
                 self.sendJSON(
                     namespace: self.nsReceiver,
                     destination: "receiver-0",
@@ -349,7 +396,13 @@ final class CastClient {
     func stop() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.loadConfirmWorkItem?.cancel()
+            self.loadConfirmWorkItem = nil
             self.pendingLoad = nil
+            self.pendingLoadRetry = nil
+            self.supersededMediaSessionId = 0
+            self.pendingLoadRequestId = 0
+            self.loadInFlightUntil = .distantPast
             self.pendingSeekTime = nil
             var sent = false
             if let tid = self.appTransportId, self.currentMediaSessionId != 0 {
@@ -560,6 +613,9 @@ final class CastClient {
     }
 
     private func sendJSON(namespace: String, destination: String, payload: [String: Any]) {
+        if let testSendHandler {
+            testSendHandler(namespace, destination, payload)
+        }
         guard let conn = connection else { return }
         sendJSON(on: conn, namespace: namespace, destination: destination, payload: payload)
     }
@@ -588,6 +644,11 @@ final class CastClient {
         timer.schedule(deadline: .now() + Self.heartbeatIntervalSeconds, repeating: Self.heartbeatIntervalSeconds)
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionGeneration == gen else { return }
+            self.missedHeartbeats += 1
+            if self.missedHeartbeats > Self.maxMissedHeartbeats, let conn = self.connection {
+                self.handleSocketDropLocked(conn: conn, gen: gen, reason: "Cast heartbeat timeout")
+                return
+            }
             self.sendJSON(namespace: self.nsHeartbeat, destination: "receiver-0", payload: ["type": "PING"])
         }
         heartbeatTimer = timer
@@ -609,6 +670,8 @@ final class CastClient {
     private func cleanupTimers() {
         connectTimeoutWorkItem?.cancel()
         connectTimeoutWorkItem = nil
+        loadConfirmWorkItem?.cancel()
+        loadConfirmWorkItem = nil
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         statusPollTimer?.cancel()
@@ -658,6 +721,39 @@ final class CastClient {
         missedHeartbeats = 0
 
         switch msg.namespace {
+        case nsConnection:
+            if type == "CLOSE" {
+                if msg.sourceId == "receiver-0" {
+                    if let conn = self.connection {
+                        handleSocketDropLocked(conn: conn, gen: gen, reason: "Peer closed connection")
+                    }
+                } else if let tid = appTransportId, msg.sourceId == tid {
+                    loadConfirmWorkItem?.cancel()
+                    loadConfirmWorkItem = nil
+                    statusPollTimer?.cancel()
+                    statusPollTimer = nil
+                    appTransportId = nil
+                    appSessionId = nil
+                    currentMediaSessionId = 0
+                    if let retryLoad = pendingLoadRetry {
+                        pendingLoadRetry = nil
+                        pendingLoad = retryLoad
+                        log("Receiver transport closed during LOAD — relaunching Default Media Receiver")
+                        sendJSON(
+                            namespace: nsReceiver,
+                            destination: "receiver-0",
+                            payload: [
+                                "type": "LAUNCH",
+                                "appId": Self.defaultMediaReceiverAppId,
+                                "requestId": takeRequestId()
+                            ]
+                        )
+                    } else {
+                        requestReceiverStatus()
+                    }
+                }
+            }
+
         case nsHeartbeat:
             if type == "PING" {
                 sendJSON(namespace: nsHeartbeat, destination: msg.sourceId, payload: ["type": "PONG"])
@@ -731,8 +827,25 @@ final class CastClient {
                     appTransportId = nil
                     appSessionId = nil
                     currentMediaSessionId = 0
-                    latestStatus.mediaSessionId = 0
-                    latestStatus.playerState = .idle
+                    if let retryLoad = pendingLoadRetry, pendingLoad == nil {
+                        loadConfirmWorkItem?.cancel()
+                        loadConfirmWorkItem = nil
+                        pendingLoadRetry = nil
+                        pendingLoad = retryLoad
+                        log("Default Media Receiver exited during LOAD — relaunching")
+                        sendJSON(
+                            namespace: nsReceiver,
+                            destination: "receiver-0",
+                            payload: [
+                                "type": "LAUNCH",
+                                "appId": Self.defaultMediaReceiverAppId,
+                                "requestId": takeRequestId()
+                            ]
+                        )
+                    } else {
+                        latestStatus.mediaSessionId = 0
+                        latestStatus.playerState = .idle
+                    }
                 }
                 // Only emit status from RECEIVER_STATUS when we have a real mediaSessionId or
                 // the receiver app is genuinely no longer running; otherwise wait for MEDIA_STATUS
@@ -747,8 +860,23 @@ final class CastClient {
 
         case nsMedia:
             if type == "MEDIA_STATUS", let statuses = json["status"] as? [[String: Any]] {
+                let msgRequestId = (json["requestId"] as? NSNumber)?.intValue ?? 0
                 if let first = statuses.first {
+                    let incomingSid = (first["mediaSessionId"] as? NSNumber)?.intValue ?? 0
+                    // Fence off stale polls and IDLE(INTERRUPTED) teardown notices from the
+                    // previous video while a replacement LOAD is still in flight.
+                    if Date() < loadInFlightUntil,
+                       supersededMediaSessionId != 0,
+                       incomingSid == supersededMediaSessionId,
+                       msgRequestId != pendingLoadRequestId {
+                        return
+                    }
+                    loadConfirmWorkItem?.cancel()
+                    loadConfirmWorkItem = nil
                     loadInFlightUntil = .distantPast
+                    supersededMediaSessionId = 0
+                    pendingLoadRequestId = 0
+                    pendingLoadRetry = nil
                     if let sid = (first["mediaSessionId"] as? NSNumber)?.intValue {
                         currentMediaSessionId = sid
                         latestStatus.mediaSessionId = sid
@@ -803,6 +931,14 @@ final class CastClient {
                 let code = (json["detailedErrorCode"] as? NSNumber)?.intValue
                 let rawSnippet = String(utf8.prefix(200))
                 let fullReason = code != nil ? "\(type): \(reason) (code \(code!)) — \(rawSnippet)" : "\(type): \(reason) — \(rawSnippet)"
+                if type == "LOAD_FAILED" {
+                    self.loadConfirmWorkItem?.cancel()
+                    self.loadConfirmWorkItem = nil
+                    self.loadInFlightUntil = .distantPast
+                    self.supersededMediaSessionId = 0
+                    self.pendingLoadRequestId = 0
+                    self.pendingLoadRetry = nil
+                }
                 if type == "INVALID_REQUEST" && reason == "INVALID_MEDIA_SESSION_ID" {
                     self.currentMediaSessionId = 0
                     self.requestMediaStatus()
@@ -832,6 +968,37 @@ final class CastClient {
         DispatchQueue.main.async { [weak self] in
             self?.onLog?("[Cast] \(msg)")
         }
+    }
+
+    // MARK: - Test Support
+
+    func _testConfigureActiveSession(transportId: String, sessionId: String, mediaSessionId: Int) {
+        queue.sync {
+            self.appTransportId = transportId
+            self.appSessionId = sessionId
+            self.currentMediaSessionId = mediaSessionId
+            self.latestStatus.mediaSessionId = mediaSessionId
+            self.latestStatus.playerState = .playing
+        }
+    }
+
+    func _testReceiveMessage(namespace: String, sourceId: String, payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let utf8 = String(data: data, encoding: .utf8) else { return }
+        let msg = CastMessage(
+            sourceId: sourceId,
+            destinationId: senderId,
+            namespace: namespace,
+            payloadType: 0,
+            payloadUtf8: utf8
+        )
+        queue.sync {
+            self.handleMessage(msg, gen: self.connectionGeneration)
+        }
+    }
+
+    func _testFlushQueue() {
+        queue.sync {}
     }
 
     private static func extractIPv4(from endpoint: NWEndpoint?) -> String? {

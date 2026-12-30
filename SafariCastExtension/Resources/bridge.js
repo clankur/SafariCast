@@ -330,6 +330,14 @@
       return;
     }
 
+    if (detail.kind === "spa_nav" && isTopFrame && typeof detail.url === "string" && detail.url) {
+      browser.runtime.sendMessage({
+        type: "SPA_NAV",
+        url: detail.url
+      }).catch(() => {});
+      return;
+    }
+
     if (detail.kind === "frame_playback") {
       browser.runtime.sendMessage({
         type: "FRAME_PLAYBACK",
@@ -348,6 +356,7 @@
   let overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: null };
   let preparedOverlayDeepLink = "";
   let preparedOverlayKey = "";
+  let overlayBuildSeq = 0;
   let overlayHostEl = null;
   let overlayBtnEl = null;
   let overlayLabelEl = null;
@@ -416,6 +425,7 @@
   async function rebuildOverlayDeepLink() {
     const s = overlayState.topStream;
     if (!s) {
+      overlayBuildSeq += 1;
       preparedOverlayDeepLink = "";
       preparedOverlayKey = "";
       return;
@@ -438,6 +448,11 @@
       : "";
     const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subSig}|${embeddedSegments.length}|${chapterTrackUrl}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioSig}`;
     if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
+    // Invalidate previous video's cached deep link immediately before async compression
+    // so an immediate tap cannot launch the previous video, and discard out-of-order builds.
+    preparedOverlayDeepLink = "";
+    preparedOverlayKey = "";
+    const buildSeq = ++overlayBuildSeq;
     try {
       const payload = {
         url: s.url,
@@ -460,11 +475,14 @@
         pageMeta
       };
       const param = await encodeOverlayPayloadParam(payload);
+      if (buildSeq !== overlayBuildSeq) return;
       preparedOverlayDeepLink = `safaricast://cast?${param}`;
       preparedOverlayKey = key;
     } catch (_) {
-      preparedOverlayDeepLink = "";
-      preparedOverlayKey = "";
+      if (buildSeq === overlayBuildSeq) {
+        preparedOverlayDeepLink = "";
+        preparedOverlayKey = "";
+      }
     }
   }
 
@@ -677,6 +695,11 @@
   }
 
   if (isTopFrame) {
+    const notifySpaNav = () => {
+      browser.runtime.sendMessage({ type: "SPA_NAV", url: location.href }).catch(() => {});
+    };
+    window.addEventListener("hashchange", notifySpaNav, { passive: true });
+    window.addEventListener("popstate", notifySpaNav, { passive: true });
     window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
     window.addEventListener("resize", updateOverlayPosition, { passive: true });
     document.addEventListener("fullscreenchange", updateOverlayPosition);

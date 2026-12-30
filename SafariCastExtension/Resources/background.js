@@ -49,6 +49,7 @@ function getTabBucket(tabId) {
       pageTitle: "",
       artworkUrl: "",
       pageHost: "",
+      pageUrl: "",
       pageUrlNoHash: "",
       shieldBlocked: 0
     };
@@ -496,6 +497,25 @@ function scoreAndRankTab(bucket) {
     return !c.isAudioOnly && !urlAudio;
   });
 
+  // Track oldest & newest non-ad network stream per frame so same-frame next-episode loads beat stale streams
+  const frameFreshRange = new Map();
+  for (const c of enriched) {
+    if (childToMaster.has(c.url) || inferredAudioVideoUrls.has(c.url)) continue;
+    const clean = (c.url || "").split("?")[0].toLowerCase();
+    const urlAudio = /(?:^|[\/_-])audio(?:[\/_.-]|$)/.test(clean) && !/(video|1080|720|480)/.test(clean);
+    if (c.isAudioOnly || urlAudio || isLikelyAd(c, longestDuration)) continue;
+    const fKey = c.frameId != null ? `id:${c.frameId}` : `url:${c.frameUrl || ""}`;
+    const ts = c.freshLoadAt || c.observedAt || 0;
+    const prevRange = frameFreshRange.get(fKey);
+    if (!prevRange) {
+      frameFreshRange.set(fKey, { min: ts, max: ts, count: 1 });
+    } else {
+      prevRange.min = Math.min(prevRange.min, ts);
+      prevRange.max = Math.max(prevRange.max, ts);
+      prevRange.count += 1;
+    }
+  }
+
   for (const c of enriched) {
     // Collapse redundant HLS variant child playlists underneath their master
     if (childToMaster.has(c.url)) continue;
@@ -540,6 +560,16 @@ function scoreAndRankTab(bucket) {
     // over the decrypted MASTER playlist (whose child playlist URLs are still server-encrypted!)
     if (c.inlineManifest && c.isMedia) score += 65;
     else if (c.inlineManifest) score += 20;
+    // When a player loads a subsequent episode in the same frame without changing URL,
+    // prefer the most recently loaded non-ad stream over older cached candidates.
+    if (!adFlag && !c.isAudioOnly && !urlLooksAudio) {
+      const fKey = c.frameId != null ? `id:${c.frameId}` : `url:${c.frameUrl || ""}`;
+      const range = frameFreshRange.get(fKey);
+      const ts = c.freshLoadAt || c.observedAt || 0;
+      if (range && range.count > 1 && range.max > range.min && ts === range.max) {
+        score += 25;
+      }
+    }
     if (adFlag) score -= 85;
 
     let host = "";
@@ -707,11 +737,12 @@ function scoreAndRankTab(bucket) {
       audioTracks,
       needsAudioPlayHint,
       likelyAd: adFlag,
+      freshLoadAt: c.freshLoadAt || c.observedAt || 0,
       score
     });
   }
 
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => (b.score - a.score) || ((b.freshLoadAt || 0) - (a.freshLoadAt || 0)));
 
   // Deduplicate subtitles by base URL and classify language with strict precedence:
   // (1) explicit rawLang -> (2) explicit rawLabel -> (3) URL pathname only (never hostname/TLD/hashes!)
@@ -900,20 +931,47 @@ browser.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
-browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  let urlChanged = false;
-  if (changeInfo.url) {
-    const cleanNew = changeInfo.url.split("#")[0];
-    const existing = tabState.get(tabId);
-    if (!existing || (existing.pageUrlNoHash && existing.pageUrlNoHash !== cleanNew)) {
-      urlChanged = true;
+function shouldResetForUrlChange(prevFullUrl, nextFullUrl) {
+  if (!prevFullUrl || !nextFullUrl || prevFullUrl === nextFullUrl) return false;
+  const [prevBase, prevHash = ""] = prevFullUrl.split("#");
+  const [nextBase, nextHash = ""] = nextFullUrl.split("#");
+  if (prevBase !== nextBase) return true;
+  if (prevHash === nextHash) return false;
+  // Reset on hash-based episode/route changes (e.g. #ep=1 -> #ep=2, #/watch/2, #2),
+  // while ignoring benign anchor jumps like #comments from a hashless URL.
+  if (prevHash && nextHash) return true;
+  return /^(?:\/|!|.*(?:ep|episode|video|watch|part|chapter|season|\d))/i.test(nextHash);
+}
+
+function handleTabNavigation(tabId, newUrl) {
+  if (tabId == null || !newUrl) return false;
+  const cleanNew = newUrl.split("#")[0];
+  const existing = tabState.get(tabId);
+  let didReset = false;
+  if (!existing) {
+    didReset = true;
+    try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
+    browser.tabs.sendMessage(tabId, { type: "SPA_RESET" }).catch(() => {});
+  } else {
+    const prevFull = existing.pageUrl || existing.pageUrlNoHash || "";
+    if (prevFull && shouldResetForUrlChange(prevFull, newUrl)) {
+      didReset = true;
       tabState.delete(tabId);
       try { browser.action.setBadgeText({ tabId, text: "" }); } catch (_) {}
       browser.tabs.sendMessage(tabId, { type: "SPA_RESET" }).catch(() => {});
     }
-    const fresh = getTabBucket(tabId);
-    fresh.pageUrlNoHash = cleanNew;
-    try { fresh.pageHost = new URL(changeInfo.url).hostname.toLowerCase(); } catch (_) {}
+  }
+  const fresh = getTabBucket(tabId);
+  fresh.pageUrl = newUrl;
+  fresh.pageUrlNoHash = cleanNew;
+  try { fresh.pageHost = new URL(newUrl).hostname.toLowerCase(); } catch (_) {}
+  return didReset;
+}
+
+browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  let urlChanged = false;
+  if (changeInfo.url) {
+    urlChanged = handleTabNavigation(tabId, changeInfo.url);
   } else if (changeInfo.status === "loading" && tab && tab.url) {
     const cleanNew = tab.url.split("#")[0];
     const existing = tabState.get(tabId);
@@ -935,6 +993,7 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     try {
       const b = getTabBucket(tabId);
       b.pageHost = new URL(tab.url).hostname.toLowerCase();
+      if (!b.pageUrl) b.pageUrl = tab.url;
       if (!b.pageUrlNoHash) b.pageUrlNoHash = tab.url.split("#")[0];
     } catch (_) {}
   }
@@ -980,6 +1039,11 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     return getOverlayConfig().then((cfg) => buildOverlayPayload(tabId, cfg));
   }
 
+  if (msg.type === "SPA_NAV" && typeof msg.url === "string" && msg.url) {
+    handleTabNavigation(tabId, msg.url);
+    return;
+  }
+
   if (msg.type === "SHIELD_BLOCKED") {
     bucket.shieldBlocked += 1;
     return;
@@ -1012,10 +1076,18 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     if (c.isTopFrame && c.pageTitle) bucket.pageTitle = c.pageTitle;
     if (c.artworkUrl && (c.isTopFrame || !bucket.artworkUrl)) bucket.artworkUrl = c.artworkUrl;
     const prev = bucket.videos.get(c.url) || {};
+    const nowTs = typeof c.observedAt === "number" && c.observedAt > 0 ? c.observedAt : Date.now();
+    const isPassivePoll = (c.source === "dom_video" || c.source === "perf") && !c.isPlaying;
+    const prevFresh = prev.freshLoadAt || 0;
+    const freshLoadAt = !prevFresh
+      ? nowTs
+      : (isPassivePoll ? prevFresh : Math.max(prevFresh, nowTs));
     bucket.videos.set(c.url, {
       ...prev,
       ...c,
       frameId,
+      observedAt: Math.max(prev.observedAt || 0, nowTs),
+      freshLoadAt,
       duration: Math.max(prev.duration || 0, c.duration || 0),
       height: Math.max(prev.height || 0, c.height || 0),
       width: Math.max(prev.width || 0, c.width || 0),
