@@ -1,5 +1,6 @@
 #include "CastAudioDriver.h"
 
+#if __has_include(<CoreAudio/AudioServerPlugIn.h>)
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
@@ -1469,3 +1470,24 @@ OSStatus CastAudioDriverUnregister(void) {
     }
     return noErr;
 }
+#else
+OSStatus CastAudioDriverRegister(
+    const char *deviceUID,
+    const char *deviceName,
+    CastAudioDriverIOStateCallback ioStateCallback,
+    CastAudioDriverInterruptionCallback interruptionCallback,
+    CastAudioDriverLogCallback logCallback,
+    void *callbackContext
+) {
+    (void)deviceUID; (void)deviceName; (void)ioStateCallback;
+    (void)interruptionCallback; (void)logCallback; (void)callbackContext;
+    return -50;
+}
+
+OSStatus CastAudioDriverUnregister(void) { return noErr; }
+uint32_t CastAudioDriverReadFloatSamples(float *outBuffer, uint32_t maxFloatSamples) {
+    (void)outBuffer; (void)maxFloatSamples; return 0;
+}
+void CastAudioDriverResetRingBuffer(void) {}
+bool CastAudioDriverIsIORunning(void) { return false; }
+#endif
