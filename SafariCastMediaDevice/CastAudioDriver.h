@@ -1,7 +1,11 @@
 #ifndef CAST_AUDIO_DRIVER_H
 #define CAST_AUDIO_DRIVER_H
 
+#if __has_include(<CoreAudio/AudioServerPlugIn.h>)
 #include <CoreAudio/AudioServerPlugIn.h>
+#else
+#include <MacTypes.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 

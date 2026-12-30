@@ -313,7 +313,32 @@ final class BackgroundKeepAliveTests: XCTestCase {
         let bonjour = appBundle.object(forInfoDictionaryKey: "NSBonjourServices") as? [String] ?? []
         XCTAssertTrue(bonjour.contains("_googlecast._tcp"), "SafariCast must declare _googlecast._tcp in NSBonjourServices")
 
-        XCTAssertNil(appBundle.object(forInfoDictionaryKey: "MDESupportedProtocols"), "Host app must not declare MDESupportedProtocols while it causes AVAudioSession 561015905")
-        XCTAssertNil(appBundle.object(forInfoDictionaryKey: "MDESupportsUniversalURLPlayback"), "Host app must not declare MDESupportsUniversalURLPlayback while it causes AVAudioSession 561015905")
+        let mdeProtocols = appBundle.object(forInfoDictionaryKey: "MDESupportedProtocols") as? [String: String]
+        XCTAssertEqual(
+            mdeProtocols?["media-device-protocol.com.ankur.safaricast.cast"],
+            CastClient.defaultMediaReceiverAppId,
+            "Host app Info.plist must declare MDESupportedProtocols matching SafariCastMediaDevice without carrying the extension entitlement"
+        )
+    }
+
+    func testRealSystemAudioKeepAliveActivatesInForeground() {
+        let backend = SystemAudioKeepAliveBackend()
+        let keepAlive = BackgroundKeepAlive(backend: backend)
+        var logs: [String] = []
+        keepAlive.onLog = { logs.append($0) }
+
+        keepAlive.start(
+            title: "Live Device Audio Test",
+            subtitle: "SafariCast",
+            duration: 120,
+            currentTime: 0,
+            isPlaying: true
+        )
+        defer { keepAlive.stop() }
+
+        XCTAssertTrue(
+            keepAlive.isPlaying,
+            "Real AVAudioSession keep-alive must activate in foreground! summary=\(keepAlive.debugSummary) logs=\(logs)"
+        )
     }
 }

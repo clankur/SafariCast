@@ -163,22 +163,27 @@ SafariCast/
 │       ├── SharePlay/
 │       │   ├── WatchTogetherActivity.swift # GroupActivity + zlib-compressed GroupSessionJournal transfer
 │       │   └── SharePlayCoordinator.swift  # AVPlayer + AVPlaybackCoordinator + live episode sync
-│       ├── Shared/
-│       │   └── SystemAudioProtocol.swift   # Loopback TCP framing, Darwin IPC, ReplayKit PCM normalizer
+│       ├── Metadata/
+│       │   ├── SkipModels.swift            # Provider-agnostic skip segments & preferences
+│       │   ├── MediaTitleParser.swift      # Title/episode & WebVTT chapter parser
+│       │   ├── MetadataLookupService.swift # Zero-key AniList/Jikan/AniSkip & TVMaze/Cinemeta/IntroDB lookup
+│       │   └── SkipPlaybackEngine.swift    # Extrapolated clock, one-shot auto-skip latch & Undo
 │       ├── Audio/
-│       │   ├── BackgroundKeepAlive.swift   # Background keep-alive (video Lock Screen & .mixWithOthers audio cast)
-│       │   ├── SystemAudioEncoder.swift    # 48 kHz resampler, streaming WAV header, AudioToolbox AAC + MPEG-TS muxer
-│       │   └── SystemAudioCastServer.swift # Loopback ingest + LAN HTTP live WAV & live AAC HLS server
-│       ├── ViewModels/CastController.swift # State machine, auto-recovery, resume progress, live audio cast
+│       │   └── BackgroundKeepAlive.swift   # Background keep-alive + Lock Screen / Control Center Now Playing
+│       ├── ViewModels/CastController.swift # State machine, auto-recovery, resume progress
 │       └── Views/
 │           ├── RootView.swift              # Unified YouTube-style 16:9 Cast & SharePlay view, Settings
-│           ├── SystemAudioCastView.swift   # ReplayKit broadcast picker overlay, live waveform stage & controls
+│           ├── SkipChaptersSheet.swift     # OP/ED/Recap chapters & manual match override sheet
 │           └── WatchTogetherPlayerView.swift # Embedded AVPlayerViewController + SharePlay invite sheet
-├── SafariCastBroadcast/                # ReplayKit Broadcast Upload Extension (System-Wide Audio)
-│   ├── Info.plist                      # com.apple.broadcast-services-upload (SafariCast Audio)
-│   └── SampleHandler.swift             # Low-memory .audioApp capture & loopback streamer
+├── SafariCastMediaDevice/              # iOS 27 Control Center MediaDeviceExtension (Cast Speakers)
+│   ├── Info.plist                      # com.apple.media-device-extension + UTExportedTypeDeclarations
+│   ├── SafariCastMediaDeviceExtension.swift # MediaDeviceExtension + RealtimeSampleHandling
+│   ├── CastAudioDriver.{h,c}           # CoreAudio AudioServerPlugIn virtual speaker driver
+│   └── CastStreamingAudioSender.swift  # Outbound Cast Streaming (85CDB22F) Opus + AES-128-CTR RTP/RTCP
+├── SafariCastTests/                    # Swift XCTest regression suite (KeepAlive, Cast, Proxy, Skip)
 └── SafariCastExtension/                # Safari Web Extension
     ├── SafariWebExtensionHandler.swift # Native messaging: Bonjour TV discovery
+    ├── Tests/extension.test.mjs        # Node vm unit tests for detector_main.js & background.js
     └── Resources/
         ├── manifest.json               # MV3 manifest + DNR ad ruleset
         ├── rules/ubo_ads.json          # 110 curated ad/VAST/pop-under DNR rules

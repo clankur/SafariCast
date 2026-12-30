@@ -52,20 +52,58 @@ final class CastLifecycleRegressionTests: XCTestCase {
         XCTAssertNotEqual(classicBox["windowColor"] as? String, "#00000000", "Soft Box preset must paint a visible translucent windowColor")
     }
 
+    // MARK: - Video Overwrite & Receiver Recovery Regressions (PR #8)
+
+    private func establishActiveDefaultMediaSession(
+        on client: CastClient,
+        transportId: String,
+        sessionId: String,
+        mediaSessionId: Int
+    ) {
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "applications": [[
+                        "appId": CastClient.defaultMediaReceiverAppId,
+                        "transportId": transportId,
+                        "sessionId": sessionId
+                    ]]
+                ]
+            ]
+        )
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: transportId,
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": mediaSessionId,
+                    "playerState": "PLAYING",
+                    "currentTime": 420.0,
+                    "media": ["duration": 1440.0]
+                ]]
+            ]
+        )
+    }
+
     func testCastClientFencesStaleMediaStatusAndInterruptedFromSupersededSession() {
         let client = CastClient()
         var sentMessages: [(ns: String, dest: String, type: String)] = []
-        client.testSendHandler = { ns, dest, payload in
+        client.testSendInterceptor = { ns, dest, payload in
             sentMessages.append((ns, dest, (payload["type"] as? String) ?? ""))
         }
+
+        // Video 1 is actively playing on mediaSessionId 10
+        establishActiveDefaultMediaSession(on: client, transportId: "tid-1", sessionId: "sess-1", mediaSessionId: 10)
+        sentMessages.removeAll()
 
         var receivedStatuses: [CastMediaStatus] = []
         client.onMediaStatus = { status in
             receivedStatuses.append(status)
         }
-
-        // Video 1 is actively playing on mediaSessionId 10
-        client._testConfigureActiveSession(transportId: "tid-1", sessionId: "sess-1", mediaSessionId: 10)
 
         // Cast Video 2 over Video 1
         client.loadMedia(
@@ -74,11 +112,11 @@ final class CastLifecycleRegressionTests: XCTestCase {
             title: "Episode 2",
             subtitles: []
         )
-        client._testFlushQueue()
+        client.flushQueueForTesting()
         XCTAssertTrue(sentMessages.contains(where: { $0.dest == "tid-1" && $0.type == "LOAD" }))
 
         // In-flight poll & IDLE(INTERRUPTED) teardown from Video 1 (sid=10) must be fenced off
-        client._testReceiveMessage(
+        client.injectIncomingMessageForTesting(
             namespace: "urn:x-cast:com.google.cast.media",
             sourceId: "tid-1",
             payload: [
@@ -91,7 +129,7 @@ final class CastLifecycleRegressionTests: XCTestCase {
                 ]]
             ]
         )
-        client._testReceiveMessage(
+        client.injectIncomingMessageForTesting(
             namespace: "urn:x-cast:com.google.cast.media",
             sourceId: "tid-1",
             payload: [
@@ -112,7 +150,7 @@ final class CastLifecycleRegressionTests: XCTestCase {
         XCTAssertTrue(receivedStatuses.isEmpty, "Stale PLAYING/INTERRUPTED statuses from superseded mediaSessionId must be ignored")
 
         // New Video 2 status (mediaSessionId 11) must be delivered cleanly
-        client._testReceiveMessage(
+        client.injectIncomingMessageForTesting(
             namespace: "urn:x-cast:com.google.cast.media",
             sourceId: "tid-1",
             payload: [
@@ -137,13 +175,14 @@ final class CastLifecycleRegressionTests: XCTestCase {
     func testCastClientRelaunchesReceiverWhenTransportClosesDuringLoad() {
         let client = CastClient()
         var sentMessages: [(ns: String, dest: String, type: String, contentId: String?)] = []
-        client.testSendHandler = { ns, dest, payload in
+        client.testSendInterceptor = { ns, dest, payload in
             let media = payload["media"] as? [String: Any]
             sentMessages.append((ns, dest, (payload["type"] as? String) ?? "", media?["contentId"] as? String))
         }
 
         // Stale receiver transport from previous video
-        client._testConfigureActiveSession(transportId: "tid-stale", sessionId: "sess-old", mediaSessionId: 7)
+        establishActiveDefaultMediaSession(on: client, transportId: "tid-stale", sessionId: "sess-old", mediaSessionId: 7)
+        sentMessages.removeAll()
 
         client.loadMedia(
             contentURL: "https://cdn.example/new-video.m3u8",
@@ -151,11 +190,11 @@ final class CastLifecycleRegressionTests: XCTestCase {
             title: "New Video",
             subtitles: []
         )
-        client._testFlushQueue()
+        client.flushQueueForTesting()
         XCTAssertTrue(sentMessages.contains(where: { $0.dest == "tid-stale" && $0.type == "LOAD" }))
 
         // Receiver responds with CLOSE on nsConnection because the old app session ended
-        client._testReceiveMessage(
+        client.injectIncomingMessageForTesting(
             namespace: "urn:x-cast:com.google.cast.tp.connection",
             sourceId: "tid-stale",
             payload: ["type": "CLOSE"]
@@ -166,7 +205,7 @@ final class CastLifecycleRegressionTests: XCTestCase {
         )
 
         // Chromecast finishes relaunching CC1AD845 on a new transportId
-        client._testReceiveMessage(
+        client.injectIncomingMessageForTesting(
             namespace: "urn:x-cast:com.google.cast.receiver",
             sourceId: "receiver-0",
             payload: [
@@ -200,7 +239,7 @@ final class CastLifecycleRegressionTests: XCTestCase {
         )
 
         var loadedContentIDs: [String] = []
-        controller.client.testSendHandler = { _, _, payload in
+        controller.client.testSendInterceptor = { _, _, payload in
             if (payload["type"] as? String) == "LOAD",
                let media = payload["media"] as? [String: Any],
                let cid = media["contentId"] as? String {
@@ -211,7 +250,8 @@ final class CastLifecycleRegressionTests: XCTestCase {
         // Simulate Video 1 currently playing on tv-living-room while discovery.videoDevices is empty
         controller.selectedDevice = tv
         controller.isConnected = true
-        controller.client._testConfigureActiveSession(transportId: "tid-1", sessionId: "sess-1", mediaSessionId: 1)
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-1", sessionId: "sess-1", mediaSessionId: 1)
+        try? await Task.sleep(nanoseconds: 50_000_000)
         controller.mediaStatus = CastMediaStatus(
             mediaSessionId: 1,
             playerState: .playing,
@@ -240,7 +280,7 @@ final class CastLifecycleRegressionTests: XCTestCase {
         )
 
         controller.startCasting(payload: video2, startTime: 0, honorPayloadDevice: true)
-        controller.client._testFlushQueue()
+        controller.client.flushQueueForTesting()
 
         XCTAssertEqual(loadedContentIDs.count, 1, "Already-selected TV must cast Video 2 immediately without stranding on Bonjour discovery")
         XCTAssertEqual(loadedContentIDs.last, "https://cdn.example/episode-2.mp4")
@@ -250,12 +290,330 @@ final class CastLifecycleRegressionTests: XCTestCase {
         controller.client.onConnectionStateChange?(false, "Broken pipe")
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        controller.client._testConfigureActiveSession(transportId: "tid-2", sessionId: "sess-2", mediaSessionId: 1)
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-2", sessionId: "sess-2", mediaSessionId: 1)
         controller.client.onConnectionStateChange?(true, nil)
         try? await Task.sleep(nanoseconds: 50_000_000)
-        controller.client._testFlushQueue()
+        controller.client.flushQueueForTesting()
 
         XCTAssertEqual(loadedContentIDs.count, 2, "Reconnecting after a mid-LOAD socket drop must re-send Video 2 instead of reverting to Video 1")
         XCTAssertEqual(loadedContentIDs.last, "https://cdn.example/episode-2.mp4")
+    }
+
+    // MARK: - Cast Streaming Audio (85CDB22F) & MediaDeviceExtension Regressions (PR #3 / #5 / #6 / #7)
+
+    func testCastStreamingAudioReceiverStatusEmitsVolumeAndMuteSync() {
+        let client = CastClient()
+        var sentFrames: [(namespace: String, destination: String, payload: [String: Any])] = []
+        client.testSendInterceptor = { ns, dst, payload in
+            sentFrames.append((ns, dst, payload))
+        }
+
+        let readyExp = expectation(description: "onAppTransportReady fires for 85CDB22F")
+        let statusExp = expectation(description: "onMediaStatus emits hardware volume/mute sync for 85CDB22F")
+
+        var receivedReady: (String, String)?
+        client.onAppTransportReady = { appId, tid in
+            receivedReady = (appId, tid)
+            readyExp.fulfill()
+        }
+
+        var receivedStatus: CastMediaStatus?
+        client.onMediaStatus = { status in
+            receivedStatus = status
+            statusExp.fulfill()
+        }
+
+        client.launchCastStreamingAudio()
+        client.flushQueueForTesting()
+
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.receiver" &&
+                ($0.payload["type"] as? String) == "LAUNCH" &&
+                ($0.payload["appId"] as? String) == CastClient.castStreamingAudioAppId
+            },
+            "launchCastStreamingAudio must send LAUNCH for 85CDB22F"
+        )
+
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "volume": ["level": 0.42, "muted": true],
+                    "applications": [[
+                        "appId": CastClient.castStreamingAudioAppId,
+                        "transportId": "cast-audio-transport-1",
+                        "sessionId": "cast-audio-session-1"
+                    ]]
+                ]
+            ]
+        )
+
+        wait(for: [readyExp, statusExp], timeout: 2.0)
+
+        XCTAssertEqual(receivedReady?.0, CastClient.castStreamingAudioAppId)
+        XCTAssertEqual(receivedReady?.1, "cast-audio-transport-1")
+        XCTAssertEqual(receivedStatus?.volumeLevel ?? -1, 0.42, accuracy: 0.001)
+        XCTAssertEqual(receivedStatus?.isMuted, true)
+
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.tp.connection" &&
+                $0.destination == "cast-audio-transport-1" &&
+                ($0.payload["type"] as? String) == "CONNECT"
+            },
+            "CastClient must CONNECT to the 85CDB22F transport before WebRTC signaling"
+        )
+
+        // Verify outbound WebRTC OFFER uses the 85CDB22F transport and inbound ANSWER routes to onWebRTCMessage
+        let answerExp = expectation(description: "onWebRTCMessage delivers ANSWER")
+        var answerPort: Int?
+        client.onWebRTCMessage = { json in
+            if let answer = json["answer"] as? [String: Any] {
+                answerPort = (answer["udpPort"] as? NSNumber)?.intValue
+            }
+            answerExp.fulfill()
+        }
+
+        client.sendWebRTCJSON(["type": "OFFER", "seqNum": 1])
+        client.flushQueueForTesting()
+
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.webrtc" &&
+                $0.destination == "cast-audio-transport-1" &&
+                ($0.payload["type"] as? String) == "OFFER"
+            },
+            "sendWebRTCJSON must target the active 85CDB22F transport"
+        )
+
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.webrtc",
+            sourceId: "cast-audio-transport-1",
+            payload: ["type": "ANSWER", "result": "ok", "answer": ["udpPort": 10008]]
+        )
+        wait(for: [answerExp], timeout: 2.0)
+        XCTAssertEqual(answerPort, 10008)
+    }
+
+    func testLaunchCastStreamingAudioDoesNotReuseDefaultMediaReceiverTransport() {
+        let client = CastClient()
+        var sentFrames: [(namespace: String, destination: String, payload: [String: Any])] = []
+        client.testSendInterceptor = { ns, dst, payload in
+            sentFrames.append((ns, dst, payload))
+        }
+
+        var unexpectedReadyCount = 0
+        client.onAppTransportReady = { _, _ in
+            unexpectedReadyCount += 1
+        }
+
+        // Simulate an already-connected Default Media Receiver (CC1AD845) session on this CastClient
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "volume": ["level": 0.5, "muted": false],
+                    "applications": [[
+                        "appId": CastClient.defaultMediaReceiverAppId,
+                        "transportId": "stale-cc1ad845-transport",
+                        "sessionId": "stale-cc1ad845-session"
+                    ]]
+                ]
+            ]
+        )
+        sentFrames.removeAll()
+
+        // Switching to Cast Streaming Audio MUST NOT mistake the CC1AD845 transport for 85CDB22F
+        client.launchCastStreamingAudio()
+        client.flushQueueForTesting()
+
+        let drainExp = expectation(description: "Drain main queue")
+        DispatchQueue.main.async { drainExp.fulfill() }
+        wait(for: [drainExp], timeout: 1.0)
+
+        XCTAssertEqual(unexpectedReadyCount, 0, "Must not report 85CDB22F ready using a stale CC1AD845 transportId")
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.receiver" &&
+                ($0.payload["type"] as? String) == "LAUNCH" &&
+                ($0.payload["appId"] as? String) == CastClient.castStreamingAudioAppId
+            },
+            "Must send LAUNCH 85CDB22F instead of short-circuiting on CC1AD845's transportId"
+        )
+    }
+
+    func testLoadMediaDoesNotReuseCastStreamingAudioTransport() {
+        let client = CastClient()
+        var sentFrames: [(namespace: String, destination: String, payload: [String: Any])] = []
+        client.testSendInterceptor = { ns, dst, payload in
+            sentFrames.append((ns, dst, payload))
+        }
+
+        // First launch & connect Cast Streaming Audio (85CDB22F)
+        client.launchCastStreamingAudio()
+        client.flushQueueForTesting()
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "volume": ["level": 0.5, "muted": false],
+                    "applications": [[
+                        "appId": CastClient.castStreamingAudioAppId,
+                        "transportId": "audio-85cdb22f-transport",
+                        "sessionId": "audio-85cdb22f-session"
+                    ]]
+                ]
+            ]
+        )
+        sentFrames.removeAll()
+
+        // Calling loadMedia() MUST NOT send LOAD to 85CDB22F's transportId; it must LAUNCH CC1AD845 first
+        client.loadMedia(
+            contentURL: "https://example.com/stream.m3u8",
+            contentType: "application/x-mpegURL",
+            title: "Test Stream",
+            subtitle: nil,
+            artworkURL: nil,
+            subtitles: [],
+            subtitleStyle: nil,
+            startTime: 0,
+            streamType: "BUFFERED"
+        )
+        client.flushQueueForTesting()
+
+        XCTAssertFalse(
+            sentFrames.contains { $0.destination == "audio-85cdb22f-transport" && ($0.payload["type"] as? String) == "LOAD" },
+            "loadMedia must never send LOAD to a stale 85CDB22F Cast Streaming Audio transport"
+        )
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.receiver" &&
+                ($0.payload["type"] as? String) == "LAUNCH" &&
+                ($0.payload["appId"] as? String) == CastClient.defaultMediaReceiverAppId
+            },
+            "loadMedia must send LAUNCH CC1AD845 when switching away from 85CDB22F"
+        )
+
+        // Once CC1AD845 launches, pending LOAD executes on the new CC1AD845 transport
+        sentFrames.removeAll()
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "volume": ["level": 0.5, "muted": false],
+                    "applications": [[
+                        "appId": CastClient.defaultMediaReceiverAppId,
+                        "transportId": "video-cc1ad845-transport",
+                        "sessionId": "video-cc1ad845-session"
+                    ]]
+                ]
+            ]
+        )
+
+        XCTAssertTrue(
+            sentFrames.contains {
+                $0.namespace == "urn:x-cast:com.google.cast.media" &&
+                $0.destination == "video-cc1ad845-transport" &&
+                ($0.payload["type"] as? String) == "LOAD"
+            },
+            "Queued LOAD must execute on the newly launched CC1AD845 transport"
+        )
+    }
+
+    func testDefaultMediaReceiverReconnectStillSuppressesBogusIdleBeforeMediaStatus() {
+        let client = CastClient()
+        client.testSendInterceptor = { _, _, _ in }
+
+        var emittedStatuses: [CastMediaStatus] = []
+        client.onMediaStatus = { status in
+            emittedStatuses.append(status)
+        }
+
+        // Reconnect receives RECEIVER_STATUS with CC1AD845 running before first MEDIA_STATUS arrives (mediaSessionId == 0)
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "volume": ["level": 0.7, "muted": false],
+                    "applications": [[
+                        "appId": CastClient.defaultMediaReceiverAppId,
+                        "transportId": "video-transport-1",
+                        "sessionId": "video-session-1"
+                    ]]
+                ]
+            ]
+        )
+
+        let drainExp = expectation(description: "Drain main queue")
+        DispatchQueue.main.async { drainExp.fulfill() }
+        wait(for: [drainExp], timeout: 1.0)
+
+        XCTAssertTrue(
+            emittedStatuses.isEmpty,
+            "CC1AD845 reconnect must wait for MEDIA_STATUS rather than emitting a bogus IDLE transition"
+        )
+    }
+
+    func testMediaDeviceExtensionEntitlementIsolationAndProtocolMatch() throws {
+        // Locate repository root from this test source file path (runs on Simulator & macOS build hosts)
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let hostEntitlementsURL = repoRoot.appendingPathComponent("SafariCast/SafariCast.entitlements")
+        let extEntitlementsURL = repoRoot.appendingPathComponent("SafariCastMediaDevice/SafariCastMediaDevice.entitlements")
+        let extInfoPlistURL = repoRoot.appendingPathComponent("SafariCastMediaDevice/Info.plist")
+        let hostInfoPlistURL = repoRoot.appendingPathComponent("SafariCast/Info.plist")
+
+        guard FileManager.default.fileExists(atPath: hostEntitlementsURL.path) else {
+            throw XCTSkip("Repository source tree unavailable on device sandbox")
+        }
+
+        func loadPlist(_ url: URL) throws -> [String: Any] {
+            let data = try Data(contentsOf: url)
+            let obj = try PropertyListSerialization.propertyList(from: data, format: nil)
+            return try XCTUnwrap(obj as? [String: Any])
+        }
+
+        let hostEntitlements = try loadPlist(hostEntitlementsURL)
+        let extEntitlements = try loadPlist(extEntitlementsURL)
+        let extInfo = try loadPlist(extInfoPlistURL)
+        let hostInfo = try loadPlist(hostInfoPlistURL)
+
+        let expectedProtocol = "media-device-protocol.com.ankur.safaricast.cast"
+
+        // Regression guard for AVAudioSession 561015905:
+        // Host app MUST NOT carry com.apple.developer.media-device-extension or iOS 27 audiomxd rejects playback.
+        XCTAssertNil(
+            hostEntitlements["com.apple.developer.media-device-extension"],
+            "Host app SafariCast.entitlements MUST NOT include com.apple.developer.media-device-extension (causes AVAudioSession 561015905)"
+        )
+
+        // Extension MUST carry com.apple.developer.media-device-extension with matching protocol ID
+        let extProtocols = extEntitlements["com.apple.developer.media-device-extension"] as? [String] ?? []
+        XCTAssertEqual(extProtocols, [expectedProtocol])
+
+        // Extension Info.plist must declare matching EXExtensionPointIdentifier, Bonjour service, and UTTypeIdentifier
+        let exAttrs = extInfo["EXAppExtensionAttributes"] as? [String: Any]
+        XCTAssertEqual(exAttrs?["EXExtensionPointIdentifier"] as? String, "com.apple.media-device-extension")
+
+        let extBonjour = extInfo["NSBonjourServices"] as? [String] ?? []
+        XCTAssertTrue(extBonjour.contains("_googlecast._tcp"))
+
+        let exportedTypes = extInfo["UTExportedTypeDeclarations"] as? [[String: Any]] ?? []
+        let castType = exportedTypes.first { ($0["UTTypeIdentifier"] as? String) == expectedProtocol }
+        XCTAssertNotNil(castType, "SafariCastMediaDevice/Info.plist UTTypeIdentifier must match entitlement protocol ID")
+        let conformsTo = castType?["UTTypeConformsTo"] as? [String] ?? []
+        XCTAssertTrue(conformsTo.contains("public.media-sharing-protocol"))
+
+        // Host Info.plist declares MDESupportedProtocols for AVSystemRouting discovery
+        let hostMDEProtocols = hostInfo["MDESupportedProtocols"] as? [String: String]
+        XCTAssertEqual(hostMDEProtocols?[expectedProtocol], CastClient.defaultMediaReceiverAppId)
     }
 }

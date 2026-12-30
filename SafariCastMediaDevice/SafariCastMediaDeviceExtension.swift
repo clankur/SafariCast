@@ -109,8 +109,31 @@ final class SafariCastMediaDeviceController {
     private let logger = Logger(subsystem: "com.ankur.safaricast.mediadevice", category: "Extension")
     private var routingManager: MediaDeviceRoutingManager?
 
+    private static let traceFileQueue = DispatchQueue(label: "com.ankur.safaricast.mediadevice.tracelog")
+    private static let traceFileURL: URL? = {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("mediadevice_trace.log")
+    }()
+
     nonisolated func trace(_ message: String) {
         logger.notice("\(message, privacy: .public)")
+        guard let url = Self.traceFileURL else { return }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "\(ts) \(message)\n"
+        Self.traceFileQueue.async {
+            if let existing = try? Data(contentsOf: url), existing.count > 32_768 {
+                let tail = existing.suffix(16_384)
+                try? tail.write(to: url, options: .atomic)
+            }
+            if FileManager.default.fileExists(atPath: url.path),
+               let fh = try? FileHandle(forWritingTo: url) {
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: Data(line.utf8))
+                try? fh.close()
+            } else {
+                try? Data(line.utf8).write(to: url, options: .atomic)
+            }
+        }
     }
 
     // Discovery
@@ -133,7 +156,7 @@ final class SafariCastMediaDeviceController {
     private var pendingRealtimeLoad = false
     private var pendingSessionURL: URL?
 
-    private let castClient = CastClient()
+    private var castClient = CastClient()
     private let streamSender = CastStreamingAudioSender()
     private var activeOfferSession: CastStreamingAudioSender.OfferSession?
     private var hasLaunchedStreamingApp = false
@@ -399,6 +422,7 @@ final class SafariCastMediaDeviceController {
             trace("stopDeviceDiscovery")
         }
         browserGeneration &+= 1
+        resolvingServices.removeAll()
         browser?.cancel()
         browser = nil
     }
@@ -445,8 +469,12 @@ final class SafariCastMediaDeviceController {
         pendingRealtimeLoad = deviceFeatures.contains(.realtimeAudioStreaming) || deviceFeatures.isEmpty
         pendingSessionURL = nil
 
-        // Connect Cast TLS first; once ready we launch Cast Streaming Audio (`85CDB22F`).
-        castClient.connect(to: castDevice, stopPreviousApp: false)
+        // Use a fresh CastClient per activation so pre-queued main-queue callbacks from a
+        // previous speaker's CastClient can never fire into the new activation generation.
+        let client = CastClient()
+        castClient = client
+        bindCastClientCallbacks(on: client, for: gen)
+        client.connect(to: castDevice, stopPreviousApp: false)
 
         activationTimeoutTask?.cancel()
         activationTimeoutTask = Task { @MainActor [weak self] in
@@ -622,13 +650,18 @@ final class SafariCastMediaDeviceController {
         streamSender.onUDPStateChanged = { [weak self] ready, err in
             self?.trace("StreamSender UDP ready=\(ready) err=\(err ?? "nil")")
         }
-        castClient.onLog = { [weak self] msg in
+        bindCastClientCallbacks(on: castClient, for: activationGeneration)
+    }
+
+    private func bindCastClientCallbacks(on client: CastClient, for gen: UInt64) {
+        client.onLog = { [weak self] msg in
             self?.trace("CastClient: \(msg)")
         }
-        castClient.onConnectionStateChange = { [weak self] connected, errorMessage in
+        client.onConnectionStateChange = { [weak self] connected, errorMessage in
             self?.trace("CastClient onConnectionStateChange connected=\(connected) err=\(errorMessage ?? "nil")")
             Task { @MainActor in
                 guard let self,
+                      self.activationGeneration == gen,
                       let device = self.activeOutputDevice,
                       let session = self.activeSession else { return }
 
@@ -660,9 +693,10 @@ final class SafariCastMediaDeviceController {
             }
         }
 
-        castClient.onAppTransportReady = { [weak self] appId, transportId in
+        client.onAppTransportReady = { [weak self] appId, transportId in
             Task { @MainActor in
                 guard let self,
+                      self.activationGeneration == gen,
                       appId == CastClient.castStreamingAudioAppId,
                       self.activeOutputDevice != nil else { return }
                 let offerSession = CastStreamingAudioSender.makeOfferSession()
@@ -674,9 +708,10 @@ final class SafariCastMediaDeviceController {
             }
         }
 
-        castClient.onWebRTCMessage = { [weak self] json in
+        client.onWebRTCMessage = { [weak self] json in
             Task { @MainActor in
                 guard let self,
+                      self.activationGeneration == gen,
                       let offerSession = self.activeOfferSession else { return }
                 let type = (json["type"] as? String) ?? ""
                 let result = (json["result"] as? String) ?? ""
@@ -702,9 +737,11 @@ final class SafariCastMediaDeviceController {
             }
         }
 
-        castClient.onMediaStatus = { [weak self] status in
+        client.onMediaStatus = { [weak self] status in
             Task { @MainActor in
-                guard let self, let device = self.activeOutputDevice else { return }
+                guard let self,
+                      self.activationGeneration == gen,
+                      let device = self.activeOutputDevice else { return }
                 guard Date() >= self.volumeHoldUntil else { return }
 
                 let newVol = Float(max(0.0, min(1.0, status.volumeLevel)))
@@ -718,9 +755,10 @@ final class SafariCastMediaDeviceController {
             }
         }
 
-        castClient.onLoadError = { [weak self] reason in
+        client.onLoadError = { [weak self] reason in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self,
+                      self.activationGeneration == gen else { return }
                 self.trace("CastClient onLoadError: \(reason)")
                 if let session = self.activeSession {
                     self.teardownActivePlayback(disconnectCast: true)
@@ -788,11 +826,14 @@ final class SafariCastMediaDeviceController {
         unregisterAudioDriver()
 
         streamSender.stop()
+        let oldClient = castClient
+        oldClient.onConnectionStateChange = nil
+        oldClient.onAppTransportReady = nil
+        oldClient.onWebRTCMessage = nil
+        oldClient.onMediaStatus = nil
+        oldClient.onLoadError = nil
         if disconnectCast {
-            if hadActive {
-                castClient.stop()
-            }
-            castClient.disconnect()
+            oldClient.disconnect(stopActiveApp: hadActive)
         }
 
         activeSession = nil

@@ -128,7 +128,11 @@ final class CastStreamingAudioSender {
     private var packetCacheOrder: [UInt8] = []
 
     deinit {
-        stop()
+        paceTimer?.cancel()
+        paceTimer = nil
+        udpConnection?.stateUpdateHandler = nil
+        udpConnection?.cancel()
+        udpConnection = nil
     }
 
     /// Appends interleaved 48 kHz stereo `Float32` samples from CoreAudio.
