@@ -26,6 +26,7 @@ final class CastClient {
     private var receiveBuffer = Data()
     private var heartbeatTimer: DispatchSourceTimer?
     private var statusPollTimer: DispatchSourceTimer?
+    private let requestIdLock = NSLock()
     private var nextRequestId: Int = 1
 
     private var targetAppId: String = CastClient.defaultMediaReceiverAppId
@@ -47,6 +48,9 @@ final class CastClient {
 
     var onConnectionStateChange: ((Bool, String?) -> Void)?
     var onMediaStatus: ((CastMediaStatus) -> Void)?
+    /// Fires on every `RECEIVER_STATUS` containing a `volume` payload, even while media
+    /// playback status is fenced or `mediaSessionId == 0`, so TV & device volume stay synced.
+    var onReceiverVolume: ((CastVolumeStatus) -> Void)?
     var onLoadError: ((String) -> Void)?
     var onAppTransportReady: ((String, String) -> Void)?
     var onWebRTCMessage: (([String: Any]) -> Void)?
@@ -477,6 +481,20 @@ final class CastClient {
         }
     }
 
+    @discardableResult
+    func refreshReceiverStatus() -> Int {
+        let reqId = takeRequestId()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.sendJSON(
+                namespace: self.nsReceiver,
+                destination: "receiver-0",
+                payload: ["type": "GET_STATUS", "requestId": reqId]
+            )
+        }
+        return reqId
+    }
+
     func refreshMediaStatus() {
         queue.async { [weak self] in
             self?.requestMediaStatus()
@@ -524,23 +542,32 @@ final class CastClient {
         }
     }
 
-    func setVolume(_ level: Double) {
+    @discardableResult
+    func setVolume(_ level: Double, muted: Bool? = nil) -> Int {
+        let reqId = takeRequestId()
         queue.async { [weak self] in
             guard let self else { return }
-            let clamped = min(1.0, max(0.0, level))
+            let clamped = CastVolumeStatus.cleanFloat32Noise(level)
+            var volumePayload: [String: Any] = ["level": clamped]
+            if let muted {
+                volumePayload["muted"] = muted
+            }
             self.sendJSON(
                 namespace: self.nsReceiver,
                 destination: "receiver-0",
                 payload: [
                     "type": "SET_VOLUME",
-                    "volume": ["level": clamped],
-                    "requestId": self.takeRequestId()
+                    "volume": volumePayload,
+                    "requestId": reqId
                 ]
             )
         }
+        return reqId
     }
 
-    func setMuted(_ muted: Bool) {
+    @discardableResult
+    func setMuted(_ muted: Bool) -> Int {
+        let reqId = takeRequestId()
         queue.async { [weak self] in
             guard let self else { return }
             self.sendJSON(
@@ -549,10 +576,11 @@ final class CastClient {
                 payload: [
                     "type": "SET_VOLUME",
                     "volume": ["muted": muted],
-                    "requestId": self.takeRequestId()
+                    "requestId": reqId
                 ]
             )
         }
+        return reqId
     }
 
     func setActiveTracks(_ trackIds: [Int], style: [String: Any]? = nil) {
@@ -607,6 +635,8 @@ final class CastClient {
     // MARK: - Internal
 
     private func takeRequestId() -> Int {
+        requestIdLock.lock()
+        defer { requestIdLock.unlock() }
         let id = nextRequestId
         nextRequestId += 1
         return id
@@ -720,6 +750,9 @@ final class CastClient {
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionGeneration == gen else { return }
             self.requestMediaStatus()
+            // Also poll receiver-0 GET_STATUS so Google TVs that omit unsolicited RECEIVER_STATUS
+            // broadcasts (e.g. TV remote / CEC volume changes) still converge within 2 seconds.
+            self.requestReceiverStatus()
         }
         statusPollTimer = timer
         timer.resume()
@@ -821,9 +854,30 @@ final class CastClient {
 
         case nsReceiver:
             if type == "RECEIVER_STATUS", let status = json["status"] as? [String: Any] {
+                let msgRequestId = (json["requestId"] as? NSNumber)?.intValue ?? 0
+                var volumeSnapshot: CastVolumeStatus?
                 if let volume = status["volume"] as? [String: Any] {
-                    if let level = volume["level"] as? Double { latestStatus.volumeLevel = level }
-                    if let muted = volume["muted"] as? Bool { latestStatus.isMuted = muted }
+                    if let rawStep = (volume["stepInterval"] as? NSNumber)?.doubleValue {
+                        latestStatus.volumeStepInterval = CastVolumeStatus.normalizedStepInterval(rawStep)
+                    }
+                    if let level = (volume["level"] as? NSNumber)?.doubleValue {
+                        latestStatus.volumeLevel = CastVolumeStatus.cleanFloat32Noise(level)
+                    }
+                    if let muted = volume["muted"] as? Bool {
+                        latestStatus.isMuted = muted
+                    }
+                    if let controlTypeRaw = volume["controlType"] as? String {
+                        latestStatus.volumeControlType = CastVolumeControlType(rawValue: controlTypeRaw.lowercased()) ?? .unknown
+                    }
+                    latestStatus.hasReceivedVolume = true
+                    volumeSnapshot = CastVolumeStatus(
+                        level: latestStatus.volumeLevel,
+                        isMuted: latestStatus.isMuted,
+                        stepInterval: latestStatus.volumeStepInterval,
+                        controlType: latestStatus.volumeControlType,
+                        isKnown: true,
+                        requestId: msgRequestId
+                    )
                 }
                 if let apps = status["applications"] as? [[String: Any]],
                    let app = apps.first(where: { ($0["appId"] as? String) == self.targetAppId }),
@@ -911,10 +965,20 @@ final class CastClient {
                         latestStatus.playerState = .idle
                     }
                 }
-                // Only emit status from RECEIVER_STATUS when we have a real mediaSessionId,
-                // Cast Streaming Audio (85CDB22F) is active (for hardware volume sync), or
-                // the receiver app is genuinely no longer running.
-                if (appTransportId == nil && pendingLoad == nil) || currentMediaSessionId != 0 || targetAppId == Self.castStreamingAudioAppId {
+                if let volumeSnapshot {
+                    DispatchQueue.main.async {
+                        self.onReceiverVolume?(volumeSnapshot)
+                    }
+                }
+                // Only emit status from RECEIVER_STATUS when the receiver app is genuinely no longer
+                // running, Cast Streaming Audio (85CDB22F) is active (for hardware volume sync), or
+                // no dedicated onReceiverVolume consumer is attached. Avoid re-emitting stale
+                // MEDIA_STATUS timestamps every 2s during active CC1AD845 playback.
+                let shouldEmitMediaStatusFromReceiver =
+                    (appTransportId == nil && pendingLoad == nil)
+                    || targetAppId == Self.castStreamingAudioAppId
+                    || (currentMediaSessionId != 0 && onReceiverVolume == nil)
+                if shouldEmitMediaStatusFromReceiver {
                     let snapshot = latestStatus
                     DispatchQueue.main.async {
                         self.onMediaStatus?(snapshot)

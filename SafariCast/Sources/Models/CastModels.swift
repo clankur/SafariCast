@@ -412,6 +412,71 @@ enum CastPlayerState: String {
     }
 }
 
+enum CastVolumeControlType: String, Equatable {
+    case master = "master"
+    case attenuation = "attenuation"
+    case fixed = "fixed"
+    case unknown = "unknown"
+
+    var isAdjustable: Bool {
+        self != .fixed
+    }
+}
+
+struct CastVolumeStatus: Equatable {
+    var level: Double = 0.7
+    var isMuted: Bool = false
+    var stepInterval: Double = 0.05
+    var controlType: CastVolumeControlType = .unknown
+    /// True once at least one `RECEIVER_STATUS` volume block has arrived on the current connection.
+    var isKnown: Bool = false
+    /// CastV2 `requestId` of the `RECEIVER_STATUS` message (`0` for unsolicited broadcasts).
+    var requestId: Int = 0
+
+    /// Cleans IEEE-754 Float32-widened-to-Double noise emitted by Cast receivers
+    /// (e.g. `0.6000000238418579` -> `0.6`, `0.23999999463558197` -> `0.24`)
+    /// while preserving exact fractional levels like `0.5625` (9/16).
+    static func cleanFloat32Noise(_ raw: Double) -> Double {
+        let clamped = min(1.0, max(0.0, raw.isFinite ? raw : 0.0))
+        return (clamped * 10_000).rounded() / 10_000
+    }
+
+    /// Normalizes a receiver's reported `stepInterval` (e.g. `0.009999999776482582` -> `0.01`,
+    /// `0.03999999910593033` -> `0.04`, `0.05000000074505806` -> `0.05`).
+    static func normalizedStepInterval(_ raw: Double?) -> Double {
+        guard let raw, raw.isFinite, raw >= 0.005, raw <= 0.25 else {
+            return 0.05
+        }
+        let inv = 1.0 / raw
+        let nearestInt = inv.rounded()
+        if nearestInt >= 4 && nearestInt <= 200 && abs(inv - nearestInt) < 0.02 {
+            return 1.0 / nearestInt
+        }
+        return cleanFloat32Noise(raw)
+    }
+
+    /// Quantizes a desired volume level to the receiver's discrete step grid.
+    static func quantize(_ level: Double, stepInterval: Double) -> Double {
+        let clamped = min(1.0, max(0.0, level.isFinite ? level : 0.0))
+        let step = normalizedStepInterval(stepInterval)
+        let steps = (clamped / step).rounded()
+        let snapped = min(1.0, max(0.0, steps * step))
+        return cleanFloat32Noise(snapped)
+    }
+
+    /// Step increment used for in-app +/- buttons: ~5% aligned cleanly to the TV's step grid
+    /// so every button tap lands on a real TV volume step (e.g. 0.05 on 100-step BRAVIA,
+    /// 0.04 on 25-step Chromecast, 0.05 on 20-step Ultra, ~0.0667 on 15-step Android TV).
+    static func uiButtonStep(for stepInterval: Double) -> Double {
+        let step = normalizedStepInterval(stepInterval)
+        if step >= 0.04 {
+            return step
+        }
+        let multiple = max(1.0, (0.05 / step).rounded())
+        return cleanFloat32Noise(min(0.2, multiple * step))
+    }
+}
+
 struct CastMediaStatus {
     var mediaSessionId: Int = 0
     var playerState: CastPlayerState = .idle
@@ -419,6 +484,9 @@ struct CastMediaStatus {
     var duration: Double = 0
     var volumeLevel: Double = 0.7
     var isMuted: Bool = false
+    var volumeStepInterval: Double = 0.05
+    var volumeControlType: CastVolumeControlType = .unknown
+    var hasReceivedVolume: Bool = false
     var activeTrackIds: [Int] = []
     var audioTracks: [CastAudioTrack] = []
     var idleReason: String?
