@@ -279,6 +279,16 @@ struct RootView: View {
             }
             }
         }
+        .overlay(alignment: .top) {
+            if let hud = controller.volumeHUDState, !sharePlay.isLocalModeActive {
+                tvVolumeHUD(hud)
+                    .padding(.top, 10)
+                    .padding(.horizontal, 20)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: controller.volumeHUDState)
         .onChange(of: discovery.devices) { _, _ in
             controller.autoSelectPreferredDeviceIfNeeded()
         }
@@ -583,6 +593,51 @@ struct RootView: View {
         .accessibilityLabel("\(segment.kind.skipActionLabel) to \(SkipSegment.formatTimestamp(segment.endTime))")
     }
 
+    private func tvVolumeHUD(_ hud: TVVolumeHUDState) -> some View {
+        let iconName: String = {
+            if hud.isMuted || hud.level <= 0.005 { return "speaker.slash.fill" }
+            if hud.level < 0.34 { return "speaker.wave.1.fill" }
+            if hud.level < 0.67 { return "speaker.wave.2.fill" }
+            return "speaker.wave.3.fill"
+        }()
+
+        return HStack(spacing: 10) {
+            Image(systemName: iconName)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(hud.isMuted ? .orange : Color.accentColor)
+                .frame(width: 20)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(hud.deviceName)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(hud.isMuted ? "Muted" : "\(Int((hud.level * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(hud.isMuted ? .orange : .primary)
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.25))
+                        Capsule()
+                            .fill(hud.isMuted ? Color.orange.opacity(0.55) : Color.accentColor)
+                            .frame(width: geo.size.width * min(1, max(0, hud.level)))
+                    }
+                }
+                .frame(height: 4)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 280)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+    }
+
     private func flashGesture(_ label: String) {
         withAnimation(.easeOut(duration: 0.12)) {
             doubleTapFeedback = label
@@ -714,22 +769,33 @@ struct RootView: View {
 
             // Safe stepped TV Volume strip (shown only when casting to a TV)
             if !sharePlay.isLocalModeActive {
+                let isFixedVolume = controller.mediaStatus.volumeControlType == .fixed
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             Text("Volume")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text(controller.mediaStatus.isMuted ? "Muted" : "\(Int((controller.mediaStatus.volumeLevel * 100).rounded()))%")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                            if isFixedVolume {
+                                Text("Fixed • Use TV Remote")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            } else if !controller.mediaStatus.hasReceivedVolume {
+                                Text("--%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text(controller.mediaStatus.isMuted ? "Muted" : "\(Int((controller.mediaStatus.volumeLevel * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                            }
                         }
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule()
                                     .fill(Color.secondary.opacity(0.22))
                                 Capsule()
-                                    .fill(controller.mediaStatus.isMuted ? Color.orange.opacity(0.45) : Color.accentColor)
+                                    .fill(isFixedVolume ? Color.secondary.opacity(0.45) : (controller.mediaStatus.isMuted ? Color.orange.opacity(0.45) : Color.accentColor))
                                     .frame(width: geo.size.width * min(1, max(0, controller.mediaStatus.volumeLevel)))
                             }
                         }
@@ -737,36 +803,38 @@ struct RootView: View {
                     }
                     .allowsHitTesting(false)
 
-                    HStack(spacing: 8) {
-                        Button { controller.toggleMute() } label: {
-                            Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
-                                .frame(width: 40, height: 36)
-                                .background(
-                                    (controller.mediaStatus.isMuted ? Color.orange.opacity(0.18) : Color(.tertiarySystemGroupedBackground)),
-                                    in: RoundedRectangle(cornerRadius: 10)
-                                )
-                        }
-                        .accessibilityLabel(controller.mediaStatus.isMuted ? "Unmute" : "Mute")
+                    if !isFixedVolume {
+                        HStack(spacing: 8) {
+                            Button { controller.toggleMute() } label: {
+                                Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(controller.mediaStatus.isMuted ? .orange : .primary)
+                                    .frame(width: 40, height: 36)
+                                    .background(
+                                        (controller.mediaStatus.isMuted ? Color.orange.opacity(0.18) : Color(.tertiarySystemGroupedBackground)),
+                                        in: RoundedRectangle(cornerRadius: 10)
+                                    )
+                            }
+                            .accessibilityLabel(controller.mediaStatus.isMuted ? "Unmute" : "Mute")
 
-                        Button { controller.stepVolume(-0.05) } label: {
-                            Image(systemName: "minus")
-                                .font(.subheadline.weight(.bold))
-                                .frame(width: 40, height: 36)
-                                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                        .accessibilityLabel("Volume Down")
+                            Button { controller.stepVolumeDown() } label: {
+                                Image(systemName: "minus")
+                                    .font(.subheadline.weight(.bold))
+                                    .frame(width: 40, height: 36)
+                                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .accessibilityLabel("Volume Down")
 
-                        Button { controller.stepVolume(0.05) } label: {
-                            Image(systemName: "plus")
-                                .font(.subheadline.weight(.bold))
-                                .frame(width: 40, height: 36)
-                                .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                            Button { controller.stepVolumeUp() } label: {
+                                Image(systemName: "plus")
+                                    .font(.subheadline.weight(.bold))
+                                    .frame(width: 40, height: 36)
+                                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .accessibilityLabel("Volume Up")
                         }
-                        .accessibilityLabel("Volume Up")
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)

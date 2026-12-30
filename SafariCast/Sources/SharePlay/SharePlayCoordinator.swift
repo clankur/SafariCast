@@ -22,7 +22,7 @@ final class SharePlayCoordinator: ObservableObject {
     let player = AVPlayer()
 
     var onLog: ((String) -> Void)?
-    var onWillStartLocalPlayback: (() -> Void)?
+    var onWillStartLocalPlayback: (@MainActor () -> Void)?
     var onSaveProgress: ((CastPayload, Double, Double) -> Void)?
     var onPlaybackTick: ((Double, Double, Bool, Bool) -> Void)?
     var onRemotePayloadReceived: ((CastPayload, Bool) -> Void)?

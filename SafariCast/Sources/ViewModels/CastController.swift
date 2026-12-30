@@ -12,12 +12,26 @@ struct PendingCastConfirmation: Identifiable, Equatable {
     let payload: CastPayload
 }
 
+struct TVVolumeHUDState: Equatable {
+    let deviceName: String
+    let level: Double
+    let isMuted: Bool
+}
+
 @MainActor
 final class CastController: ObservableObject {
     @Published var selectedDevice: CastDevice?
     @Published var isConnected: Bool = false
-    @Published var currentPayload: CastPayload?
+    @Published var currentPayload: CastPayload? {
+        didSet {
+            if currentPayload == nil {
+                hasActiveTVCastSession = false
+                refreshVolumeSyncSessionState(restoreDeviceVolumeOnEnd: true)
+            }
+        }
+    }
     @Published var mediaStatus = CastMediaStatus()
+    @Published var volumeHUDState: TVVolumeHUDState?
     @Published var errorMessage: String?
     @Published var statusBanner: String?
     @Published var statusBannerIsSuccess: Bool = false
@@ -40,9 +54,11 @@ final class CastController: ObservableObject {
     let sharePlay: SharePlayCoordinator
     let skipEngine = SkipPlaybackEngine()
     let client = CastClient()
+    let volumeSync: HardwareVolumeSyncController
     private let proxy = LocalMediaProxy()
     private let keepAlive = BackgroundKeepAlive()
     private var activeCastProxySessionId: String?
+    private var volumeHUDDismissWorkItem: DispatchWorkItem?
 
     private let lastDeviceKey = "SafariCast.lastDeviceId"
     private let historyKey = "SafariCast.history"
@@ -80,8 +96,10 @@ final class CastController: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttemptCount: Int = 0
     private var explicitUserStop: Bool = false
+    private var hasActiveTVCastSession: Bool = false
 
-    init() {
+    init(volumeSync: HardwareVolumeSyncController? = nil) {
+        self.volumeSync = volumeSync ?? HardwareVolumeSyncController()
         self.sharePlay = SharePlayCoordinator(proxy: proxy)
         loadHistory()
         loadSavedProgress()
@@ -254,13 +272,8 @@ final class CastController: ObservableObject {
         }
 
         sharePlay.onWillStartLocalPlayback = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.keepAlive.stop()
-                if self.isConnected && self.mediaStatus.playerState == .playing {
-                    self.pause()
-                }
-            }
+            guard let self else { return }
+            self.endActiveTVCastForLocalPlayback()
         }
 
         sharePlay.onSaveProgress = { [weak self] payload, pos, dur in
@@ -277,10 +290,45 @@ final class CastController: ObservableObject {
             Task { @MainActor in self?.appendLog(msg) }
         }
 
+        volumeSync.onLog = { [weak self] msg in
+            self?.appendLog(msg)
+        }
+        volumeSync.isKeepAlivePlaying = { [weak self] in
+            self?.keepAlive.isPlaying ?? false
+        }
+        volumeSync.onSendSetVolume = { [weak self] level, muted in
+            self?.client.setVolume(level, muted: muted) ?? 0
+        }
+        volumeSync.onSendSetMuted = { [weak self] muted in
+            self?.client.setMuted(muted) ?? 0
+        }
+        volumeSync.onRequestReceiverStatus = { [weak self] in
+            self?.client.refreshReceiverStatus() ?? 0
+        }
+        volumeSync.onVolumeStateUpdated = { [weak self] level, isMuted, stepInterval, controlType, isKnown, showHUD in
+            guard let self else { return }
+            self.mediaStatus.volumeLevel = level
+            self.mediaStatus.isMuted = isMuted
+            self.mediaStatus.volumeStepInterval = stepInterval
+            self.mediaStatus.volumeControlType = controlType
+            self.mediaStatus.hasReceivedVolume = isKnown
+            if showHUD {
+                self.showVolumeHUD(level: level, isMuted: isMuted)
+            }
+        }
+
+        client.onReceiverVolume = { [weak self] volStatus in
+            Task { @MainActor in
+                guard let self, self.pendingRequestedDeviceId == nil else { return }
+                self.volumeSync.handleReceiverVolume(volStatus)
+            }
+        }
+
         client.onConnectionStateChange = { [weak self] connected, error in
             Task { @MainActor in
                 guard let self else { return }
                 self.isConnected = connected
+                self.refreshVolumeSyncSessionState()
                 self.appendLog("[Cast] \(connected ? "Connected" : "Disconnected")\(error.map { " (\($0))" } ?? "")")
                 if connected {
                     self.reconnectTask?.cancel()
@@ -372,6 +420,13 @@ final class CastController: ObservableObject {
                 }
                 let prevState = self.mediaStatus.playerState
                 let prevTime = self.mediaStatus.currentTime
+                // Always keep HardwareVolumeSyncController as the single source of truth for TV volume
+                // so in-flight MEDIA_STATUS polls never clobber optimistic or converged volume numbers.
+                merged.volumeLevel = self.volumeSync.effectiveVolumeLevel
+                merged.isMuted = self.volumeSync.effectiveIsMuted
+                merged.volumeStepInterval = self.volumeSync.stepInterval
+                merged.volumeControlType = self.volumeSync.controlType
+                merged.hasReceivedVolume = self.volumeSync.hasReceivedTVVolume
                 self.mediaStatus = merged
                 let audioIds = Set(merged.audioTracks.map { $0.id })
                 let reportedAudio = merged.activeTrackIds.first(where: { audioIds.contains($0) }) ?? merged.audioTracks.first?.id
@@ -461,7 +516,10 @@ final class CastController: ObservableObject {
                             self.clearSavedProgress(for: payload)
                         }
                         self.lastKnownPlaybackTime = 0
+                        self.hasActiveTVCastSession = false
                         self.keepAlive.stop()
+                        self.refreshVolumeSyncSessionState(restoreDeviceVolumeOnEnd: true)
+                        self.dismissVolumeHUD()
                     }
                 }
             }
@@ -600,6 +658,17 @@ final class CastController: ObservableObject {
 
     func cancelPendingDeviceConfirmation() {
         pendingDeviceConfirmation = nil
+        refreshVolumeSyncSessionState()
+    }
+
+    private func endActiveTVCastForLocalPlayback() {
+        hasActiveTVCastSession = false
+        keepAlive.stop()
+        refreshVolumeSyncSessionState(restoreDeviceVolumeOnEnd: true)
+        dismissVolumeHUD()
+        if isConnected && mediaStatus.playerState == .playing {
+            pause()
+        }
     }
 
     func watchLocally(payload: CastPayload, startTime: Double? = nil) {
@@ -645,7 +714,13 @@ final class CastController: ObservableObject {
         reconnectTask = nil
         let prevVol = mediaStatus.volumeLevel
         let prevMuted = mediaStatus.isMuted
-        mediaStatus = CastMediaStatus(volumeLevel: prevVol, isMuted: prevMuted)
+        mediaStatus = CastMediaStatus(
+            volumeLevel: prevVol,
+            isMuted: prevMuted,
+            volumeStepInterval: switchingDevice ? 0.05 : mediaStatus.volumeStepInterval,
+            volumeControlType: switchingDevice ? .unknown : mediaStatus.volumeControlType,
+            hasReceivedVolume: switchingDevice ? false : mediaStatus.hasReceivedVolume
+        )
         errorMessage = nil
         statusBannerIsSuccess = false
         statusBanner = "Connecting to \(device.name)..."
@@ -658,6 +733,7 @@ final class CastController: ObservableObject {
             pendingStopAfterReconnect = false
             hasRetriedWithProxy = false
         }
+        refreshVolumeSyncSessionState(resetTVVolume: switchingDevice)
         client.connect(to: device, stopPreviousApp: switchingDevice && stopPreviousApp)
     }
 
@@ -674,6 +750,7 @@ final class CastController: ObservableObject {
         hasRetriedWithProxy = false
         pendingStopAfterReconnect = false
         explicitUserStop = false
+        hasActiveTVCastSession = true
         lastKnownPlaybackTime = targetStart
         errorMessage = nil
         saveToHistory(payload)
@@ -683,6 +760,7 @@ final class CastController: ObservableObject {
             pendingAutoCastAfterConnect = false
             pendingStartTime = 0
             pendingAutoResumed = false
+            refreshVolumeSyncSessionState(resetTVVolume: false)
             castCurrentPayload(payload, startTime: targetStart, isAutoResume: false)
         } else {
             let switchingTV = (selectedDevice?.id != device.id)
@@ -697,6 +775,7 @@ final class CastController: ObservableObject {
             pendingAutoCastAfterConnect = true
             pendingStartTime = targetStart
             pendingAutoResumed = false
+            refreshVolumeSyncSessionState(resetTVVolume: switchingTV)
             keepAlive.start(
                 title: skipEngine.enrichedTitle(fallback: payload.displayTitle),
                 subtitle: device.name,
@@ -802,6 +881,7 @@ final class CastController: ObservableObject {
         seekHoldTarget = nil
         audioTrackHoldTarget = nil
         explicitUserStop = false
+        hasActiveTVCastSession = true
         lastKnownPlaybackTime = effectiveStart
         pendingStartTime = effectiveStart
         pendingAutoResumed = autoResumed
@@ -818,7 +898,10 @@ final class CastController: ObservableObject {
             currentTime: effectiveStart,
             duration: payload.duration ?? 0,
             volumeLevel: mediaStatus.volumeLevel,
-            isMuted: mediaStatus.isMuted
+            isMuted: mediaStatus.isMuted,
+            volumeStepInterval: mediaStatus.volumeStepInterval,
+            volumeControlType: mediaStatus.volumeControlType,
+            hasReceivedVolume: mediaStatus.hasReceivedVolume
         )
         activeSubtitleTrackId = nil
         activeAudioTrackId = nil
@@ -893,10 +976,12 @@ final class CastController: ObservableObject {
                 isPlaying: true,
                 artworkURL: skipEngine.enrichedArtworkURL(fallback: payload.artworkURL)
             )
+            refreshVolumeSyncSessionState(resetTVVolume: false)
             client.connect(to: device)
         } else {
             pendingStartTime = 0
             pendingAutoResumed = false
+            refreshVolumeSyncSessionState(resetTVVolume: false)
             castCurrentPayload(payload, startTime: effectiveStart, isAutoResume: autoResumed)
         }
     }
@@ -995,6 +1080,7 @@ final class CastController: ObservableObject {
             showRestartInBanner = false
         }
         mediaStatus.playerState = .loading
+        hasActiveTVCastSession = true
         hasUnconfirmedLoad = true
         inFlightLoadStartTime = startTime
         inFlightLoadIsAutoResume = isAutoResume
@@ -1018,6 +1104,7 @@ final class CastController: ObservableObject {
             isPlaying: true,
             artworkURL: castArtwork
         )
+        refreshVolumeSyncSessionState(resetTVVolume: false)
     }
 
     private func syncNowPlaying(timeOverride: Double? = nil, isPlayingOverride: Bool? = nil) {
@@ -1099,25 +1186,63 @@ final class CastController: ObservableObject {
         seek(to: base + delta)
     }
 
+    private var isActiveTVCastSession: Bool {
+        hasActiveTVCastSession
+            && !sharePlay.isLocalModeActive
+            && currentPayload != nil
+            && !explicitUserStop
+            && selectedDevice != nil
+            && pendingRequestedDeviceId == nil
+            && pendingDeviceConfirmation == nil
+    }
+
+    private func refreshVolumeSyncSessionState(resetTVVolume: Bool = false, restoreDeviceVolumeOnEnd: Bool = true) {
+        volumeSync.updateSessionState(
+            isCastingActive: isActiveTVCastSession,
+            isConnected: isConnected,
+            resetTVVolume: resetTVVolume,
+            restoreDeviceVolumeOnEnd: restoreDeviceVolumeOnEnd
+        )
+    }
+
+    private func showVolumeHUD(level: Double, isMuted: Bool) {
+        volumeHUDState = TVVolumeHUDState(
+            deviceName: selectedDevice?.name ?? "TV",
+            level: level,
+            isMuted: isMuted
+        )
+        volumeHUDDismissWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.volumeHUDState = nil
+        }
+        volumeHUDDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+    }
+
+    private func dismissVolumeHUD() {
+        volumeHUDDismissWorkItem?.cancel()
+        volumeHUDDismissWorkItem = nil
+        volumeHUDState = nil
+    }
+
     func setVolume(_ level: Double) {
-        let clamped = min(1.0, max(0.0, level))
-        mediaStatus.volumeLevel = clamped
-        client.setVolume(clamped)
+        volumeSync.setVolumeFromUI(level)
     }
 
     func stepVolume(_ delta: Double) {
-        let next = ((min(1.0, max(0.0, mediaStatus.volumeLevel + delta))) * 100).rounded() / 100
-        if delta > 0 && mediaStatus.isMuted {
-            mediaStatus.isMuted = false
-            client.setMuted(false)
-        }
-        setVolume(next)
+        volumeSync.stepVolumeFromUI(delta: delta)
+    }
+
+    func stepVolumeUp() {
+        volumeSync.stepVolumeDirectionFromUI(1)
+    }
+
+    func stepVolumeDown() {
+        volumeSync.stepVolumeDirectionFromUI(-1)
     }
 
     func toggleMute() {
-        let next = !mediaStatus.isMuted
-        mediaStatus.isMuted = next
-        client.setMuted(next)
+        volumeSync.toggleMuteFromUI()
     }
 
     private func preservedNonAudioSubTrackIds() -> [Int] {
@@ -1170,12 +1295,15 @@ final class CastController: ObservableObject {
         pendingSeekAfterReconnect = nil
         hasUnconfirmedLoad = false
         explicitUserStop = true
+        hasActiveTVCastSession = false
         reconnectTask?.cancel()
         reconnectTask = nil
         activeCastProxySessionId = nil
         skipEngine.resetSession()
         autoRecoveryCount = 2 // Prevent idle-error auto-recovery from restarting after an explicit stop
         keepAlive.stop()
+        refreshVolumeSyncSessionState(resetTVVolume: false, restoreDeviceVolumeOnEnd: true)
+        dismissVolumeHUD()
         mediaStatus.playerState = .idle
         statusBannerIsSuccess = false
         showRestartInBanner = false
@@ -1197,6 +1325,7 @@ final class CastController: ObservableObject {
             }
         }
         reconnectIfNeeded()
+        volumeSync.handleAppDidBecomeActive()
     }
 
     func handleAppWillResignActive() {
