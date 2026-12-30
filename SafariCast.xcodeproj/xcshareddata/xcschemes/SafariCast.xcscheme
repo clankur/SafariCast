@@ -50,6 +50,17 @@
                ReferencedContainer = "container:SafariCast.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "4A614BDC4812397B5828AC17"
+               BuildableName = "SafariCastUITests.xctest"
+               BlueprintName = "SafariCastUITests"
+               ReferencedContainer = "container:SafariCast.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>

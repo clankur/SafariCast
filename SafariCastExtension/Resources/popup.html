@@ -15,14 +15,6 @@
       </button>
     </header>
 
-    <section class="tv-bar">
-      <span id="tvDot" class="tv-dot scanning"></span>
-      <select id="tvSelect" class="tv-select" aria-label="Select Chromecast or Google TV">
-        <option value="">Searching for TVs…</option>
-      </select>
-      <button id="tvScanBtn" class="tv-refresh" title="Rescan TVs on Wi-Fi">↻</button>
-    </section>
-
     <main id="content">
       <div id="emptyState" class="empty-card hidden">
         <div class="empty-title">No videos detected yet</div>
@@ -40,7 +32,7 @@
         <div id="heroDomain" class="domain"></div>
 
         <div class="cta-row">
-          <button id="heroCastBtn" class="btn-primary">Cast to TV</button>
+          <button id="heroCastBtn" class="btn-primary">Cast</button>
           <button id="heroCopyBtn" class="btn-secondary">Copy</button>
         </div>
       </section>
@@ -53,6 +45,31 @@
         <div id="otherList" class="drawer-list hidden"></div>
       </section>
     </main>
+
+    <section id="confirmView" class="confirm-view hidden" aria-label="Confirm Cast Device">
+      <div class="confirm-header">
+        <button id="confirmBackBtn" class="icon-btn" type="button" aria-label="Back to videos">← Back</button>
+        <div class="confirm-heading">Cast to Device</div>
+        <button id="confirmScanBtn" class="tv-refresh" type="button" title="Rescan TVs on Wi-Fi" aria-label="Rescan TVs on Wi-Fi">↻</button>
+      </div>
+
+      <div class="confirm-stream">
+        <div id="confirmStreamTitle" class="confirm-stream-title">Web Video</div>
+        <div id="confirmStreamMeta" class="meta-row"></div>
+      </div>
+
+      <div class="confirm-status-row">
+        <span id="confirmDot" class="tv-dot scanning"></span>
+        <span id="confirmStatusText" class="confirm-status-text">Scanning Wi-Fi for TVs…</span>
+      </div>
+
+      <div id="confirmDeviceList" class="device-list" role="radiogroup" aria-label="Available Cast Devices"></div>
+
+      <div class="cta-row confirm-actions">
+        <button id="confirmCancelBtn" class="btn-secondary" type="button">Cancel</button>
+        <button id="confirmCastBtn" class="btn-primary" type="button" disabled>Select a Device</button>
+      </div>
+    </section>
 
     <footer id="toast" class="toast hidden"></footer>
   </div>

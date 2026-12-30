@@ -342,17 +342,50 @@
   });
 
   // -------------------------------------------------------
-  // On-Video Floating 1-Tap Cast Button (Top Frame Only)
+  // On-Video Floating Cast Button + Device Confirmation Modal (Top Frame Only)
   // -------------------------------------------------------
+  const LOCAL_DEVICE_ID = "__local__";
+  const LOCAL_DEVICE_NAME = "SharePlay (This Device)";
+  const PICK_IN_APP_ID = "__pick_in_app__";
+  const PICK_IN_APP_NAME = "Choose TV in SafariCast";
+
   let overlayDismissedForPage = false;
   let overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: null };
-  let preparedOverlayDeepLink = "";
-  let preparedOverlayKey = "";
-  let overlayBuildSeq = 0;
   let overlayHostEl = null;
   let overlayBtnEl = null;
   let overlayLabelEl = null;
   let overlayDimTimer = null;
+
+  // Confirmation modal state
+  let modalBackdropEl = null;
+  let modalTitleEl = null;
+  let modalMetaEl = null;
+  let modalStatusDotEl = null;
+  let modalStatusTextEl = null;
+  let modalDeviceListEl = null;
+  let modalConfirmBtnEl = null;
+  let modalOpen = false;
+  let modalSnapshot = null;
+  let modalDevices = [];
+  let modalLastDeviceId = "";
+  let modalScanning = false;
+  let modalDiscoveryError = "";
+  let modalDevicesFromCache = false;
+  let modalScanSeq = 0;
+  let modalFreshScanResolved = false;
+  let modalChosenDevice = null;
+  let preparedModalDeepLink = "";
+  let preparedModalKey = "";
+  let modalBuildSeq = 0;
+
+  function formatOverlayDuration(sec) {
+    if (!sec || !Number.isFinite(sec) || sec <= 0) return "";
+    const total = Math.round(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = String(total % 60).padStart(2, "0");
+    return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+  }
 
   function bytesToBase64URL(bytes) {
     let bin = "";
@@ -414,18 +447,12 @@
     }
   }
 
-  async function rebuildOverlayDeepLink() {
+  function snapshotOverlayStream() {
     const s = overlayState.topStream;
-    if (!s) {
-      overlayBuildSeq += 1;
-      preparedOverlayDeepLink = "";
-      preparedOverlayKey = "";
-      return;
-    }
+    if (!s) return null;
     const title = getBestPageTitle() || s.title || "Web Video";
     const artwork = getBestArtworkURL() || s.artworkUrl || "";
-    const dev = overlayState.device;
-    const subs = Array.isArray(overlayState.subtitles) ? overlayState.subtitles.slice(0, 12) : [];
+    const subtitles = Array.isArray(overlayState.subtitles) ? overlayState.subtitles.slice(0, 12) : [];
     const embeddedSegments = Array.isArray(overlayState.embeddedSegments) ? overlayState.embeddedSegments.slice(0, 16) : [];
     const chapterTrackUrl = overlayState.chapterTrackUrl || "";
     const domMeta = getBestPageMeta();
@@ -433,47 +460,76 @@
     if (embeddedSegments.length) pageMeta.embeddedSegments = embeddedSegments;
     if (chapterTrackUrl) pageMeta.chapterTrackURL = chapterTrackUrl;
     if (!Object.keys(pageMeta).length) pageMeta = null;
+    return {
+      stream: s,
+      title,
+      artwork,
+      subtitles,
+      embeddedSegments,
+      chapterTrackUrl,
+      pageMeta
+    };
+  }
 
-    const subSig = subs.map((x) => `${x.url}|${x.language || ""}|${x.label || ""}`).join(",");
+  function modalDeepLinkKey(snap, device) {
+    if (!snap || !snap.stream) return "";
+    const s = snap.stream;
+    const devId = device ? device.id : "";
+    const subSig = snap.subtitles.map((x) => `${x.url}|${x.language || ""}|${x.label || ""}`).join(",");
     const audioSig = Array.isArray(s.audioTracks)
       ? s.audioTracks.map((t) => `${t ? t.url : ""}:${t ? t.label : ""}:${(t && t.inlineManifest) ? t.inlineManifest.length : 0}`).join(",")
       : "";
-    const key = `${s.url}|${title}|${artwork}|${dev ? dev.id : ""}|${subSig}|${embeddedSegments.length}|${chapterTrackUrl}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioSig}`;
-    if (key === preparedOverlayKey && preparedOverlayDeepLink) return;
-    // Invalidate previous video's cached deep link immediately before async compression
-    // so an immediate tap cannot launch the previous video, and discard out-of-order builds.
-    preparedOverlayDeepLink = "";
-    preparedOverlayKey = "";
-    const buildSeq = ++overlayBuildSeq;
+    return `${s.url}|${snap.title}|${snap.artwork}|${devId}|${subSig}|${snap.embeddedSegments.length}|${snap.chapterTrackUrl}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioSig}`;
+  }
+
+  async function buildModalDeepLink(snap, device) {
+    const s = snap.stream;
+    const isPickInApp = !device || device.id === PICK_IN_APP_ID;
+    const payload = {
+      url: s.url,
+      title: snap.title,
+      artworkURL: snap.artwork || null,
+      contentType: s.contentType,
+      referer: s.referer,
+      userAgent: s.userAgent,
+      cookies: s.cookies,
+      subtitles: snap.subtitles,
+      audioTracks: Array.isArray(s.audioTracks) && s.audioTracks.length ? s.audioTracks.slice(0, 6) : null,
+      duration: s.duration || null,
+      resolution: s.resolution || null,
+      deviceId: isPickInApp ? null : device.id,
+      deviceName: isPickInApp ? null : device.name,
+      inlineManifest: s.inlineManifest || null,
+      inlineAudioManifest: s.inlineAudioManifest || null,
+      audioBaseURL: s.audioBaseUrl || null,
+      audioPlaylistURL: s.audioPlaylistUrl || null,
+      pageMeta: snap.pageMeta
+    };
+    const param = await encodeOverlayPayloadParam(payload);
+    return `safaricast://cast?${param}`;
+  }
+
+  async function prebuildModalDeepLink(snap, device) {
+    if (!snap || !device) {
+      modalBuildSeq += 1;
+      preparedModalDeepLink = "";
+      preparedModalKey = "";
+      return;
+    }
+    const key = modalDeepLinkKey(snap, device);
+    if (key === preparedModalKey && preparedModalDeepLink) return;
+    preparedModalDeepLink = "";
+    preparedModalKey = "";
+    const buildSeq = ++modalBuildSeq;
     try {
-      const payload = {
-        url: s.url,
-        title,
-        artworkURL: artwork || null,
-        contentType: s.contentType,
-        referer: s.referer,
-        userAgent: s.userAgent,
-        cookies: s.cookies,
-        subtitles: subs,
-        audioTracks: Array.isArray(s.audioTracks) && s.audioTracks.length ? s.audioTracks.slice(0, 6) : null,
-        duration: s.duration || null,
-        resolution: s.resolution || null,
-        deviceId: dev ? dev.id : null,
-        deviceName: dev ? dev.name : null,
-        inlineManifest: s.inlineManifest || null,
-        inlineAudioManifest: s.inlineAudioManifest || null,
-        audioBaseURL: s.audioBaseUrl || null,
-        audioPlaylistURL: s.audioPlaylistUrl || null,
-        pageMeta
-      };
-      const param = await encodeOverlayPayloadParam(payload);
-      if (buildSeq !== overlayBuildSeq) return;
-      preparedOverlayDeepLink = `safaricast://cast?${param}`;
-      preparedOverlayKey = key;
+      const built = await buildModalDeepLink(snap, device);
+      if (buildSeq !== modalBuildSeq) return;
+      preparedModalDeepLink = built;
+      preparedModalKey = key;
     } catch (_) {
-      if (buildSeq === overlayBuildSeq) {
-        preparedOverlayDeepLink = "";
-        preparedOverlayKey = "";
+      if (buildSeq === modalBuildSeq) {
+        preparedModalDeepLink = "";
+        preparedModalKey = "";
       }
     }
   }
@@ -533,8 +589,252 @@
     overlayBtnEl.classList.remove("dimmed");
     clearTimeout(overlayDimTimer);
     overlayDimTimer = setTimeout(() => {
-      if (overlayBtnEl) overlayBtnEl.classList.add("dimmed");
+      if (overlayBtnEl && !modalOpen) overlayBtnEl.classList.add("dimmed");
     }, 4500);
+  }
+
+  function updateModalConfirmButton() {
+    if (!modalConfirmBtnEl) return;
+    if (!modalChosenDevice) {
+      modalConfirmBtnEl.disabled = true;
+      modalConfirmBtnEl.classList.remove("local-mode");
+      modalConfirmBtnEl.textContent = "Select a Device";
+      return;
+    }
+    modalConfirmBtnEl.disabled = false;
+    const isLocal = modalChosenDevice.id === LOCAL_DEVICE_ID;
+    modalConfirmBtnEl.classList.toggle("local-mode", isLocal);
+    if (isLocal) {
+      modalConfirmBtnEl.textContent = "Watch with SharePlay";
+    } else if (modalChosenDevice.id === PICK_IN_APP_ID) {
+      modalConfirmBtnEl.textContent = "Open SafariCast";
+    } else {
+      modalConfirmBtnEl.textContent = `Cast to ${modalChosenDevice.name}`;
+    }
+  }
+
+  function renderModalDeviceList() {
+    if (!modalDeviceListEl || !modalStatusDotEl || !modalStatusTextEl) return;
+
+    modalStatusDotEl.className = modalScanning ? "sc-dot scanning" : "sc-dot ready";
+    if (modalScanning) {
+      modalStatusTextEl.textContent = modalDevices.length
+        ? "Refreshing TVs on Wi-Fi…"
+        : "Scanning Wi-Fi for TVs…";
+    } else if (modalDiscoveryError) {
+      modalStatusTextEl.textContent = modalDevices.length
+        ? "Local Network unavailable — showing saved TVs or choose in SafariCast"
+        : "Open SafariCast once to allow Local Network";
+    } else if (modalDevices.length > 0 && modalDevicesFromCache) {
+      modalStatusTextEl.textContent = "Showing saved TVs — tap ↻ to rescan or choose in SafariCast";
+    } else if (modalDevices.length > 0) {
+      modalStatusTextEl.textContent = "Choose a device, then confirm to open SafariCast";
+    } else {
+      modalStatusTextEl.textContent = "No TVs found on Wi-Fi yet";
+    }
+
+    const targets = [
+      ...modalDevices.map((d) => ({
+        id: d.id,
+        name: d.name,
+        sub: d.model || "Chromecast / Google TV",
+        isLocal: false
+      })),
+      {
+        id: LOCAL_DEVICE_ID,
+        name: LOCAL_DEVICE_NAME,
+        sub: "Watch on this device or with FaceTime",
+        isLocal: true
+      },
+      {
+        id: PICK_IN_APP_ID,
+        name: PICK_IN_APP_NAME,
+        sub: "Open SafariCast and pick a TV there",
+        isLocal: false
+      }
+    ];
+
+    if (modalChosenDevice && !targets.some((t) => t.id === modalChosenDevice.id)) {
+      modalChosenDevice = null;
+      preparedModalDeepLink = "";
+      preparedModalKey = "";
+    }
+
+    modalDeviceListEl.innerHTML = "";
+    for (const target of targets) {
+      const isSelected = Boolean(modalChosenDevice && modalChosenDevice.id === target.id);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `sc-dev-opt${isSelected ? " selected" : ""}${target.isLocal ? " local-option" : ""}`;
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+
+      const radio = document.createElement("span");
+      radio.className = "sc-dev-radio";
+      radio.textContent = isSelected ? "✓" : "";
+
+      const meta = document.createElement("span");
+      meta.className = "sc-dev-meta";
+
+      const nameRow = document.createElement("span");
+      nameRow.className = "sc-dev-name-row";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "sc-dev-name";
+      nameEl.textContent = target.name;
+      nameRow.appendChild(nameEl);
+
+      if (modalLastDeviceId && target.id === modalLastDeviceId) {
+        const badge = document.createElement("span");
+        badge.className = "sc-last-badge";
+        badge.textContent = "Last used";
+        nameRow.appendChild(badge);
+      }
+
+      const subEl = document.createElement("span");
+      subEl.className = "sc-dev-sub";
+      subEl.textContent = target.sub;
+
+      meta.appendChild(nameRow);
+      meta.appendChild(subEl);
+      btn.appendChild(radio);
+      btn.appendChild(meta);
+
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        modalChosenDevice = { id: target.id, name: target.name };
+        renderModalDeviceList();
+        if (modalSnapshot) {
+          prebuildModalDeepLink(modalSnapshot, modalChosenDevice);
+        }
+      });
+
+      modalDeviceListEl.appendChild(btn);
+    }
+
+    updateModalConfirmButton();
+  }
+
+  function renderModalStreamHeader(snap) {
+    if (modalTitleEl) modalTitleEl.textContent = snap.title || "Web Video";
+    if (modalMetaEl) {
+      modalMetaEl.innerHTML = "";
+      const s = snap.stream;
+      const pills = [];
+      if (s.format) pills.push(s.format);
+      if (s.resolution) pills.push(s.resolution);
+      const dur = formatOverlayDuration(s.duration);
+      if (dur) pills.push(dur);
+      if (snap.subtitles.length > 0) pills.push(`CC (${snap.subtitles.length})`);
+      for (const label of pills) {
+        const span = document.createElement("span");
+        span.className = "sc-pill";
+        span.textContent = label;
+        modalMetaEl.appendChild(span);
+      }
+    }
+  }
+
+  function refreshModalDevices() {
+    const seq = ++modalScanSeq;
+    modalScanning = true;
+    modalDiscoveryError = "";
+    renderModalDeviceList();
+    browser.runtime.sendMessage({ type: "DISCOVER_DEVICES" }).then((resp) => {
+      if (seq !== modalScanSeq) return;
+      modalFreshScanResolved = true;
+      if (resp && Array.isArray(resp.devices)) {
+        modalDevices = resp.devices;
+      }
+      if (resp && resp.lastDevice && resp.lastDevice.id) {
+        modalLastDeviceId = resp.lastDevice.id;
+      }
+      modalDevicesFromCache = Boolean(resp && resp.fromCache);
+      modalDiscoveryError = (resp && resp.error) ? String(resp.error) : "";
+      modalScanning = false;
+      if (modalOpen) renderModalDeviceList();
+    }).catch(() => {
+      if (seq !== modalScanSeq) return;
+      modalScanning = false;
+      if (modalOpen) renderModalDeviceList();
+    });
+  }
+
+  function closeConfirmModal() {
+    modalOpen = false;
+    modalSnapshot = null;
+    modalChosenDevice = null;
+    modalScanSeq += 1;
+    modalScanning = false;
+    modalBuildSeq += 1;
+    preparedModalDeepLink = "";
+    preparedModalKey = "";
+    if (modalBackdropEl) modalBackdropEl.classList.remove("open");
+  }
+
+  function openConfirmModal() {
+    const snap = snapshotOverlayStream();
+    if (!snap) return;
+    ensureOverlayMounted();
+    if (!modalBackdropEl) return;
+
+    modalOpen = true;
+    modalSnapshot = snap;
+    modalChosenDevice = null;
+    modalFreshScanResolved = false;
+    modalBuildSeq += 1;
+    preparedModalDeepLink = "";
+    preparedModalKey = "";
+
+    renderModalStreamHeader(snap);
+
+    modalBackdropEl.classList.add("open");
+    renderModalDeviceList();
+
+    const openScanBaseline = modalScanSeq;
+    browser.runtime.sendMessage({ type: "GET_CAST_DEVICES" }).then((cached) => {
+      if (!modalOpen || modalFreshScanResolved || modalScanSeq !== openScanBaseline + 1) return;
+      if (cached && Array.isArray(cached.devices) && cached.devices.length > 0) {
+        modalDevices = cached.devices;
+        modalDevicesFromCache = true;
+      }
+      if (cached && cached.lastDevice && cached.lastDevice.id) {
+        modalLastDeviceId = cached.lastDevice.id;
+      }
+      renderModalDeviceList();
+    }).catch(() => {});
+
+    refreshModalDevices();
+  }
+
+  function handleModalConfirm(ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!modalSnapshot || !modalChosenDevice) return;
+    const snap = modalSnapshot;
+    const dev = modalChosenDevice;
+    const key = modalDeepLinkKey(snap, dev);
+    const readyLink = (key === preparedModalKey && preparedModalDeepLink) ? preparedModalDeepLink : "";
+
+    if (dev.id !== PICK_IN_APP_ID) {
+      modalLastDeviceId = dev.id;
+      browser.runtime.sendMessage({
+        type: "SAVE_LAST_DEVICE",
+        device: { id: dev.id, name: dev.name }
+      }).catch(() => {});
+    }
+
+    closeConfirmModal();
+
+    if (readyLink) {
+      // Synchronous call preserves iOS Safari user activation for safaricast://
+      triggerDeepLinkSync(readyLink);
+    } else {
+      buildModalDeepLink(snap, dev).then((link) => {
+        if (link) triggerDeepLinkSync(link);
+      }).catch(() => {});
+    }
   }
 
   function ensureOverlayMounted() {
@@ -546,6 +846,7 @@
 
     const style = document.createElement("style");
     style.textContent = `
+      * { box-sizing: border-box; }
       .sc-wrap {
         position: fixed;
         display: none;
@@ -599,6 +900,287 @@
         -webkit-tap-highlight-color: transparent;
       }
       .sc-close:active { background: rgba(255, 255, 255, 0.14); color: #fff; }
+
+      .sc-backdrop {
+        position: fixed;
+        inset: 0;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: rgba(0, 0, 0, 0.56);
+        -webkit-backdrop-filter: blur(5px);
+        backdrop-filter: blur(5px);
+        pointer-events: auto;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+        color: #F3F4F6;
+        z-index: 2147483647;
+      }
+      .sc-backdrop.open { display: flex; }
+      .sc-modal {
+        width: min(360px, calc(100vw - 32px));
+        max-height: min(80vh, 520px);
+        background: #171922;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 18px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        color: #F3F4F6;
+      }
+      .sc-m-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .sc-m-title {
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .sc-m-head-btns {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .sc-m-icon-btn {
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.06);
+        color: #E5E7EB;
+        border-radius: 8px;
+        font-size: 14px;
+        font-weight: 700;
+        width: 30px;
+        height: 28px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+      }
+      .sc-m-stream {
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(255, 255, 255, 0.04);
+        border-radius: 12px;
+        padding: 9px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .sc-m-stream-title {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.3;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .sc-m-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+      .sc-pill {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 6px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        color: #D1D5DB;
+      }
+      .sc-status-row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 0 2px;
+      }
+      .sc-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #9CA3AF;
+        flex-shrink: 0;
+      }
+      .sc-dot.ready { background: #22C55E; }
+      .sc-dot.scanning { background: #3B82F6; }
+      .sc-status-text {
+        font-size: 11px;
+        font-weight: 600;
+        color: #9CA3AF;
+      }
+      .sc-dev-list {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        max-height: 230px;
+        padding-right: 1px;
+      }
+      .sc-dev-opt {
+        width: 100%;
+        text-align: left;
+        border: 1.5px solid rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.05);
+        color: #F3F4F6;
+        border-radius: 12px;
+        padding: 10px 11px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        cursor: pointer;
+        font-family: inherit;
+        transition: border-color 0.14s ease, background 0.14s ease;
+      }
+      .sc-dev-opt.selected {
+        border-color: #3B82F6;
+        background: rgba(59, 130, 246, 0.16);
+      }
+      .sc-dev-opt.selected.local-option {
+        border-color: #22C55E;
+        background: rgba(34, 197, 94, 0.14);
+      }
+      .sc-dev-radio {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        border: 1.5px solid #9CA3AF;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        font-size: 11px;
+        font-weight: 800;
+        color: #FFFFFF;
+      }
+      .sc-dev-opt.selected .sc-dev-radio {
+        border-color: #3B82F6;
+        background: #3B82F6;
+      }
+      .sc-dev-opt.selected.local-option .sc-dev-radio {
+        border-color: #22C55E;
+        background: #22C55E;
+      }
+      .sc-dev-meta {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .sc-dev-name-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .sc-dev-name {
+        font-size: 13px;
+        font-weight: 700;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .sc-last-badge {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.12);
+        color: #D1D5DB;
+        flex-shrink: 0;
+      }
+      .sc-dev-sub {
+        font-size: 11px;
+        color: #9CA3AF;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .sc-m-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 2px;
+      }
+      .sc-btn-cancel {
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.06);
+        color: #F3F4F6;
+        font-size: 13px;
+        font-weight: 600;
+        padding: 10px 14px;
+        cursor: pointer;
+        font-family: inherit;
+      }
+      .sc-btn-confirm {
+        flex: 1;
+        border: none;
+        border-radius: 10px;
+        background: #3B82F6;
+        color: #FFFFFF;
+        font-size: 13px;
+        font-weight: 700;
+        padding: 10px 12px;
+        cursor: pointer;
+        font-family: inherit;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .sc-btn-confirm.local-mode { background: #16A34A; }
+      .sc-btn-confirm:disabled { opacity: 0.42; cursor: not-allowed; }
+
+      @media (prefers-color-scheme: light) {
+        .sc-modal {
+          background: #FFFFFF;
+          border-color: rgba(0, 0, 0, 0.12);
+          color: #111318;
+        }
+        .sc-m-icon-btn {
+          border-color: rgba(0, 0, 0, 0.12);
+          background: #F4F5F8;
+          color: #111318;
+        }
+        .sc-m-stream {
+          border-color: rgba(0, 0, 0, 0.1);
+          background: #F4F5F8;
+        }
+        .sc-pill {
+          background: #FFFFFF;
+          border-color: rgba(0, 0, 0, 0.12);
+          color: #374151;
+        }
+        .sc-status-text, .sc-dev-sub { color: #5C6370; }
+        .sc-dev-opt {
+          border-color: rgba(0, 0, 0, 0.12);
+          background: #F4F5F8;
+          color: #111318;
+        }
+        .sc-dev-opt.selected {
+          border-color: #2563EB;
+          background: rgba(37, 99, 235, 0.08);
+        }
+        .sc-dev-opt.selected.local-option {
+          border-color: #16A34A;
+          background: rgba(22, 163, 74, 0.08);
+        }
+        .sc-last-badge {
+          background: rgba(0, 0, 0, 0.08);
+          color: #5C6370;
+        }
+        .sc-btn-cancel {
+          border-color: rgba(0, 0, 0, 0.14);
+          background: #F4F5F8;
+          color: #111318;
+        }
+        .sc-btn-confirm { background: #2563EB; }
+      }
     `;
 
     const wrap = document.createElement("div");
@@ -607,7 +1189,7 @@
     const castBtn = document.createElement("button");
     castBtn.className = "sc-cast-btn";
     castBtn.type = "button";
-    castBtn.setAttribute("aria-label", "Cast video to TV with SafariCast");
+    castBtn.setAttribute("aria-label", "Choose a device to cast this video with SafariCast");
     castBtn.innerHTML = `<svg class="sc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11zm20-7H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z"/></svg><span class="sc-lbl">Cast</span>`;
 
     const closeBtn = document.createElement("button");
@@ -620,37 +1202,152 @@
       ev.preventDefault();
       ev.stopPropagation();
       bumpOverlayOpacity();
-      if (preparedOverlayDeepLink) {
-        triggerDeepLinkSync(preparedOverlayDeepLink);
-      } else {
-        // Fallback if user tapped before async compression finished
-        rebuildOverlayDeepLink().then(() => {
-          if (preparedOverlayDeepLink) triggerDeepLinkSync(preparedOverlayDeepLink);
-        });
-      }
+      openConfirmModal();
     });
 
     closeBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       overlayDismissedForPage = true;
+      closeConfirmModal();
       wrap.classList.remove("visible");
     });
 
     wrap.appendChild(castBtn);
     wrap.appendChild(closeBtn);
+
+    // Confirmation modal elements
+    const backdrop = document.createElement("div");
+    backdrop.className = "sc-backdrop";
+    for (const evtName of ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend"]) {
+      backdrop.addEventListener(evtName, (ev) => ev.stopPropagation());
+    }
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeConfirmModal();
+      }
+    });
+
+    const modal = document.createElement("div");
+    modal.className = "sc-modal";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", "Choose a device to cast to");
+    modal.addEventListener("click", (ev) => ev.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "sc-m-head";
+    const heading = document.createElement("div");
+    heading.className = "sc-m-title";
+    heading.textContent = "Cast to Device";
+
+    const headBtns = document.createElement("div");
+    headBtns.className = "sc-m-head-btns";
+    const scanBtn = document.createElement("button");
+    scanBtn.className = "sc-m-icon-btn";
+    scanBtn.type = "button";
+    scanBtn.title = "Rescan TVs on Wi-Fi";
+    scanBtn.setAttribute("aria-label", "Rescan TVs on Wi-Fi");
+    scanBtn.textContent = "↻";
+    scanBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      refreshModalDevices();
+    });
+
+    const modalCloseBtn = document.createElement("button");
+    modalCloseBtn.className = "sc-m-icon-btn";
+    modalCloseBtn.type = "button";
+    modalCloseBtn.setAttribute("aria-label", "Close cast prompt");
+    modalCloseBtn.textContent = "×";
+    modalCloseBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeConfirmModal();
+    });
+
+    headBtns.appendChild(scanBtn);
+    headBtns.appendChild(modalCloseBtn);
+    head.appendChild(heading);
+    head.appendChild(headBtns);
+
+    const streamBox = document.createElement("div");
+    streamBox.className = "sc-m-stream";
+    const streamTitle = document.createElement("div");
+    streamTitle.className = "sc-m-stream-title";
+    streamTitle.textContent = "Web Video";
+    const streamMeta = document.createElement("div");
+    streamMeta.className = "sc-m-pills";
+    streamBox.appendChild(streamTitle);
+    streamBox.appendChild(streamMeta);
+
+    const statusRow = document.createElement("div");
+    statusRow.className = "sc-status-row";
+    const statusDot = document.createElement("span");
+    statusDot.className = "sc-dot scanning";
+    const statusText = document.createElement("span");
+    statusText.className = "sc-status-text";
+    statusText.textContent = "Scanning Wi-Fi for TVs…";
+    statusRow.appendChild(statusDot);
+    statusRow.appendChild(statusText);
+
+    const devList = document.createElement("div");
+    devList.className = "sc-dev-list";
+    devList.setAttribute("role", "radiogroup");
+    devList.setAttribute("aria-label", "Available Cast Devices");
+
+    const actions = document.createElement("div");
+    actions.className = "sc-m-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.className = "sc-btn-cancel";
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeConfirmModal();
+    });
+
+    const confirmBtn = document.createElement("button");
+    confirmBtn.className = "sc-btn-confirm";
+    confirmBtn.type = "button";
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "Select a Device";
+    confirmBtn.addEventListener("click", handleModalConfirm);
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(confirmBtn);
+
+    modal.appendChild(head);
+    modal.appendChild(streamBox);
+    modal.appendChild(statusRow);
+    modal.appendChild(devList);
+    modal.appendChild(actions);
+    backdrop.appendChild(modal);
+
     shadow.appendChild(style);
     shadow.appendChild(wrap);
+    shadow.appendChild(backdrop);
     document.documentElement.appendChild(hostEl);
 
     overlayHostEl = hostEl;
     overlayBtnEl = wrap;
     overlayLabelEl = castBtn.querySelector(".sc-lbl");
+    modalBackdropEl = backdrop;
+    modalTitleEl = streamTitle;
+    modalMetaEl = streamMeta;
+    modalStatusDotEl = statusDot;
+    modalStatusTextEl = statusText;
+    modalDeviceListEl = devList;
+    modalConfirmBtnEl = confirmBtn;
   }
 
   function updateOverlayPosition() {
     if (!isTopFrame) return;
     const inFullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    if (inFullscreen && modalOpen) closeConfirmModal();
     if (document.hidden || inFullscreen || overlayDismissedForPage || !overlayState.topStream) {
       if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
       return;
@@ -663,15 +1360,8 @@
     ensureOverlayMounted();
     if (!overlayBtnEl) return;
 
-    const isLocalMode = overlayState.device && overlayState.device.id === "__local__";
-    const devName = overlayState.device && overlayState.device.name ? overlayState.device.name : "";
-    const shortDev = devName.length > 14 ? `${devName.slice(0, 13)}…` : devName;
     if (overlayLabelEl) {
-      if (isLocalMode) {
-        overlayLabelEl.textContent = "SharePlay";
-      } else {
-        overlayLabelEl.textContent = (rect.width >= 380 && shortDev) ? `Cast · ${shortDev}` : "Cast";
-      }
+      overlayLabelEl.textContent = "Cast";
     }
 
     const wasVisible = overlayBtnEl.classList.contains("visible");
@@ -690,6 +1380,11 @@
     window.addEventListener("hashchange", () => {
       browser.runtime.sendMessage({ type: "SPA_NAV", url: location.href }).catch(() => {});
     }, { passive: true });
+    window.addEventListener("keydown", (ev) => {
+      if (modalOpen && ev.key === "Escape") {
+        closeConfirmModal();
+      }
+    });
     window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
     window.addEventListener("resize", updateOverlayPosition, { passive: true });
     document.addEventListener("fullscreenchange", updateOverlayPosition);
@@ -708,7 +1403,6 @@
           chapterTrackUrl: st.chapterTrackUrl || "",
           device: st.device || null
         };
-        rebuildOverlayDeepLink();
         updateOverlayPosition();
       }
     }).catch(() => {});
@@ -727,9 +1421,7 @@
       if (isTopFrame) {
         overlayDismissedForPage = false;
         overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: overlayState.device };
-        overlayBuildSeq += 1;
-        preparedOverlayDeepLink = "";
-        preparedOverlayKey = "";
+        closeConfirmModal();
         updateOverlayPosition();
       }
     } else if (msg.type === "OVERLAY_STATE" && isTopFrame) {
@@ -740,7 +1432,20 @@
         chapterTrackUrl: msg.chapterTrackUrl || "",
         device: msg.device || null
       };
-      rebuildOverlayDeepLink();
+      if (modalOpen) {
+        if (!overlayState.topStream) {
+          closeConfirmModal();
+        } else if (modalSnapshot && modalSnapshot.stream.url === overlayState.topStream.url) {
+          const updatedSnap = snapshotOverlayStream();
+          if (updatedSnap) {
+            modalSnapshot = updatedSnap;
+            renderModalStreamHeader(updatedSnap);
+            if (modalChosenDevice) {
+              prebuildModalDeepLink(modalSnapshot, modalChosenDevice);
+            }
+          }
+        }
+      }
       updateOverlayPosition();
     } else if (msg.type === "GET_PAGE_META" && isTopFrame) {
       return Promise.resolve({

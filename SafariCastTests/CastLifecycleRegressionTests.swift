@@ -445,6 +445,503 @@ final class CastLifecycleRegressionTests: XCTestCase {
         controller.client.disconnect()
     }
 
+    // MARK: - Browser Device Confirmation Safeguard Regressions
+
+    private func encodeDeepLinkURL(for payload: CastPayload) throws -> URL {
+        let data = try JSONEncoder().encode(payload)
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return try XCTUnwrap(URL(string: "safaricast://cast?p=\(b64)"))
+    }
+
+    @MainActor
+    func testHandleIncomingURLWithoutDeviceIdPromptsConfirmationInsteadOfAutoCasting() throws {
+        let controller = CastController()
+        let bedroomTV = CastDevice(
+            id: "tv-bedroom",
+            name: "Bedroom TV",
+            model: "Chromecast",
+            endpoint: .hostPort(host: "192.168.1.51", port: 8009),
+            supportsVideo: true
+        )
+        let livingRoomTV = CastDevice(
+            id: "tv-living",
+            name: "Living Room TV",
+            model: "Google TV",
+            endpoint: .hostPort(host: "192.168.1.50", port: 8009),
+            supportsVideo: true
+        )
+
+        var loadedContentIDs: [String] = []
+        controller.client.testSendInterceptor = { _, _, payload in
+            if (payload["type"] as? String) == "LOAD",
+               let media = payload["media"] as? [String: Any],
+               let cid = media["contentId"] as? String {
+                loadedContentIDs.append(cid)
+            }
+        }
+
+        // Simulate an already-connected previous TV (Bedroom TV)
+        controller.selectedDevice = bedroomTV
+        controller.isConnected = true
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-bed", sessionId: "sess-bed", mediaSessionId: 1)
+
+        // Incoming deep link WITHOUT a confirmed deviceId must NOT auto-cast to Bedroom TV
+        let unconfirmed = CastPayload(
+            url: "https://cdn.example/unconfirmed-ep.mp4",
+            title: "Unconfirmed Episode",
+            artworkURL: nil,
+            contentType: "video/mp4",
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: 1440,
+            resolution: "1080p",
+            deviceId: nil,
+            deviceName: nil,
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        let deepURL = try encodeDeepLinkURL(for: unconfirmed)
+        controller.handleIncomingURL(deepURL)
+        controller.client.flushQueueForTesting()
+
+        XCTAssertTrue(loadedContentIDs.isEmpty, "Incoming URL without deviceId must NEVER auto-cast to a previously selected TV")
+        XCTAssertEqual(controller.pendingDeviceConfirmation?.payload.url, "https://cdn.example/unconfirmed-ep.mp4")
+
+        // Cancelling confirmation leaves TV untouched
+        controller.cancelPendingDeviceConfirmation()
+        XCTAssertNil(controller.pendingDeviceConfirmation)
+        XCTAssertTrue(loadedContentIDs.isEmpty)
+
+        // Receiving again and confirming Living Room TV switches selection to Living Room TV
+        controller.handleIncomingURL(deepURL)
+        XCTAssertNotNil(controller.pendingDeviceConfirmation)
+        controller.confirmPendingDeviceCast(device: livingRoomTV)
+        XCTAssertNil(controller.pendingDeviceConfirmation)
+        XCTAssertEqual(controller.selectedDevice?.id, livingRoomTV.id, "Confirming Living Room TV must target Living Room TV")
+        controller.client.disconnect()
+    }
+
+    @MainActor
+    func testHandleIncomingURLWithConfirmedDeviceIdCastsDirectlyWithoutSecondPrompt() throws {
+        let controller = CastController()
+        let livingRoomTV = CastDevice(
+            id: "tv-living",
+            name: "Living Room TV",
+            model: "Google TV",
+            endpoint: .hostPort(host: "192.168.1.50", port: 8009),
+            supportsVideo: true
+        )
+
+        var loadedContentIDs: [String] = []
+        controller.client.testSendInterceptor = { _, _, payload in
+            if (payload["type"] as? String) == "LOAD",
+               let media = payload["media"] as? [String: Any],
+               let cid = media["contentId"] as? String {
+                loadedContentIDs.append(cid)
+            }
+        }
+
+        controller.selectedDevice = livingRoomTV
+        controller.isConnected = true
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-living", sessionId: "sess-living", mediaSessionId: 1)
+
+        let confirmed = CastPayload(
+            url: "https://cdn.example/confirmed-ep.mp4",
+            title: "Confirmed Episode",
+            artworkURL: nil,
+            contentType: "video/mp4",
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: 1440,
+            resolution: "1080p",
+            deviceId: "tv-living",
+            deviceName: "Living Room TV",
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        let deepURL = try encodeDeepLinkURL(for: confirmed)
+        controller.handleIncomingURL(deepURL)
+        controller.client.flushQueueForTesting()
+
+        XCTAssertNil(controller.pendingDeviceConfirmation, "Device already confirmed in browser must not show a redundant in-app sheet")
+        XCTAssertEqual(loadedContentIDs, ["https://cdn.example/confirmed-ep.mp4"])
+        controller.client.disconnect()
+    }
+
+    @MainActor
+    func testColdLaunchConfirmedDeviceDoesNotHijackOtherTVDiscoveredFirst() throws {
+        let controller = CastController()
+        let bedroomTV = CastDevice(
+            id: "tv-bedroom",
+            name: "Bedroom TV",
+            model: "Chromecast",
+            endpoint: .hostPort(host: "192.168.1.51", port: 8009),
+            supportsVideo: true
+        )
+        let livingRoomTV = CastDevice(
+            id: "tv-living",
+            name: "Living Room TV",
+            model: "Google TV",
+            endpoint: .hostPort(host: "192.168.1.50", port: 8009),
+            supportsVideo: true
+        )
+
+        var loadedContentIDs: [String] = []
+        controller.client.testSendInterceptor = { _, _, payload in
+            if (payload["type"] as? String) == "LOAD",
+               let media = payload["media"] as? [String: Any],
+               let cid = media["contentId"] as? String {
+                loadedContentIDs.append(cid)
+            }
+        }
+
+        // Cold launch: no device selected yet, Bonjour list empty
+        controller.selectedDevice = nil
+        controller.discovery.setDevicesForTesting([])
+
+        let confirmed = CastPayload(
+            url: "https://cdn.example/living-room-ep.mp4",
+            title: "Living Room Episode",
+            artworkURL: nil,
+            contentType: "video/mp4",
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: 1440,
+            resolution: "1080p",
+            deviceId: "tv-living",
+            deviceName: "Living Room TV",
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        controller.handleIncomingURL(try encodeDeepLinkURL(for: confirmed))
+        XCTAssertNil(controller.selectedDevice)
+
+        // Bedroom TV answers Bonjour FIRST — must NEVER hijack playback away from Living Room TV!
+        controller.discovery.setDevicesForTesting([bedroomTV])
+        controller.autoSelectPreferredDeviceIfNeeded()
+        controller.client.flushQueueForTesting()
+
+        XCTAssertNil(controller.selectedDevice, "Bedroom TV answering Bonjour first must NOT be selected when Living Room TV was requested")
+        XCTAssertTrue(loadedContentIDs.isEmpty, "Must NOT load media onto Bedroom TV while waiting for Living Room TV")
+
+        // Once Living Room TV answers Bonjour, it must be selected immediately
+        controller.discovery.setDevicesForTesting([bedroomTV, livingRoomTV])
+        controller.autoSelectPreferredDeviceIfNeeded()
+
+        XCTAssertEqual(controller.selectedDevice?.id, livingRoomTV.id, "Requested Living Room TV must be selected once discovered")
+        controller.client.disconnect()
+    }
+
+    @MainActor
+    func testWarmLaunchForegroundReconnectDoesNotHijackPreviousTVWhileWaitingForConfirmedTV() async throws {
+        let controller = CastController()
+        let bedroomTV = CastDevice(
+            id: "tv-bedroom",
+            name: "Bedroom TV",
+            model: "Chromecast",
+            endpoint: .hostPort(host: "192.168.1.51", port: 8009),
+            supportsVideo: true
+        )
+        let livingRoomTV = CastDevice(
+            id: "tv-living",
+            name: "Living Room TV",
+            model: "Google TV",
+            endpoint: .hostPort(host: "192.168.1.50", port: 8009),
+            supportsVideo: true
+        )
+
+        var loadedContentIDs: [String] = []
+        controller.client.testSendInterceptor = { _, _, payload in
+            if (payload["type"] as? String) == "LOAD",
+               let media = payload["media"] as? [String: Any],
+               let cid = media["contentId"] as? String {
+                loadedContentIDs.append(cid)
+            }
+        }
+
+        // Warm launch: Bedroom TV was selected previously, socket closed while backgrounded, Bonjour hasn't returned Living Room TV yet
+        controller.selectedDevice = bedroomTV
+        controller.isConnected = false
+        controller.discovery.setDevicesForTesting([])
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-bed", sessionId: "sess-bed", mediaSessionId: 1)
+
+        let confirmed = CastPayload(
+            url: "https://cdn.example/living-room-warm.mp4",
+            title: "Living Room Warm",
+            artworkURL: nil,
+            contentType: "video/mp4",
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: 1440,
+            resolution: "1080p",
+            deviceId: "tv-living",
+            deviceName: "Living Room TV",
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        controller.handleIncomingURL(try encodeDeepLinkURL(for: confirmed))
+
+        // App comes to foreground and Bedroom TV's old connection finishes connecting before Living Room TV is discovered
+        controller.handleAppDidBecomeActive()
+        controller.client.onConnectionStateChange?(true, nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        controller.client.flushQueueForTesting()
+
+        XCTAssertTrue(loadedContentIDs.isEmpty, "Warm-launch foreground reconnect to previous Bedroom TV must NEVER hijack playback for Living Room TV")
+
+        // Once Living Room TV is discovered and connects, the video must load onto Living Room TV
+        controller.discovery.setDevicesForTesting([bedroomTV, livingRoomTV])
+        controller.autoSelectPreferredDeviceIfNeeded()
+        XCTAssertEqual(controller.selectedDevice?.id, livingRoomTV.id)
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-living", sessionId: "sess-living", mediaSessionId: 2)
+        controller.client.onConnectionStateChange?(true, nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        controller.client.flushQueueForTesting()
+
+        XCTAssertEqual(loadedContentIDs, ["https://cdn.example/living-room-warm.mp4"])
+        controller.client.disconnect()
+    }
+
+    @MainActor
+    func testManualDeviceSwitchAndStopClearPendingRequestedDevice() throws {
+        let controller = CastController()
+        let bedroomTV = CastDevice(
+            id: "tv-bedroom",
+            name: "Bedroom TV",
+            model: "Chromecast",
+            endpoint: .hostPort(host: "192.168.1.51", port: 8009),
+            supportsVideo: true
+        )
+        let livingRoomTV = CastDevice(
+            id: "tv-living",
+            name: "Living Room TV",
+            model: "Google TV",
+            endpoint: .hostPort(host: "192.168.1.50", port: 8009),
+            supportsVideo: true
+        )
+        controller.client.testSendInterceptor = { _, _, _ in }
+
+        let confirmed = CastPayload(
+            url: "https://cdn.example/pending-clear.mp4",
+            title: "Pending Clear",
+            artworkURL: nil,
+            contentType: "video/mp4",
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: 1440,
+            resolution: "1080p",
+            deviceId: "tv-living",
+            deviceName: "Living Room TV",
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        let deepURL = try encodeDeepLinkURL(for: confirmed)
+
+        // 1. Manual TV switch clears pendingRequestedDeviceId so tv-living arriving later does NOT hijack Bedroom TV
+        controller.discovery.setDevicesForTesting([])
+        controller.handleIncomingURL(deepURL)
+        controller.selectDevice(bedroomTV)
+        controller.discovery.setDevicesForTesting([bedroomTV, livingRoomTV])
+        controller.autoSelectPreferredDeviceIfNeeded()
+        XCTAssertEqual(controller.selectedDevice?.id, bedroomTV.id, "Manual selectDevice must clear stale pendingRequestedDeviceId")
+
+        // 2. Explicit Stop clears pendingRequestedDeviceId so tv-living arriving later does NOT hijack back
+        controller.discovery.setDevicesForTesting([])
+        controller.handleIncomingURL(deepURL)
+        controller.stopCasting()
+        controller.discovery.setDevicesForTesting([bedroomTV, livingRoomTV])
+        controller.autoSelectPreferredDeviceIfNeeded()
+        XCTAssertEqual(controller.selectedDevice?.id, bedroomTV.id, "stopCasting must clear stale pendingRequestedDeviceId")
+        controller.client.disconnect()
+    }
+
+    @MainActor
+    func testActiveConnectionPreviousTVMediaStatusAndPlayDoNotHijackOrCorruptWhileWaitingForConfirmedTV() async throws {
+        let controller = CastController()
+        let bedroomTV = CastDevice(
+            id: "tv-bedroom",
+            name: "Bedroom TV",
+            model: "Chromecast",
+            endpoint: .hostPort(host: "192.168.1.51", port: 8009),
+            supportsVideo: true
+        )
+        let livingRoomTV = CastDevice(
+            id: "tv-living",
+            name: "Living Room TV",
+            model: "Google TV",
+            endpoint: .hostPort(host: "192.168.1.50", port: 8009),
+            supportsVideo: true
+        )
+
+        var loadedContentIDs: [String] = []
+        controller.client.testSendInterceptor = { _, _, payload in
+            if (payload["type"] as? String) == "LOAD",
+               let media = payload["media"] as? [String: Any],
+               let cid = media["contentId"] as? String {
+                loadedContentIDs.append(cid)
+            }
+        }
+
+        // Bedroom TV is ACTIVELY connected & playing Video 1 while user confirms Living Room TV for Video 2
+        controller.selectedDevice = bedroomTV
+        controller.isConnected = true
+        controller.discovery.setDevicesForTesting([bedroomTV])
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-bed", sessionId: "sess-bed", mediaSessionId: 1)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let video2 = CastPayload(
+            url: "https://cdn.example/video-2-active-guard.mp4",
+            title: "Video 2 Active Guard",
+            artworkURL: nil,
+            contentType: "video/mp4",
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: 1440,
+            resolution: "1080p",
+            deviceId: "tv-living",
+            deviceName: "Living Room TV",
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        controller.clearSavedProgress(for: video2)
+        controller.handleIncomingURL(try encodeDeepLinkURL(for: video2))
+
+        // While waiting for Living Room TV, Bedroom TV's 2s MEDIA_STATUS poll emits PLAYING(600s) then IDLE(ERROR)
+        controller.client.onMediaStatus?(CastMediaStatus(
+            mediaSessionId: 1,
+            playerState: .playing,
+            currentTime: 600,
+            duration: 1440
+        ))
+        controller.client.onMediaStatus?(CastMediaStatus(
+            mediaSessionId: 1,
+            playerState: .idle,
+            currentTime: 600,
+            duration: 1440,
+            idleReason: "ERROR"
+        ))
+        // User also taps Play / Retry while still waiting for Living Room TV
+        controller.play()
+        controller.retryCurrentCast()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        controller.client.flushQueueForTesting()
+
+        XCTAssertTrue(loadedContentIDs.isEmpty, "Active Bedroom TV MEDIA_STATUS/ERROR/play/retry must NEVER hijack Video 2 onto Bedroom TV")
+        XCTAssertNil(controller.savedProgress(for: video2), "Bedroom TV's Video 1 timestamp must NOT corrupt Video 2's saved progress")
+
+        // Once Living Room TV is discovered and connects, Video 2 loads on Living Room TV from 0s
+        controller.discovery.setDevicesForTesting([bedroomTV, livingRoomTV])
+        controller.autoSelectPreferredDeviceIfNeeded()
+        XCTAssertEqual(controller.selectedDevice?.id, livingRoomTV.id)
+        establishActiveDefaultMediaSession(on: controller.client, transportId: "tid-living", sessionId: "sess-living", mediaSessionId: 2)
+        controller.client.onConnectionStateChange?(true, nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        controller.client.flushQueueForTesting()
+
+        XCTAssertEqual(loadedContentIDs, ["https://cdn.example/video-2-active-guard.mp4"])
+        controller.client.disconnect()
+    }
+
+    @MainActor
+    func testPendingConfirmationBlocksAutoSelectSupportsSharePlayAndHandlesPastedLinks() throws {
+        let controller = CastController()
+        let bedroomTV = CastDevice(
+            id: "tv-bedroom",
+            name: "Bedroom TV",
+            model: "Chromecast",
+            endpoint: .hostPort(host: "192.168.1.51", port: 8009),
+            supportsVideo: true
+        )
+
+        var loadedContentIDs: [String] = []
+        controller.client.testSendInterceptor = { _, _, payload in
+            if (payload["type"] as? String) == "LOAD",
+               let media = payload["media"] as? [String: Any],
+               let cid = media["contentId"] as? String {
+                loadedContentIDs.append(cid)
+            }
+        }
+
+        // 1. Incoming link without deviceId while selectedDevice == nil must prevent Bonjour from auto-selecting Bedroom TV
+        controller.selectedDevice = nil
+        let unconfirmed = CastPayload(
+            url: "https://cdn.example/pasted-or-fallback.mp4",
+            title: "Pasted Video",
+            artworkURL: nil,
+            contentType: "video/mp4",
+            referer: nil,
+            userAgent: nil,
+            cookies: nil,
+            subtitles: nil,
+            audioTracks: nil,
+            duration: 900,
+            resolution: "1080p",
+            deviceId: nil,
+            deviceName: nil,
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+        controller.requestDeviceConfirmation(for: unconfirmed)
+        controller.discovery.setDevicesForTesting([bedroomTV])
+        controller.autoSelectPreferredDeviceIfNeeded()
+        controller.client.flushQueueForTesting()
+
+        XCTAssertNil(controller.selectedDevice, "Bonjour must NOT auto-select a TV while ConfirmCastDeviceSheet is pending")
+        XCTAssertTrue(loadedContentIDs.isEmpty)
+
+        // 2. Confirming SharePlay clears pendingDeviceConfirmation and enters local mode without touching any TV
+        controller.confirmPendingDeviceSharePlay()
+        XCTAssertNil(controller.pendingDeviceConfirmation)
+        XCTAssertTrue(controller.sharePlay.isLocalModeActive, "Confirming SharePlay must enter local/SharePlay mode")
+        XCTAssertNil(controller.selectedDevice)
+        XCTAssertTrue(loadedContentIDs.isEmpty)
+        controller.sharePlay.exitLocalMode()
+
+        // 3. Browser-confirmed SharePlay deep link (__local__) skips confirmation sheet and opens local/SharePlay directly
+        let localConfirmed = unconfirmed.withTargetDevice(id: CastPayload.localDeviceId, name: "SharePlay (This Device)")
+        controller.handleIncomingURL(try encodeDeepLinkURL(for: localConfirmed))
+        XCTAssertNil(controller.pendingDeviceConfirmation, "Browser-confirmed SharePlay must not show a second confirmation sheet")
+        XCTAssertTrue(controller.sharePlay.isLocalModeActive)
+        XCTAssertTrue(loadedContentIDs.isEmpty)
+        controller.sharePlay.exitLocalMode()
+        controller.client.disconnect()
+    }
+
     // MARK: - Cast Streaming Audio (85CDB22F) & MediaDeviceExtension Regressions (PR #3 / #5 / #6 / #7)
 
     func testCastStreamingAudioReceiverStatusEmitsVolumeAndMuteSync() {

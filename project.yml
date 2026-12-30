@@ -40,6 +40,7 @@ targets:
     scheme:
       testTargets:
         - SafariCastTests
+        - SafariCastUITests
 
   SafariCastTests:
     type: bundle.unit-test
@@ -52,6 +53,19 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ankur.safaricast.tests
         GENERATE_INFOPLIST_FILE: YES
+
+  SafariCastUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: SafariCastUITests
+    dependencies:
+      - target: SafariCast
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ankur.safaricast.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: SafariCast
 
   SafariCastMediaDevice:
     type: extensionkit-extension
