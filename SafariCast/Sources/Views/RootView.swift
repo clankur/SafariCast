@@ -1864,6 +1864,14 @@ struct ConfirmCastDeviceSheet: View {
     @ObservedObject var controller: CastController
     @ObservedObject var discovery: CastDiscovery
     @State private var selection: Selection? = nil
+    @State private var hasUserChangedSelection: Bool = false
+
+    private func preselectLastUsedIfNeeded() {
+        guard !hasUserChangedSelection, selection == nil,
+              let lastId = controller.lastSelectedDeviceId,
+              discovery.videoDevices.contains(where: { $0.id == lastId }) else { return }
+        selection = .device(lastId)
+    }
 
     private var selectedDevice: CastDevice? {
         guard case .device(let id) = selection else { return nil }
@@ -1943,6 +1951,7 @@ struct ConfirmCastDeviceSheet: View {
                         ForEach(discovery.videoDevices) { device in
                             let isSelected = selection == .device(device.id)
                             Button {
+                                hasUserChangedSelection = true
                                 selection = .device(device.id)
                             } label: {
                                 HStack(spacing: 12) {
@@ -1979,6 +1988,7 @@ struct ConfirmCastDeviceSheet: View {
 
                     let isLocalSelected = selection == .sharePlay
                     Button {
+                        hasUserChangedSelection = true
                         selection = .sharePlay
                     } label: {
                         HStack(spacing: 12) {
@@ -2052,11 +2062,15 @@ struct ConfirmCastDeviceSheet: View {
                 .background(.ultraThinMaterial)
             }
         }
+        .onAppear {
+            preselectLastUsedIfNeeded()
+        }
         .onChange(of: discovery.devices) { _, _ in
             if case .device(let selectedId) = selection,
                !discovery.videoDevices.contains(where: { $0.id == selectedId }) {
                 selection = nil
             }
+            preselectLastUsedIfNeeded()
         }
     }
 }

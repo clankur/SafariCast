@@ -59,7 +59,7 @@ body {
 .header {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: space-between;
   gap: 8px;
 }
 
@@ -183,7 +183,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  max-height: 240px;
+  max-height: 280px;
   overflow-y: auto;
 }
 
@@ -191,7 +191,7 @@ body {
   width: 100%;
   text-align: left;
   border: 1.5px solid var(--border);
-  background: var(--card);
+  background: var(--bg);
   color: var(--fg);
   border-radius: 12px;
   padding: 10px 11px;
@@ -307,13 +307,13 @@ body {
 .empty-desc { color: var(--muted); font-size: 12px; }
 
 .hero-card {
-  border: 1.5px solid var(--primary);
-  background: var(--accent-bg);
+  border: 1px solid var(--border);
+  background: var(--card);
   border-radius: 14px;
   padding: 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .hero-top {
@@ -360,13 +360,42 @@ body {
   font-family: ui-monospace, SFMono-Regular, monospace;
 }
 
+.hero-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .domain {
+  flex: 1;
+  min-width: 0;
   font-size: 11px;
   color: var(--muted);
   font-family: ui-monospace, SFMono-Regular, monospace;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.btn-copy-inline {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.device-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
 }
 
 .cta-row {
@@ -488,6 +517,11 @@ body {
   padding: 5px 9px;
   border-radius: 7px;
   cursor: pointer;
+}
+
+.mini-cast:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .toast {

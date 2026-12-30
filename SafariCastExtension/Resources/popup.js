@@ -13,12 +13,12 @@ let devicesFromCacheOnly = false;
 let discoverSeq = 0;
 let hasFreshDiscovery = false;
 
-let pendingStream = null;
 let chosenDevice = null;
-let preparedConfirmDeepLink = "";
-let preparedConfirmKey = "";
-let confirmBuildSeq = 0;
-let confirmInFlight = false;
+let userPickedDevice = false;
+let preparedHeroDeepLink = "";
+let preparedHeroKey = "";
+let heroBuildSeq = 0;
+let castInFlight = false;
 
 const LOCAL_DEVICE_ID = "__local__";
 const LOCAL_DEVICE_NAME = "SharePlay (This Device)";
@@ -149,53 +149,62 @@ async function buildDeepLink(stream, device) {
   return `safaricast://cast?${param}`;
 }
 
-async function prebuildConfirmDeepLink(stream, device) {
-  if (!stream || !device) {
-    confirmBuildSeq += 1;
-    preparedConfirmDeepLink = "";
-    preparedConfirmKey = "";
+async function prebuildHeroDeepLink() {
+  const top = currentStreams && currentStreams[0];
+  if (!top || !chosenDevice) {
+    heroBuildSeq += 1;
+    preparedHeroDeepLink = "";
+    preparedHeroKey = "";
     return;
   }
-  const key = deepLinkCacheKey(stream, device);
-  if (key === preparedConfirmKey && preparedConfirmDeepLink) return;
-  preparedConfirmDeepLink = "";
-  preparedConfirmKey = "";
-  const buildSeq = ++confirmBuildSeq;
+  const key = deepLinkCacheKey(top, chosenDevice);
+  if (key === preparedHeroKey && preparedHeroDeepLink) return;
+  preparedHeroDeepLink = "";
+  preparedHeroKey = "";
+  const buildSeq = ++heroBuildSeq;
   try {
-    const built = await buildDeepLink(stream, device);
-    if (buildSeq !== confirmBuildSeq) return;
-    preparedConfirmDeepLink = built;
-    preparedConfirmKey = key;
+    const built = await buildDeepLink(top, chosenDevice);
+    if (buildSeq !== heroBuildSeq) return;
+    preparedHeroDeepLink = built;
+    preparedHeroKey = key;
   } catch (_) {
-    if (buildSeq === confirmBuildSeq) {
-      preparedConfirmDeepLink = "";
-      preparedConfirmKey = "";
+    if (buildSeq === heroBuildSeq) {
+      preparedHeroDeepLink = "";
+      preparedHeroKey = "";
     }
   }
 }
 
-function updateConfirmButton() {
-  const btn = document.getElementById("confirmCastBtn");
-  if (!btn) return;
-  if (!chosenDevice) {
-    btn.disabled = true;
-    btn.classList.remove("local-mode");
-    btn.textContent = "Select a Device";
-    return;
+function updateCastButtons() {
+  const btn = document.getElementById("heroCastBtn");
+  if (btn) {
+    if (!chosenDevice) {
+      btn.disabled = true;
+      btn.classList.remove("local-mode");
+      btn.textContent = "Select a Device";
+    } else {
+      btn.disabled = false;
+      const isLocal = chosenDevice.id === LOCAL_DEVICE_ID;
+      btn.classList.toggle("local-mode", isLocal);
+      if (isLocal) {
+        btn.textContent = "Watch with SharePlay";
+      } else if (chosenDevice.id === PICK_IN_APP_ID) {
+        btn.textContent = "Open SafariCast";
+      } else {
+        btn.textContent = `Cast to ${chosenDevice.name}`;
+      }
+    }
   }
-  btn.disabled = false;
-  const isLocal = chosenDevice.id === LOCAL_DEVICE_ID;
-  btn.classList.toggle("local-mode", isLocal);
-  if (isLocal) {
-    btn.textContent = "Watch with SharePlay";
-  } else if (chosenDevice.id === PICK_IN_APP_ID) {
-    btn.textContent = "Open SafariCast";
-  } else {
-    btn.textContent = `Cast to ${chosenDevice.name}`;
+
+  const otherList = document.getElementById("otherList");
+  if (otherList) {
+    for (const mini of otherList.querySelectorAll(".mini-cast")) {
+      mini.disabled = !chosenDevice;
+    }
   }
 }
 
-function renderConfirmDeviceList() {
+function renderDeviceList() {
   const listEl = document.getElementById("confirmDeviceList");
   const dot = document.getElementById("confirmDot");
   const statusText = document.getElementById("confirmStatusText");
@@ -213,7 +222,7 @@ function renderConfirmDeviceList() {
   } else if (discoveredDevices.length > 0 && devicesFromCacheOnly) {
     statusText.textContent = "Showing saved TVs — tap ↻ to rescan or choose in SafariCast";
   } else if (discoveredDevices.length > 0) {
-    statusText.textContent = "Choose a device, then confirm to open SafariCast";
+    statusText.textContent = "Confirm destination to open SafariCast";
   } else {
     statusText.textContent = "No TVs found on Wi-Fi yet";
   }
@@ -239,11 +248,19 @@ function renderConfirmDeviceList() {
     }
   ];
 
-  // If the previously chosen device disappeared after a fresh scan, clear selection safely.
+  // Clear selection if the previously chosen device disappeared after a fresh scan
   if (chosenDevice && !targets.some((t) => t.id === chosenDevice.id)) {
     chosenDevice = null;
-    preparedConfirmDeepLink = "";
-    preparedConfirmKey = "";
+    preparedHeroDeepLink = "";
+    preparedHeroKey = "";
+  }
+
+  // Pre-select last-used device if it is available (never overriding an explicit tap)
+  if (!userPickedDevice && !chosenDevice && lastUsedDeviceId && lastUsedDeviceId !== PICK_IN_APP_ID) {
+    const match = targets.find((t) => t.id === lastUsedDeviceId);
+    if (match) {
+      chosenDevice = { id: match.id, name: match.name };
+    }
   }
 
   listEl.innerHTML = "";
@@ -287,73 +304,23 @@ function renderConfirmDeviceList() {
     btn.appendChild(radio);
     btn.appendChild(meta);
     btn.addEventListener("click", () => {
+      userPickedDevice = true;
       chosenDevice = { id: target.id, name: target.name };
-      renderConfirmDeviceList();
-      if (pendingStream) {
-        prebuildConfirmDeepLink(pendingStream, chosenDevice);
-      }
+      renderDeviceList();
+      prebuildHeroDeepLink();
     });
     listEl.appendChild(btn);
   }
 
-  updateConfirmButton();
-}
-
-function renderConfirmStreamHeader(stream) {
-  const titleEl = document.getElementById("confirmStreamTitle");
-  if (titleEl) titleEl.textContent = stream.title || "Web Video";
-
-  const metaEl = document.getElementById("confirmStreamMeta");
-  if (metaEl) {
-    metaEl.innerHTML = "";
-    for (const label of buildMetaPills(stream)) {
-      const span = document.createElement("span");
-      span.className = "pill";
-      span.textContent = label;
-      metaEl.appendChild(span);
-    }
-  }
-}
-
-function openConfirmView(stream) {
-  pendingStream = stream;
-  chosenDevice = null;
-  confirmBuildSeq += 1;
-  preparedConfirmDeepLink = "";
-  preparedConfirmKey = "";
-
-  const contentEl = document.getElementById("content");
-  const confirmEl = document.getElementById("confirmView");
-  if (contentEl) contentEl.classList.add("hidden");
-  if (confirmEl) confirmEl.classList.remove("hidden");
-
-  renderConfirmStreamHeader(stream);
-
-  renderConfirmDeviceList();
-  if (!isScanningDevices) {
-    discoverTVs();
-  }
-}
-
-function closeConfirmView() {
-  pendingStream = null;
-  chosenDevice = null;
-  confirmInFlight = false;
-  confirmBuildSeq += 1;
-  preparedConfirmDeepLink = "";
-  preparedConfirmKey = "";
-
-  const contentEl = document.getElementById("content");
-  const confirmEl = document.getElementById("confirmView");
-  if (confirmEl) confirmEl.classList.add("hidden");
-  if (contentEl) contentEl.classList.remove("hidden");
+  updateCastButtons();
+  prebuildHeroDeepLink();
 }
 
 async function discoverTVs() {
   const seq = ++discoverSeq;
   isScanningDevices = true;
   lastDiscoveryError = "";
-  if (pendingStream) renderConfirmDeviceList();
+  renderDeviceList();
   try {
     const resp = await browser.runtime.sendMessage({ type: "DISCOVER_DEVICES" });
     if (seq !== discoverSeq) return;
@@ -370,7 +337,7 @@ async function discoverTVs() {
     if (seq !== discoverSeq) return;
   }
   isScanningDevices = false;
-  if (pendingStream) renderConfirmDeviceList();
+  renderDeviceList();
 }
 
 async function loadDevicesState() {
@@ -384,7 +351,7 @@ async function loadDevicesState() {
       if (cached && cached.lastDevice && cached.lastDevice.id) {
         lastUsedDeviceId = cached.lastDevice.id;
       }
-      if (pendingStream) renderConfirmDeviceList();
+      renderDeviceList();
     }
   } catch (_) {}
   if (!isScanningDevices && !hasFreshDiscovery) {
@@ -392,24 +359,24 @@ async function loadDevicesState() {
   }
 }
 
-async function confirmAndCast() {
-  if (!pendingStream || !chosenDevice || confirmInFlight) return;
-  confirmInFlight = true;
-  const stream = pendingStream;
+async function castStream(stream) {
+  if (!stream || !chosenDevice || castInFlight) return;
+  castInFlight = true;
   const device = chosenDevice;
+  const isHero = currentStreams.length > 0 && currentStreams[0].url === stream.url;
   const key = deepLinkCacheKey(stream, device);
 
   if (device.id !== PICK_IN_APP_ID) {
     lastUsedDeviceId = device.id;
-    // Save informational last-used device without blocking the user gesture
+    // Save last-used device without blocking the user gesture
     browser.runtime.sendMessage({
       type: "SAVE_LAST_DEVICE",
       device: { id: device.id, name: device.name }
     }).catch(() => {});
   }
 
-  let deepLink = (key === preparedConfirmKey && preparedConfirmDeepLink)
-    ? preparedConfirmDeepLink
+  let deepLink = (isHero && key === preparedHeroKey && preparedHeroDeepLink)
+    ? preparedHeroDeepLink
     : "";
 
   try {
@@ -425,24 +392,24 @@ async function confirmAndCast() {
           url: deepLink
         });
         sendPromise.then(() => {
-          confirmInFlight = false;
+          castInFlight = false;
           window.close();
         }).catch((err) => {
-          confirmInFlight = false;
+          castInFlight = false;
           showToast(`Send failed (${err && err.message ? err.message : "reload tab"}). Tap Copy instead.`, 4000);
         });
         return;
       } catch (err) {
-        confirmInFlight = false;
+        castInFlight = false;
         showToast(`Error: ${err && err.message ? err.message : err}`, 4000);
         return;
       }
     }
 
-    confirmInFlight = false;
+    castInFlight = false;
     showToast("No active tab — tap Copy and paste inside SafariCast.", 3500);
   } catch (err) {
-    confirmInFlight = false;
+    castInFlight = false;
     showToast(`Error: ${err && err.message ? err.message : err}`, 4000);
   }
 }
@@ -468,23 +435,13 @@ function renderStreams(data) {
   const otherList = document.getElementById("otherList");
 
   if (!currentStreams.length) {
-    if (pendingStream) closeConfirmView();
+    heroBuildSeq += 1;
+    preparedHeroDeepLink = "";
+    preparedHeroKey = "";
     emptyState.classList.remove("hidden");
     heroSection.classList.add("hidden");
     otherSection.classList.add("hidden");
     return;
-  }
-
-  // Keep open confirmation view synced if late-arriving audio/subtitles refreshed the stream
-  if (pendingStream) {
-    const refreshed = currentStreams.find((s) => s.url === pendingStream.url);
-    if (refreshed) {
-      pendingStream = refreshed;
-      renderConfirmStreamHeader(refreshed);
-      if (chosenDevice) {
-        prebuildConfirmDeepLink(pendingStream, chosenDevice);
-      }
-    }
   }
 
   emptyState.classList.add("hidden");
@@ -504,8 +461,7 @@ function renderStreams(data) {
     metaEl.appendChild(span);
   }
 
-  document.getElementById("heroCastBtn").textContent = "Cast";
-  document.getElementById("heroCastBtn").onclick = () => openConfirmView(top);
+  document.getElementById("heroCastBtn").onclick = () => castStream(top);
   document.getElementById("heroCopyBtn").onclick = async () => {
     try {
       if (top.inlineManifest) {
@@ -520,6 +476,8 @@ function renderStreams(data) {
       showToast("Could not copy URL");
     }
   };
+
+  renderDeviceList();
 
   const rest = currentStreams.slice(1);
   if (!rest.length) {
@@ -560,8 +518,10 @@ function renderStreams(data) {
 
     const btn = document.createElement("button");
     btn.className = "mini-cast";
+    btn.type = "button";
     btn.textContent = "Cast";
-    btn.onclick = () => openConfirmView(s);
+    btn.disabled = !chosenDevice;
+    btn.onclick = () => castStream(s);
     row.appendChild(btn);
 
     otherList.appendChild(row);
@@ -616,10 +576,7 @@ async function triggerRescan() {
   setTimeout(loadPopup, 300);
 }
 
-document.getElementById("confirmBackBtn").addEventListener("click", closeConfirmView);
-document.getElementById("confirmCancelBtn").addEventListener("click", closeConfirmView);
-document.getElementById("confirmScanBtn").addEventListener("click", discoverTVs);
-document.getElementById("confirmCastBtn").addEventListener("click", confirmAndCast);
+document.getElementById("deviceScanBtn").addEventListener("click", discoverTVs);
 
 document.getElementById("drawerToggle").addEventListener("click", () => {
   const list = document.getElementById("otherList");

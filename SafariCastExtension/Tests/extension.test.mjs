@@ -1030,19 +1030,17 @@ test("background.js: DISCOVER_DEVICES caches devices and SAVE_LAST_DEVICE ignore
   assert.equal(cached.lastDevice.name, "Bedroom TV");
 });
 
-test("popup.js: Cast opens device confirmation view without pre-selecting last TV, and sends chosen device only after Confirm", async () => {
+test("popup.js: single-screen popup pre-selects last used TV inline, allows switching before casting, and stays disabled when no last-used match", async () => {
   const src = fs.readFileSync(path.join(RESOURCES_DIR, "popup.js"), "utf8");
   const ids = [
-    "shieldBtn", "shieldText", "content", "emptyState", "emptyRescanBtn",
+    "shieldBtn", "shieldText", "deviceScanBtn", "content", "emptyState", "emptyRescanBtn",
     "heroSection", "heroStatus", "heroTitle", "heroMeta", "heroDomain",
     "heroCastBtn", "heroCopyBtn", "otherSection", "drawerToggle", "drawerLabel",
-    "drawerArrow", "otherList", "confirmView", "confirmBackBtn", "confirmScanBtn",
-    "confirmStreamTitle", "confirmStreamMeta", "confirmDot", "confirmStatusText",
-    "confirmDeviceList", "confirmCancelBtn", "confirmCastBtn", "toast",
+    "drawerArrow", "otherList", "confirmDot", "confirmStatusText",
+    "confirmDeviceList", "toast",
   ];
   const elements = new Map(ids.map((id) => [id, new FakeElement("div", id)]));
-  elements.get("confirmView").classList.add("hidden");
-  elements.get("confirmCastBtn").disabled = true;
+  elements.get("heroCastBtn").disabled = true;
 
   const sentTabMessages = [];
   const savedDevices = [];
@@ -1051,7 +1049,7 @@ test("popup.js: Cast opens device confirmation view without pre-selecting last T
     { id: "tv-living", name: "Living Room TV", model: "Google TV" },
     { id: "tv-bedroom", name: "Bedroom TV", model: "Chromecast" },
   ];
-  const mockLastDevice = { id: "tv-bedroom", name: "Bedroom TV" };
+  let mockLastDevice = { id: "tv-bedroom", name: "Bedroom TV" };
 
   const browser = {
     tabs: {
@@ -1067,7 +1065,7 @@ test("popup.js: Cast opens device confirmation view without pre-selecting last T
     runtime: {
       async sendMessage(msg) {
         if (msg.type === "GET_CAST_DEVICES" || msg.type === "DISCOVER_DEVICES") {
-          return { devices: mockDevices, lastDevice: mockLastDevice, error: "" };
+          return { devices: mockDevices, lastDevice: mockLastDevice, error: "", fromCache: false };
         }
         if (msg.type === "SAVE_LAST_DEVICE") {
           savedDevices.push(msg.device);
@@ -1118,72 +1116,48 @@ test("popup.js: Cast opens device confirmation view without pre-selecting last T
   await flushMicrotasks(15);
 
   const heroCastBtn = elements.get("heroCastBtn");
-  const confirmView = elements.get("confirmView");
-  const confirmCastBtn = elements.get("confirmCastBtn");
-  const confirmDeviceList = elements.get("confirmDeviceList");
+  const deviceList = elements.get("confirmDeviceList");
 
-  assert.equal(heroCastBtn.textContent, "Cast", "Hero CTA should say 'Cast' rather than silently binding to last TV");
-
-  // Step 1: Click Cast -> must open confirmation view and NOT send OPEN_SAFARICAST
-  heroCastBtn.click();
-  await flushMicrotasks(10);
-
-  assert.equal(confirmView.classList.contains("hidden"), false, "Confirm view must become visible after tapping Cast");
-  assert.equal(confirmCastBtn.disabled, true, "Confirm button must start disabled with no pre-selected device");
-  assert.equal(confirmCastBtn.textContent, "Select a Device");
-  assert.equal(
-    sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST").length,
-    0,
-    "Tapping Cast must NOT immediately open SafariCast"
-  );
-
-  // Clicking disabled Confirm must do nothing
-  confirmCastBtn.click();
+  // Last used TV (Bedroom TV) is visibly pre-selected on the single-screen popup, with 0 auto-casts
+  assert.equal(heroCastBtn.disabled, false);
+  assert.equal(heroCastBtn.textContent, "Cast to Bedroom TV");
   assert.equal(sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST").length, 0);
 
-  // Step 2: Select "Living Room TV" (not the old "Bedroom TV") -> enables Confirm button but still does not cast yet
-  const livingBtn = confirmDeviceList.children.find((el) => el.textContent.includes("Living Room TV"));
-  assert.ok(livingBtn, "Expected Living Room TV option in confirmation list");
+  // Switching to Living Room TV updates CTA without casting yet
+  const livingBtn = deviceList.children.find((el) => el.textContent.includes("Living Room TV"));
+  assert.ok(livingBtn, "Expected Living Room TV option inline in popup");
   livingBtn.click();
   await flushMicrotasks(10);
 
-  assert.equal(confirmCastBtn.disabled, false);
-  assert.equal(confirmCastBtn.textContent, "Cast to Living Room TV");
+  assert.equal(heroCastBtn.textContent, "Cast to Living Room TV");
   assert.equal(sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST").length, 0);
 
-  // Step 3: Cancel closes confirm view without casting
-  elements.get("confirmCancelBtn").click();
-  assert.equal(confirmView.classList.contains("hidden"), true);
-  assert.equal(sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST").length, 0);
-
-  // Step 4: Open confirm view again, select Living Room TV, and tap Confirm -> casts to Living Room TV!
+  // Tapping primary Cast button opens SafariCast with Living Room TV
   heroCastBtn.click();
-  await flushMicrotasks(10);
-  const livingBtn2 = confirmDeviceList.children.find((el) => el.textContent.includes("Living Room TV"));
-  livingBtn2.click();
-  await flushMicrotasks(10);
-  confirmCastBtn.click();
   await flushMicrotasks(10);
 
   const openCalls = sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST");
-  assert.equal(openCalls.length, 1, "Confirming must send OPEN_SAFARICAST exactly once");
+  assert.equal(openCalls.length, 1);
   const decoded = decodeDeepLinkPayload(openCalls[0].msg.url);
   assert.equal(decoded.deviceId, "tv-living");
   assert.equal(decoded.deviceName, "Living Room TV");
-  assert.equal(savedDevices.length, 1);
   assert.equal(savedDevices[0].id, "tv-living");
   assert.equal(popupClosed, true);
 
-  // Step 5: When 0 TVs are found, "Choose TV in SafariCast" fallback appears and sends deviceId: null
+  // When 0 TVs are discovered and last-used TV is absent, button disables safely and Choose TV in SafariCast sends deviceId: null
   mockDevices = [];
-  heroCastBtn.click();
+  mockLastDevice = { id: "tv-other-home", name: "Old TV" };
+  elements.get("deviceScanBtn").click();
   await flushMicrotasks(10);
-  const pickInAppBtn = confirmDeviceList.children.find((el) => el.textContent.includes("Choose TV in SafariCast"));
-  assert.ok(pickInAppBtn, "Expected fallback 'Choose TV in SafariCast' when 0 TVs are discovered");
+  assert.equal(heroCastBtn.disabled, true, "Unavailable device must clear selection instead of guessing");
+  assert.equal(heroCastBtn.textContent, "Select a Device");
+
+  const pickInAppBtn = deviceList.children.find((el) => el.textContent.includes("Choose TV in SafariCast"));
+  assert.ok(pickInAppBtn);
   pickInAppBtn.click();
   await flushMicrotasks(10);
-  assert.equal(confirmCastBtn.textContent, "Open SafariCast");
-  confirmCastBtn.click();
+  assert.equal(heroCastBtn.textContent, "Open SafariCast");
+  heroCastBtn.click();
   await flushMicrotasks(10);
   const openCalls2 = sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST");
   assert.equal(openCalls2.length, 2);
@@ -1309,13 +1283,14 @@ test("bridge.js: Floating on-video Cast button opens confirmation modal without 
 
   assert.equal(lbl.textContent, "Cast", "Floating Cast pill must stay 'Cast' and never imply auto-casting to old TV");
 
-  // Step 1: Tap floating Cast button -> opens modal, triggers ZERO deep links
+  // Step 1: Tap floating Cast button -> opens modal with Last Used TV pre-selected, triggers ZERO deep links
   castBtn.click();
   await flushMicrotasks(15);
 
   assert.equal(backdrop.classList.contains("open"), true, "Confirmation modal must open on floating Cast tap");
   assert.equal(triggeredDeepLinks.length, 0, "Tapping floating Cast button must NOT trigger safaricast:// directly");
-  assert.equal(confirmBtn.disabled, true, "Modal Confirm button must start disabled until user picks a device");
+  assert.equal(confirmBtn.disabled, false, "Last used TV (Bedroom TV) must be pre-selected in modal");
+  assert.equal(confirmBtn.textContent, "Cast to Bedroom TV");
 
   // Step 2: SPA_RESET closes open confirmation modal cleanly
   for (const fn of messageListeners) fn({ type: "SPA_RESET" });
@@ -1533,19 +1508,17 @@ test("bridge.js: slower GET_CAST_DEVICES never overwrites fresh DISCOVER_DEVICES
   assert.equal(backdrop.classList.contains("open"), false, "Null topStream must close open confirmation modal");
 });
 
-test("popup.js: mini-cast in Other streams opens confirmation view, and 1.5s re-check updates open confirmation stream", async () => {
+test("popup.js: mini-cast uses selected inline device, surfaces discovery error with cached TVs, and 1.5s re-check updates prebuilt hero link", async () => {
   const src = fs.readFileSync(path.join(RESOURCES_DIR, "popup.js"), "utf8");
   const ids = [
-    "shieldBtn", "shieldText", "content", "emptyState", "emptyRescanBtn",
+    "shieldBtn", "shieldText", "deviceScanBtn", "content", "emptyState", "emptyRescanBtn",
     "heroSection", "heroStatus", "heroTitle", "heroMeta", "heroDomain",
     "heroCastBtn", "heroCopyBtn", "otherSection", "drawerToggle", "drawerLabel",
-    "drawerArrow", "otherList", "confirmView", "confirmBackBtn", "confirmScanBtn",
-    "confirmStreamTitle", "confirmStreamMeta", "confirmDot", "confirmStatusText",
-    "confirmDeviceList", "confirmCancelBtn", "confirmCastBtn", "toast",
+    "drawerArrow", "otherList", "confirmDot", "confirmStatusText",
+    "confirmDeviceList", "toast",
   ];
   const elements = new Map(ids.map((id) => [id, new FakeElement("div", id)]));
-  elements.get("confirmView").classList.add("hidden");
-  elements.get("confirmCastBtn").disabled = true;
+  elements.get("heroCastBtn").disabled = true;
 
   const scheduledTimers = [];
   const sentTabMessages = [];
@@ -1631,13 +1604,10 @@ test("popup.js: mini-cast in Other streams opens confirmation view, and 1.5s re-
   vm.runInNewContext(src, sandbox, { filename: "popup.js" });
   await flushMicrotasks(15);
 
-  // Verify mini-cast in Other streams opens confirmView instead of auto-casting
+  // Without a last-used device, both heroCastBtn and mini-cast stay disabled until a device is picked
   const miniCast = elements.get("otherList").querySelector(".mini-cast");
   assert.ok(miniCast, "Expected mini-cast button in other streams list");
-  miniCast.click();
-  await flushMicrotasks(10);
-  assert.equal(elements.get("confirmView").classList.contains("hidden"), false);
-  assert.equal(sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST").length, 0);
+  assert.equal(miniCast.disabled, true, "mini-cast must stay disabled when no device is selected");
   assert.ok(
     elements.get("confirmStatusText").textContent.includes("Local Network unavailable"),
     "Discovery error must still surface even when cached TVs are displayed"
@@ -1647,26 +1617,24 @@ test("popup.js: mini-cast in Other streams opens confirmation view, and 1.5s re-
     "Choose TV in SafariCast must remain available even when cached TVs exist"
   );
 
-  // Now open confirmView on hero stream, select Cached TV, then fire the 1.5s re-check timer
-  elements.get("confirmBackBtn").click();
-  elements.get("heroCastBtn").click();
-  await flushMicrotasks(10);
+  // Select Cached TV -> enables hero and mini-cast, then fire 1.5s re-check timer
   elements.get("confirmDeviceList").children.find((el) => el.textContent.includes("Cached TV")).click();
   await flushMicrotasks(10);
+  assert.equal(miniCast.disabled, false);
 
   const recheck = scheduledTimers.find((t) => t.ms === 1500);
   assert.ok(recheck, "Expected 1.5s recheck timer when needsAudioPlayHint was true");
   recheck.fn();
   await flushMicrotasks(15);
 
-  elements.get("confirmCastBtn").click();
+  elements.get("heroCastBtn").click();
   await flushMicrotasks(10);
 
   const opens = sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST");
   assert.equal(opens.length, 1);
   const decoded = decodeDeepLinkPayload(opens[0].msg.url);
-  assert.equal(decoded.subtitles.length, 1, "1.5s recheck must update open confirmation view's subtitles");
-  assert.ok(decoded.inlineAudioManifest.includes("decrypted.ts"), "1.5s recheck must update open confirmation view's audio manifest");
+  assert.equal(decoded.subtitles.length, 1, "1.5s recheck must update hero deep link subtitles");
+  assert.ok(decoded.inlineAudioManifest.includes("decrypted.ts"), "1.5s recheck must update hero deep link audio manifest");
 });
 
 test("end-to-end extension integration: detector_main.js -> bridge.js -> background.js -> popup.js -> bridge.js emits deflate-compressed safaricast:// with confirmed TV", async () => {
@@ -1777,16 +1745,14 @@ test("end-to-end extension integration: detector_main.js -> bridge.js -> backgro
   // 4. Load real popup.js talking directly to real background.js and real bridge.js
   const popupSrc = fs.readFileSync(path.join(RESOURCES_DIR, "popup.js"), "utf8");
   const ids = [
-    "shieldBtn", "shieldText", "content", "emptyState", "emptyRescanBtn",
+    "shieldBtn", "shieldText", "deviceScanBtn", "content", "emptyState", "emptyRescanBtn",
     "heroSection", "heroStatus", "heroTitle", "heroMeta", "heroDomain",
     "heroCastBtn", "heroCopyBtn", "otherSection", "drawerToggle", "drawerLabel",
-    "drawerArrow", "otherList", "confirmView", "confirmBackBtn", "confirmScanBtn",
-    "confirmStreamTitle", "confirmStreamMeta", "confirmDot", "confirmStatusText",
-    "confirmDeviceList", "confirmCancelBtn", "confirmCastBtn", "toast",
+    "drawerArrow", "otherList", "confirmDot", "confirmStatusText",
+    "confirmDeviceList", "toast",
   ];
   const elements = new Map(ids.map((id) => [id, new FakeElement("div", id)]));
-  elements.get("confirmView").classList.add("hidden");
-  elements.get("confirmCastBtn").disabled = true;
+  elements.get("heroCastBtn").disabled = true;
 
   vm.runInNewContext(popupSrc, {
     browser: {
@@ -1822,18 +1788,17 @@ test("end-to-end extension integration: detector_main.js -> bridge.js -> backgro
 
   await flushMicrotasks(25);
 
-  // User taps Cast in popup -> must NOT launch Bedroom TV; opens confirmation view
-  elements.get("heroCastBtn").click();
-  await flushMicrotasks(20);
+  // Popup opens with Last Used (Bedroom TV) visibly pre-selected on one screen, 0 auto-casts
   assert.equal(openedDeepLinks.length, 0);
-  assert.equal(elements.get("confirmCastBtn").disabled, true);
+  assert.equal(elements.get("heroCastBtn").textContent, "Cast to Bedroom TV");
 
-  // User picks Living Room TV (overriding stale Bedroom TV) and confirms
+  // User switches to Living Room TV inline and taps Cast to Living Room TV
   const livingOpt = elements.get("confirmDeviceList").children.find((el) => el.textContent.includes("Living Room TV"));
   assert.ok(livingOpt, "Expected Living Room TV discovered via real background.js");
   livingOpt.click();
   await flushMicrotasks(25);
-  elements.get("confirmCastBtn").click();
+  assert.equal(elements.get("heroCastBtn").textContent, "Cast to Living Room TV");
+  elements.get("heroCastBtn").click();
   await flushMicrotasks(25);
 
   assert.equal(openedDeepLinks.length, 1, "Confirming must trigger real bridge.js OPEN_SAFARICAST deep link");

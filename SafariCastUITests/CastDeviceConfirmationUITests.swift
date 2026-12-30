@@ -45,14 +45,18 @@ final class CastDeviceConfirmationUITests: XCTestCase {
 
         let confirmBtn = app.buttons["confirmCastDevice.confirmButton"]
         XCTAssertTrue(confirmBtn.waitForExistence(timeout: 2))
-        XCTAssertFalse(confirmBtn.isEnabled, "Confirm button must start disabled with no pre-selected device")
-        XCTAssertEqual(confirmBtn.label, "Select a Device")
+        if confirmBtn.label == "Select a Device" {
+            XCTAssertFalse(confirmBtn.isEnabled, "Confirm button must be disabled when no last-used device is available")
+        } else {
+            XCTAssertTrue(confirmBtn.label.hasPrefix("Cast to "), "Pre-selected confirm button should show the last-used TV name")
+            XCTAssertTrue(confirmBtn.isEnabled, "Pre-selected last-used TV must enable Confirm immediately")
+        }
 
         let sharePlayOption = app.buttons["confirmCastDevice.sharePlayOption"]
         XCTAssertTrue(sharePlayOption.waitForExistence(timeout: 2))
         sharePlayOption.tap()
 
-        XCTAssertTrue(confirmBtn.isEnabled, "Selecting a destination must enable the Confirm button")
+        XCTAssertTrue(confirmBtn.isEnabled, "Selecting SharePlay must enable the Confirm button")
         XCTAssertEqual(confirmBtn.label, "Watch with SharePlay")
 
         let cancelBtn = app.buttons["confirmCastDevice.cancelButton"]
@@ -87,10 +91,15 @@ final class CastDeviceConfirmationUITests: XCTestCase {
 
         let confirmBtn = app.buttons["confirmCastDevice.confirmButton"]
         XCTAssertTrue(confirmBtn.waitForExistence(timeout: 2))
-        XCTAssertFalse(confirmBtn.isEnabled)
+        if confirmBtn.label == "Select a Device" {
+            XCTAssertFalse(confirmBtn.isEnabled)
+        } else {
+            XCTAssertTrue(confirmBtn.isEnabled)
+        }
 
         app.buttons["confirmCastDevice.sharePlayOption"].tap()
         XCTAssertTrue(confirmBtn.isEnabled)
+        XCTAssertEqual(confirmBtn.label, "Watch with SharePlay")
         confirmBtn.tap()
 
         let dismissed = NSPredicate(format: "exists == false")

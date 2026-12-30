@@ -374,6 +374,7 @@
   let modalScanSeq = 0;
   let modalFreshScanResolved = false;
   let modalChosenDevice = null;
+  let modalUserPickedDevice = false;
   let preparedModalDeepLink = "";
   let preparedModalKey = "";
   let modalBuildSeq = 0;
@@ -660,6 +661,17 @@
       preparedModalKey = "";
     }
 
+    // Pre-select last-used device if available (never overriding an explicit tap)
+    if (!modalUserPickedDevice && !modalChosenDevice && modalLastDeviceId && modalLastDeviceId !== PICK_IN_APP_ID) {
+      const match = targets.find((t) => t.id === modalLastDeviceId);
+      if (match) {
+        modalChosenDevice = { id: match.id, name: match.name };
+        if (modalSnapshot) {
+          prebuildModalDeepLink(modalSnapshot, modalChosenDevice);
+        }
+      }
+    }
+
     modalDeviceListEl.innerHTML = "";
     for (const target of targets) {
       const isSelected = Boolean(modalChosenDevice && modalChosenDevice.id === target.id);
@@ -703,6 +715,7 @@
       btn.addEventListener("click", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        modalUserPickedDevice = true;
         modalChosenDevice = { id: target.id, name: target.name };
         renderModalDeviceList();
         if (modalSnapshot) {
@@ -765,6 +778,7 @@
     modalOpen = false;
     modalSnapshot = null;
     modalChosenDevice = null;
+    modalUserPickedDevice = false;
     modalScanSeq += 1;
     modalScanning = false;
     modalBuildSeq += 1;
@@ -782,6 +796,7 @@
     modalOpen = true;
     modalSnapshot = snap;
     modalChosenDevice = null;
+    modalUserPickedDevice = false;
     modalFreshScanResolved = false;
     modalBuildSeq += 1;
     preparedModalDeepLink = "";
@@ -919,7 +934,7 @@
       .sc-backdrop.open { display: flex; }
       .sc-modal {
         width: min(360px, calc(100vw - 32px));
-        max-height: min(80vh, 520px);
+        max-height: min(84vh, 580px);
         background: #171922;
         border: 1px solid rgba(255, 255, 255, 0.14);
         border-radius: 18px;
@@ -1020,7 +1035,7 @@
         flex: 1;
         min-height: 0;
         overflow-y: auto;
-        max-height: 230px;
+        max-height: 290px;
         padding-right: 1px;
       }
       .sc-dev-opt {
