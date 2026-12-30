@@ -98,6 +98,9 @@ final class CastLifecycleRegressionTests: XCTestCase {
 
         // Video 1 is actively playing on mediaSessionId 10
         establishActiveDefaultMediaSession(on: client, transportId: "tid-1", sessionId: "sess-1", mediaSessionId: 10)
+        let drainSetup = expectation(description: "Drain main queue after setup")
+        DispatchQueue.main.async { drainSetup.fulfill() }
+        wait(for: [drainSetup], timeout: 2.0)
         sentMessages.removeAll()
 
         var receivedStatuses: [CastMediaStatus] = []
