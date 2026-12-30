@@ -300,6 +300,14 @@ final class CastLifecycleRegressionTests: XCTestCase {
 
         XCTAssertEqual(loadedContentIDs.count, 2, "Reconnecting after a mid-LOAD socket drop must re-send Video 2 instead of reverting to Video 1")
         XCTAssertEqual(loadedContentIDs.last, "https://cdn.example/episode-2.mp4")
+
+        // If client socket already became nil before onConnectionStateChange(false) reached MainActor,
+        // startCasting must detect !client.hasActiveConnection and arm reconnect instead of dropping LOAD.
+        controller.client.testSendInterceptor = nil
+        controller.isConnected = true
+        controller.startCasting(payload: video2, startTime: 0, honorPayloadDevice: true)
+        XCTAssertEqual(controller.statusBanner, "Connecting to Living Room TV...")
+        controller.client.disconnect()
     }
 
     // MARK: - Cast Streaming Audio (85CDB22F) & MediaDeviceExtension Regressions (PR #3 / #5 / #6 / #7)

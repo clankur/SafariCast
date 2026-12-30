@@ -67,9 +67,9 @@ final class CastClient {
         queue.sync { lastRemoteIPv4 }
     }
 
-    /// True while a Cast TLS connection is either connecting or ready.
+    /// True while a Cast TLS connection is either connecting or ready (or intercepted in unit tests).
     var hasActiveConnection: Bool {
-        queue.sync { connection != nil }
+        queue.sync { connection != nil || testSendInterceptor != nil }
     }
 
     func connect(to device: CastDevice, stopPreviousApp: Bool = false) {

@@ -617,7 +617,7 @@ final class CastController: ObservableObject {
         saveToHistory(payload)
         skipEngine.prepareForPayload(payload, allowAutoSkipInSession: true)
 
-        if selectedDevice?.id == device.id && isConnected {
+        if selectedDevice?.id == device.id && isConnected && client.hasActiveConnection {
             pendingAutoCastAfterConnect = false
             pendingStartTime = 0
             pendingAutoResumed = false
@@ -664,7 +664,7 @@ final class CastController: ObservableObject {
             }) {
             pendingRequestedDeviceId = nil
             pendingRequestedDeviceName = nil
-            if selectedDevice?.id != requested.id || !isConnected {
+            if selectedDevice?.id != requested.id || !isConnected || !client.hasActiveConnection {
                 selectDevice(
                     requested,
                     stopPreviousApp: selectedDevice != nil && selectedDevice?.id != requested.id,
@@ -796,7 +796,7 @@ final class CastController: ObservableObject {
             return
         }
 
-        if !isConnected {
+        if !isConnected || !client.hasActiveConnection {
             pendingAutoCastAfterConnect = true
             statusBanner = "Connecting to \(device.name)..."
             statusBannerIsSuccess = false
