@@ -41,6 +41,7 @@ static atomic_uint gRefCount = 1;
 static CFStringRef gDeviceUID = NULL;
 static CFStringRef gDeviceName = NULL;
 static bool gIsRegistered = false;
+static bool gDevicePresent = false;
 
 static UInt32 gIOClientCount = 0;
 static atomic_bool gIORunning = false;
@@ -87,6 +88,30 @@ static void DriverLog(const char *msg) {
     if (cb && msg) {
         cb(msg, ctx);
     }
+}
+
+static bool IsDevicePresentLocked(void) {
+    return gDevicePresent;
+}
+
+static bool IsDevicePresent(void) {
+    os_unfair_lock_lock(&gStateLock);
+    bool present = gDevicePresent;
+    os_unfair_lock_unlock(&gStateLock);
+    return present;
+}
+
+static void NotifyPlugInDeviceListChanged(void) {
+    os_unfair_lock_lock(&gStateLock);
+    AudioServerPlugInHostRef host = gHost;
+    os_unfair_lock_unlock(&gStateLock);
+    if (!host || !host->PropertiesChanged) return;
+
+    AudioObjectPropertyAddress addrs[2] = {
+        { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
+    };
+    host->PropertiesChanged(host, kObjectID_PlugIn, 2, addrs);
 }
 
 static AudioStreamBasicDescription MakeCanonicalOutputASBD(void) {
@@ -369,12 +394,12 @@ static OSStatus PlugIn_GetPropertyDataSize(
             *outDataSize = sizeof(CFStringRef);
             return kAudioHardwareNoError;
         case kAudioObjectPropertyOwnedObjects:
-            *outDataSize = ClassMatchesQualifier(
+            *outDataSize = (IsDevicePresent() && ClassMatchesQualifier(
                 kAudioDeviceClassID, kAudioObjectClassID, inQualifierDataSize, inQualifierData
-            ) ? sizeof(AudioObjectID) : 0;
+            )) ? sizeof(AudioObjectID) : 0;
             return kAudioHardwareNoError;
         case kAudioPlugInPropertyDeviceList:
-            *outDataSize = sizeof(AudioObjectID);
+            *outDataSize = IsDevicePresent() ? sizeof(AudioObjectID) : 0;
             return kAudioHardwareNoError;
         case kAudioObjectPropertyCustomPropertyInfoList:
         case kAudioPlugInPropertyBoxList:
@@ -433,7 +458,8 @@ static OSStatus PlugIn_GetPropertyData(
         }
 
         case kAudioObjectPropertyOwnedObjects:
-            if (!ClassMatchesQualifier(kAudioDeviceClassID, kAudioObjectClassID, inQualifierDataSize, inQualifierData) ||
+            if (!IsDevicePresent() ||
+                !ClassMatchesQualifier(kAudioDeviceClassID, kAudioObjectClassID, inQualifierDataSize, inQualifierData) ||
                 inDataSize < sizeof(AudioObjectID)) {
                 *outDataSize = 0;
                 return kAudioHardwareNoError;
@@ -443,7 +469,7 @@ static OSStatus PlugIn_GetPropertyData(
             return kAudioHardwareNoError;
 
         case kAudioPlugInPropertyDeviceList:
-            if (inDataSize < sizeof(AudioObjectID)) {
+            if (!IsDevicePresent() || inDataSize < sizeof(AudioObjectID)) {
                 *outDataSize = 0;
                 return kAudioHardwareNoError;
             }
@@ -459,7 +485,7 @@ static OSStatus PlugIn_GetPropertyData(
             CFStringRef requestedUID = *(const CFStringRef *)inQualifierData;
             AudioObjectID matched = kAudioObjectUnknown;
             os_unfair_lock_lock(&gStateLock);
-            if (requestedUID && gDeviceUID &&
+            if (IsDevicePresentLocked() && requestedUID && gDeviceUID &&
                 CFStringCompare(requestedUID, gDeviceUID, kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
                 matched = kObjectID_Device;
             }
@@ -1379,10 +1405,17 @@ OSStatus CastAudioDriverRegister(
     gLogCallback = logCallback;
     gCallbackContext = callbackContext;
     gIOClientCount = 0;
+    gDevicePresent = true;
+    bool alreadyRegistered = gIsRegistered;
     atomic_store(&gRefCount, 1);
     atomic_store_explicit(&gIORunning, false, memory_order_release);
     RingBufferReset();
     os_unfair_lock_unlock(&gStateLock);
+
+    if (alreadyRegistered) {
+        NotifyPlugInDeviceListChanged();
+        return noErr;
+    }
 
 #if !TARGET_OS_SIMULATOR
     OSStatus status = AudioServerPlugInRegisterMediaDeviceExtension(&gDriverInterfacePtr, ^{
@@ -1390,6 +1423,8 @@ OSStatus CastAudioDriverRegister(
         void *ctx = NULL;
         os_unfair_lock_lock(&gStateLock);
         gIsRegistered = false;
+        gDevicePresent = false;
+        gHost = NULL;
         atomic_store_explicit(&gIORunning, false, memory_order_release);
         cb = gInterruptionCallback;
         ctx = gCallbackContext;
@@ -1404,6 +1439,9 @@ OSStatus CastAudioDriverRegister(
 
     os_unfair_lock_lock(&gStateLock);
     gIsRegistered = (status == noErr);
+    if (!gIsRegistered) {
+        gDevicePresent = false;
+    }
     os_unfair_lock_unlock(&gStateLock);
 
     return status;
@@ -1412,7 +1450,7 @@ OSStatus CastAudioDriverRegister(
 OSStatus CastAudioDriverUnregister(void) {
     os_unfair_lock_lock(&gStateLock);
     bool wasRegistered = gIsRegistered;
-    gIsRegistered = false;
+    gDevicePresent = false;
     gIOClientCount = 0;
     gIOStateCallback = NULL;
     gInterruptionCallback = NULL;
@@ -1422,12 +1460,12 @@ OSStatus CastAudioDriverUnregister(void) {
     RingBufferReset();
     os_unfair_lock_unlock(&gStateLock);
 
+    // Do NOT call AudioServerPlugInRegisterMediaDeviceExtension(NULL, NULL):
+    // on iOS 27.2.1 CoreAudio's -[Core_Audio_Driver has_property:reply:] races with
+    // register_new_driver(NULL) and dereferences a NULL driver interface (SIGSEGV).
+    // Instead keep the plugin interface registered and announce an empty device list.
     if (wasRegistered) {
-#if !TARGET_OS_SIMULATOR
-        return AudioServerPlugInRegisterMediaDeviceExtension(NULL, NULL);
-#else
-        return noErr;
-#endif
+        NotifyPlugInDeviceListChanged();
     }
     return noErr;
 }

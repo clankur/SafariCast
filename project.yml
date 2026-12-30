@@ -35,6 +35,8 @@ targets:
     dependencies:
       - target: SafariCastExtension
         embed: true
+      - target: SafariCastMediaDevice
+        embed: true
     scheme:
       testTargets:
         - SafariCastTests
