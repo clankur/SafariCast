@@ -21,18 +21,12 @@ final class CastDiscovery: ObservableObject {
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "com.ankur.safaricast.discovery")
 
-    func startIfNeeded() {
-        if browser == nil {
-            start()
-        }
-    }
+    static let defaultIncludePeerToPeer = true
 
     func start() {
         stop()
         let params = NWParameters()
-        // Chromecast uses standard Wi-Fi LAN mDNS, never Apple Peer-to-Peer AWDL;
-        // keeping includePeerToPeer false avoids continuous AWDL radio channel-hopping.
-        params.includePeerToPeer = false
+        params.includePeerToPeer = Self.defaultIncludePeerToPeer
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_googlecast._tcp", domain: "local.")
         let browser = NWBrowser(for: descriptor, using: params)
         self.browser = browser

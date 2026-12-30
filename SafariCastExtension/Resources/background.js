@@ -39,9 +39,12 @@ function getTabBucket(tabId) {
   if (!b) {
     b = {
       videos: new Map(),      // url -> candidate
-      subtitles: new Map(),   // url -> subtitle
-      audioManifests: new Map(), // frameUrl -> { audioManifest, baseUrl, duration }
-      audioTrackRefs: new Map(), // frameUrl -> { url, label, language }
+      subtitles: new Map(),   // baseUrl -> subtitle
+      skipSegments: new Map(), // sig -> { kind, start, end, title }
+      chapterTrackUrl: "",
+      encryptedAudioUrls: new Set(),
+      audioManifests: new Map(), // baseUrl -> { audioManifest, baseUrl, duration, playedAt, prefetched, frameId, frameUrl }
+      audioTrackRefs: new Map(), // url -> { url, label, language, isDefault, masterUrl, groupId, frameId, frameUrl }
       framePlayback: new Map(), // frameUrl -> telemetry
       pageTitle: "",
       artworkUrl: "",
@@ -355,14 +358,27 @@ function scoreAndRankTab(bucket) {
     return { streams: [], hiddenAdCount: 0, subtitles: Array.from(bucket.subtitles.values()) };
   }
 
-  // Track hosts that serve client-side encrypted manifests so we never hand an encrypted audioPlaylistUrl to the proxy.
-  // Do NOT include plaintext ephemeral-token cached playlists (source !== "decrypted_m3u8") or secondary audio tracks (e.g. Dub) get dropped!
+  // Track hosts that serve client-side encrypted manifests vs confirmed-plaintext hosts
+  // so plaintext arraybuffer/path-tokenized CDNs on iPhone never get misclassified as encrypted!
   const encryptedHosts = new Set();
+  const plaintextHosts = new Set();
   for (const c of rawList) {
+    let h = "";
+    try { h = new URL(c.url).hostname.toLowerCase(); } catch (_) {}
+    if (!h) continue;
+    if ((c.source === "fetch" || c.source === "xhr" || c.source === "fetch_sniff" || c.source === "xhr_sniff" || c.source === "fetch_decoded") && !c.isEncryptedManifest && (c.isMaster || c.isMedia)) {
+      plaintextHosts.add(h);
+    }
     if (c.isEncryptedManifest || (c.inlineManifest && c.source === "decrypted_m3u8")) {
-      try { encryptedHosts.add(new URL(c.url).hostname.toLowerCase()); } catch (_) {}
+      encryptedHosts.add(h);
     }
   }
+  for (const ia of bucket.audioManifests.values()) {
+    if (ia && ia.prefetched && !ia.decrypted && ia.audioManifest) {
+      try { plaintextHosts.add(new URL(ia.baseUrl || ia.url).hostname.toLowerCase()); } catch (_) {}
+    }
+  }
+  for (const ph of plaintextHosts) encryptedHosts.delete(ph);
 
   // Generic sibling A+V pairing: if a frame has #EXT-X-MEDIA:TYPE=AUDIO declared in its master
   // and multiple decrypted #EXTINF: media playlists with different segment counts (e.g. variable-GOP video vs fixed-frame AAC audio),
@@ -539,68 +555,73 @@ function scoreAndRankTab(bucket) {
 
     const resolution = c.height >= 2160 ? "4K" : c.height >= 1080 ? "1080p" : c.height >= 720 ? "720p" : c.height >= 480 ? "480p" : "";
 
-    // Attach matching separate HLS audio track (decrypted inline audio OR unencrypted audio playlist URL)
-    const allRefsRaw = Array.from(bucket.audioTrackRefs.values());
-    const frameMatchedRefs = allRefsRaw.filter((r) => r.frameUrl === c.frameUrl);
-    const allRefs = frameMatchedRefs.length ? frameMatchedRefs : allRefsRaw;
-    const allInlineAudiosRaw = Array.from(bucket.audioManifests.values());
-    const frameMatchedAudios = allInlineAudiosRaw.filter((a) => a.frameUrl === c.frameUrl);
-    const allInlineAudios = frameMatchedAudios.length ? frameMatchedAudios : allInlineAudiosRaw;
-    const frameAudio =
-      allInlineAudios[0] ||
-      inferredAudioByFrame.get(c.frameUrl || "default") ||
-      Array.from(inferredAudioByFrame.values())[0] ||
-      null;
-    const frameAudioRef = allRefs[0] || null;
+    // Attach matching separate HLS audio track strictly from the same frame (never graft stale audio from another iframe!)
+    const matchFrame = (entry) => {
+      if (c.frameId != null && entry.frameId != null) return entry.frameId === c.frameId;
+      return entry.frameUrl === c.frameUrl;
+    };
+    const allRefs = Array.from(bucket.audioTrackRefs.values()).filter(matchFrame);
+    const allInlineAudios = Array.from(bucket.audioManifests.values()).filter(matchFrame);
+    const inferredAudio = inferredAudioByFrame.get(c.frameUrl || "default") || null;
     const isDecryptedInline = Boolean(c.inlineManifest && c.source === "decrypted_m3u8");
 
-    // Never pass an encrypted external audioPlaylistUrl to LocalMediaProxy (it would return ciphertext -> LOAD_FAILED)
-    let safeAudioPlaylistUrl = "";
-    if (!frameAudio && frameAudioRef && frameAudioRef.url) {
-      let refHost = "";
-      try { refHost = new URL(frameAudioRef.url).hostname.toLowerCase(); } catch (_) {}
-      const refLooksEncrypted =
-        (isDecryptedInline && encryptedHosts.has(refHost)) ||
-        (bucket.videos.get(frameAudioRef.url)?.isEncryptedManifest === true);
-      if (!refLooksEncrypted) {
-        safeAudioPlaylistUrl = frameAudioRef.url;
-      }
-    }
-
-    const inlineAudioManifest = (c.inlineManifest && frameAudio && frameAudio.audioManifest) ? frameAudio.audioManifest : "";
-    const needsAudioPlayHint = Boolean(isDecryptedInline && !inlineAudioManifest && !safeAudioPlaylistUrl && frameAudioRef);
-
     // Collect all captured audio tracks (inline manifests + unencrypted #EXT-X-MEDIA:TYPE=AUDIO refs).
-    // Preserve master playlist order (DEFAULT=YES first) and attach each track's inline-cached plaintext manifest!
+    const EPHEMERAL_Q = new Set(["token", "sig", "signature", "expires", "exp", "auth", "key", "hdnts", "t", "e", "h", "hash", "nonce"]);
     const stripFrag = (u) => (u || "").split("#")[0];
+    const canonicalUrl = (u) => {
+      const noFrag = stripFrag(u);
+      try {
+        const p = new URL(noFrag);
+        const kept = [];
+        for (const [k, v] of p.searchParams.entries()) {
+          if (!EPHEMERAL_Q.has(k.toLowerCase())) kept.push([k, v]);
+        }
+        kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+        p.search = "";
+        for (const [k, v] of kept) p.searchParams.append(k, v);
+        return p.href;
+      } catch (_) {
+        return noFrag;
+      }
+    };
     const findInlineForRef = (refUrl) => {
       const noFrag = stripFrag(refUrl);
-      const noQuery = noFrag.split("?")[0];
+      const canon = canonicalUrl(refUrl);
       return allInlineAudios.find((a) => stripFrag(a.baseUrl || a.url) === noFrag) ||
-        allInlineAudios.find((a) => stripFrag(a.baseUrl || a.url).split("?")[0] === noQuery) ||
+        allInlineAudios.find((a) => canonicalUrl(a.baseUrl || a.url) === canon) ||
         null;
     };
     const matchRefForUrl = (u) => {
       const noFrag = stripFrag(u);
-      const noQuery = noFrag.split("?")[0];
+      const canon = canonicalUrl(u);
       return allRefs.find((r) => stripFrag(r.url) === noFrag) ||
-        allRefs.find((r) => stripFrag(r.url).split("?")[0] === noQuery) ||
+        allRefs.find((r) => canonicalUrl(r.url) === canon) ||
         null;
     };
 
-    const orderedRefs = [...allRefs].sort((a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
+    // Sort by most recently actively played non-prefetched track (playedAt), then #EXT-X-MEDIA DEFAULT=YES
+    const playedTimestamp = (refUrl) => {
+      const m = findInlineForRef(refUrl);
+      return (m && !m.prefetched && m.playedAt) ? m.playedAt : 0;
+    };
+    const orderedRefs = [...allRefs].sort((a, b) => {
+      const aPlayed = playedTimestamp(a.url);
+      const bPlayed = playedTimestamp(b.url);
+      if (aPlayed !== bPlayed) return bPlayed - aPlayed;
+      return (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0);
+    });
     const audioTracks = [];
     const seenAudioKeys = new Set();
 
     // 1. Add all master #EXT-X-MEDIA:TYPE=AUDIO tracks in deterministic order, pairing each with its inline cache if available
     for (const ref of orderedRefs) {
-      const k = stripFrag(ref.url);
+      const k = canonicalUrl(ref.url);
       if (!k || seenAudioKeys.has(k)) continue;
       const inlineMatch = findInlineForRef(ref.url);
       if (inlineMatch && inlineMatch.audioManifest) {
         const inlineUrl = inlineMatch.baseUrl || inlineMatch.url || ref.url;
         seenAudioKeys.add(k);
-        seenAudioKeys.add(stripFrag(inlineUrl));
+        seenAudioKeys.add(canonicalUrl(inlineUrl));
         audioTracks.push({
           url: inlineUrl,
           label: ref.label || `Audio ${audioTracks.length + 1}`,
@@ -612,6 +633,7 @@ function scoreAndRankTab(bucket) {
       let refHost = "";
       try { refHost = new URL(ref.url).hostname.toLowerCase(); } catch (_) {}
       const refLooksEncrypted =
+        bucket.encryptedAudioUrls.has(ref.url) ||
         (isDecryptedInline && encryptedHosts.has(refHost)) ||
         (bucket.videos.get(ref.url)?.isEncryptedManifest === true);
       if (refLooksEncrypted) continue;
@@ -625,12 +647,13 @@ function scoreAndRankTab(bucket) {
     }
 
     // 2. Append any remaining inline audio manifests not already matched to a master ref
-    for (const ia of allInlineAudios) {
+    const sortedRemainingInline = [...allInlineAudios].sort((a, b) => (b.playedAt || 0) - (a.playedAt || 0));
+    for (const ia of sortedRemainingInline) {
       const rawUrl = ia.baseUrl || ia.url || "";
-      const k = stripFrag(rawUrl);
+      const k = canonicalUrl(rawUrl);
       if (!ia.audioManifest || !k || seenAudioKeys.has(k)) continue;
       const matchedRef = matchRefForUrl(rawUrl);
-      const refKey = matchedRef ? stripFrag(matchedRef.url) : "";
+      const refKey = matchedRef ? canonicalUrl(matchedRef.url) : "";
       if (refKey && seenAudioKeys.has(refKey)) continue;
       seenAudioKeys.add(k);
       if (refKey) seenAudioKeys.add(refKey);
@@ -643,15 +666,23 @@ function scoreAndRankTab(bucket) {
     }
 
     // 3. Fallback for inferred sibling audio when no explicit master audio refs were matched
-    if (!audioTracks.length && inlineAudioManifest) {
-      const base = (frameAudio && frameAudio.baseUrl) ? frameAudio.baseUrl : c.url;
+    if (!audioTracks.length && c.inlineManifest && inferredAudio && inferredAudio.audioManifest) {
+      const base = inferredAudio.baseUrl || c.url;
       audioTracks.push({
         url: base,
         label: "Audio",
         language: "und",
-        inlineManifest: inlineAudioManifest
+        inlineManifest: inferredAudio.audioManifest
       });
     }
+
+    // Derive top-level inlineAudioManifest / audioBaseUrl / safeAudioPlaylistUrl deterministically from audioTracks[0]
+    const primaryAudio = audioTracks[0] || null;
+    const inlineAudioManifest = (c.inlineManifest && primaryAudio && primaryAudio.inlineManifest) ? primaryAudio.inlineManifest : "";
+    const audioBaseUrl = (primaryAudio && primaryAudio.inlineManifest) ? primaryAudio.url : "";
+    const safeAudioPlaylistUrl = (!inlineAudioManifest && primaryAudio && !primaryAudio.inlineManifest) ? primaryAudio.url : "";
+    const frameAudioRef = orderedRefs[0] || null;
+    const needsAudioPlayHint = Boolean(isDecryptedInline && !inlineAudioManifest && !safeAudioPlaylistUrl && frameAudioRef);
 
     scored.push({
       url: c.url,
@@ -671,7 +702,7 @@ function scoreAndRankTab(bucket) {
       isEncryptedManifest: !!c.isEncryptedManifest,
       inlineManifest: c.inlineManifest || "",
       inlineAudioManifest,
-      audioBaseUrl: (frameAudio && frameAudio.baseUrl) ? frameAudio.baseUrl : "",
+      audioBaseUrl,
       audioPlaylistUrl: safeAudioPlaylistUrl,
       audioTracks,
       needsAudioPlayHint,
@@ -682,21 +713,98 @@ function scoreAndRankTab(bucket) {
 
   scored.sort((a, b) => b.score - a.score);
 
+  // Deduplicate subtitles by base URL and classify language with strict precedence:
+  // (1) explicit rawLang -> (2) explicit rawLabel -> (3) URL pathname only (never hostname/TLD/hashes!)
+  const matchLangStrict = (text, isPath = false) => {
+    const s = String(text || "").toLowerCase().trim();
+    if (!s) return "";
+    const tok = (pat) => new RegExp(`(?:^|[^a-z0-9])(?:${pat})(?:$|[^a-z0-9])`).test(s);
+    if (/chinese|mandarin|cantonese|simplified|traditional|中文|简体|簡體|繁體|繁体|简中|繁中|中字|国语|國語|汉语|漢語|华语|華語|粵語|粤语|双语|雙語/.test(s) ||
+        tok("zh(?:[-_](?:cn|tw|hk|sg|hans|hant))?|zhcn|zhtw|zho|chi|chs|cht|cmn|yue|hans|hant|cn")) return "zh";
+    if (/arabic|العربية/.test(s) || tok("ara|ar")) return "ar";
+    if (/spanish|español/.test(s) || tok("spa|es(?:[-_](?:419|es|la|mx))?")) return "es";
+    if (/french|français/.test(s) || tok("fra|fre|fr(?:[-_](?:fr|ca))?")) return "fr";
+    if (/german|deutsch/.test(s) || tok("deu|ger|de(?:[-_]de)?")) return "de";
+    if (/japanese|日本語/.test(s) || tok("jpn|ja(?:[-_]jp)?|jp")) return "ja";
+    if (/korean|한국어/.test(s) || tok("kor|ko(?:[-_]kr)?")) return "ko";
+    if (/portuguese|português/.test(s) || tok("por|pt(?:[-_](?:br|pt))?")) return "pt";
+    if (/italian|italiano/.test(s) || tok("ita|it(?:[-_]it)?")) return "it";
+    if (/russian|русский/.test(s) || tok("rus|ru(?:[-_]ru)?")) return "ru";
+    if (/indonesian|bahasa/.test(s) || (!isPath && tok("ind|id")) || tok("ind")) return "id";
+    if (/vietnamese|tiếng việt/.test(s) || tok("vie|vi")) return "vi";
+    if (/thai|ไทย/.test(s) || tok("tha|th")) return "th";
+    if (/turkish|türkçe/.test(s) || tok("tur|tr")) return "tr";
+    if (/polish|polski/.test(s) || tok("pol|pl")) return "pl";
+    if (/romanian|română/.test(s) || tok("ron|rum|ro")) return "ro";
+    if (/english/.test(s) || tok("eng|en(?:[-_](?:us|gb|uk|au|ca))?")) return "en";
+    return "";
+  };
+
+  const normalizeSubLang = (rawLabel, rawLang, url) => {
+    const direct = (rawLang || "").trim().toLowerCase();
+    if (direct && direct !== "und" && direct !== "unknown") {
+      const fromDirect = matchLangStrict(direct, false);
+      if (fromDirect) return fromDirect;
+      const base = direct.split(/[-_]/)[0];
+      if (base.length === 2 || base.length === 3) return base;
+    }
+    const fromLabel = matchLangStrict(rawLabel, false);
+    if (fromLabel) return fromLabel;
+    let pathname = "";
+    try { pathname = new URL(url).pathname; } catch (_) { pathname = String(url || "").split(/[?#]/)[0]; }
+    const fromPath = matchLangStrict(pathname, true);
+    if (fromPath) return fromPath;
+    return "und";
+  };
+
+  const normalizeSubLabel = (rawLabel, normLang, url) => {
+    const lbl = (rawLabel || "").trim();
+    const combined = `${lbl} ${url || ""}`.toLowerCase();
+    const qualifier =
+      /signs|songs/.test(combined) ? " (Signs & Songs)" :
+      /forced/.test(combined) ? " (Forced)" :
+      /dubtitle/.test(combined) ? " (Dubtitles)" :
+      /\bcc\b|closed.?cap|sdh/.test(combined) ? " (CC)" : "";
+    const isGeneric = !lbl || /^(?:subtitles|captions|unknown|default|und|[a-z]{2,3}(?:[-_][a-z0-9]{2,4})?)$/i.test(lbl);
+    if (isGeneric) {
+      const langNames = {
+        en: "English", zh: "Chinese", es: "Spanish", fr: "French", de: "German",
+        pt: "Portuguese", ja: "Japanese", ko: "Korean", it: "Italian", ar: "Arabic",
+        ru: "Russian", id: "Indonesian", vi: "Vietnamese", th: "Thai", tr: "Turkish",
+        pl: "Polish", ro: "Romanian"
+      };
+      if (langNames[normLang]) return `${langNames[normLang]}${qualifier}`;
+    }
+    return lbl || "Subtitles";
+  };
+
+  const seenSubKeys = new Set();
   const subtitles = Array.from(bucket.subtitles.values())
-    .map((s) => ({
-      url: s.url,
-      label: s.label || "Subtitles",
-      language: s.language || "en"
-    }))
+    .filter((s) => {
+      const baseKey = (s.url || "").split("?")[0].split("#")[0];
+      if (!baseKey || seenSubKeys.has(baseKey)) return false;
+      seenSubKeys.add(baseKey);
+      return true;
+    })
+    .map((s) => {
+      const language = normalizeSubLang(s.label, s.language, s.url);
+      return {
+        url: s.url,
+        label: normalizeSubLabel(s.label, language, s.url),
+        language
+      };
+    })
     .sort((a, b) => {
       const rank = (s) => {
         const lbl = (s.label || "").toLowerCase();
         const lang = (s.language || "").toLowerCase();
-        const isEn = lang.startsWith("en") || lbl.includes("english") || lbl.includes("full subtitle");
-        const isSecondary = lbl.includes("dubtitle") || lbl.includes("signs") || lbl.includes("songs") || lbl.includes("forced");
+        const mentionsOther = /chinese|中文|简体|簡體|繁體|繁体|bilingual|双语|雙語|arabic|spanish|french|japanese|korean/.test(lbl);
+        const isEn = (lang === "en" && !mentionsOther) || (lang === "und" && (lbl.includes("english") || lbl.includes("full subtitle")) && !mentionsOther);
+        const isSecondary = lbl.includes("dubtitle") || lbl.includes("signs") || lbl.includes("songs") || lbl.includes("forced") || lbl.includes("(cc)") || lbl.includes("sdh") || lbl.includes("hearing impaired");
         if (isEn && !isSecondary) return 0;
         if (isEn) return 1;
-        return 2;
+        if (lang === "und" && !mentionsOther) return 2;
+        return 3;
       };
       const ra = rank(a);
       const rb = rank(b);
@@ -704,7 +812,17 @@ function scoreAndRankTab(bucket) {
       return (a.label || "").localeCompare(b.label || "");
     });
 
-  return { streams: scored, hiddenAdCount, subtitles };
+  const embeddedSegments = Array.from(bucket.skipSegments.values())
+    .sort((a, b) => a.start - b.start)
+    .slice(0, 16);
+
+  return {
+    streams: scored,
+    hiddenAdCount,
+    subtitles,
+    embeddedSegments,
+    chapterTrackUrl: bucket.chapterTrackUrl || ""
+  };
 }
 
 function updateBadge(tabId) {
@@ -735,14 +853,16 @@ async function getOverlayConfig() {
 function buildOverlayPayload(tabId, cfg) {
   const bucket = tabState.get(tabId);
   if (!bucket) {
-    return { type: "OVERLAY_STATE", topStream: null, subtitles: [], device: cfg.device };
+    return { type: "OVERLAY_STATE", topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: cfg.device };
   }
-  const { streams, subtitles } = scoreAndRankTab(bucket);
+  const { streams, subtitles, embeddedSegments, chapterTrackUrl } = scoreAndRankTab(bucket);
   const topStream = streams.find((s) => !s.likelyAd) || null;
   return {
     type: "OVERLAY_STATE",
     topStream,
     subtitles: subtitles.slice(0, 12),
+    embeddedSegments,
+    chapterTrackUrl,
     device: cfg.device
   };
 }
@@ -758,10 +878,11 @@ function scheduleOverlayPush(tabId, force = false) {
     const payload = buildOverlayPayload(tabId, cfg);
     if (bucket) {
       const top = payload.topStream;
-      const audioBytes = top && Array.isArray(top.audioTracks)
-        ? top.audioTracks.reduce((sum, tr) => sum + ((tr && tr.inlineManifest) ? tr.inlineManifest.length : 0), 0)
-        : 0;
-      const sig = `${top ? top.url : ""}|${top ? (top.inlineManifest || "").length : 0}|${top ? (top.inlineAudioManifest || "").length : 0}|${audioBytes}|${payload.subtitles.length}|${cfg.device ? cfg.device.id : ""}`;
+      const audioSig = top && Array.isArray(top.audioTracks)
+        ? top.audioTracks.map((tr) => `${tr ? tr.url : ""}:${tr ? tr.label : ""}:${(tr && tr.inlineManifest) ? tr.inlineManifest.length : 0}`).join(",")
+        : "";
+      const subSig = (payload.subtitles || []).map((x) => `${x.url}|${x.language || ""}|${x.label || ""}`).join(",");
+      const sig = `${top ? top.url : ""}|${top ? (top.inlineManifest || "").length : 0}|${top ? (top.inlineAudioManifest || "").length : 0}|${audioSig}|${subSig}|${(payload.embeddedSegments || []).length}|${payload.chapterTrackUrl || ""}|${cfg.device ? cfg.device.id : ""}`;
       if (!force && sig === bucket.lastOverlaySig) return;
       bucket.lastOverlaySig = sig;
     }
@@ -864,6 +985,28 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     return;
   }
 
+  const frameId = sender?.frameId ?? 0;
+
+  if ((msg.type === "FRAME_INIT" || msg.type === "FRAME_UNLOAD") && frameId !== 0) {
+    for (const [k, v] of bucket.videos.entries()) {
+      if (v.frameId === frameId) bucket.videos.delete(k);
+    }
+    for (const [k, v] of bucket.audioManifests.entries()) {
+      if (v.frameId === frameId) bucket.audioManifests.delete(k);
+    }
+    for (const [k, v] of bucket.audioTrackRefs.entries()) {
+      if (v.frameId === frameId) bucket.audioTrackRefs.delete(k);
+    }
+    for (const [k, v] of bucket.subtitles.entries()) {
+      if (v.frameId === frameId) bucket.subtitles.delete(k);
+    }
+    for (const [k, v] of bucket.framePlayback.entries()) {
+      if (v.frameId === frameId) bucket.framePlayback.delete(k);
+    }
+    scheduleOverlayPush(tabId);
+    return;
+  }
+
   if (msg.type === "VIDEO_CANDIDATE" && msg.candidate && msg.candidate.url) {
     const c = msg.candidate;
     if (c.isTopFrame && c.pageTitle) bucket.pageTitle = c.pageTitle;
@@ -872,6 +1015,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     bucket.videos.set(c.url, {
       ...prev,
       ...c,
+      frameId,
       duration: Math.max(prev.duration || 0, c.duration || 0),
       height: Math.max(prev.height || 0, c.height || 0),
       width: Math.max(prev.width || 0, c.width || 0),
@@ -888,28 +1032,104 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
   if (msg.type === "AUDIO_MANIFEST" && msg.audio && msg.audio.audioManifest) {
     const aKey = msg.audio.baseUrl || msg.audio.url || msg.audio.frameUrl || "default";
-    bucket.audioManifests.set(aKey, msg.audio);
-    scheduleOverlayPush(tabId);
+    const prev = bucket.audioManifests.get(aKey);
+    const isPrefetch = !!msg.audio.prefetched;
+    const playedAt = isPrefetch ? 0 : (msg.audio.observedAt || Date.now());
+    // Never let a background prefetch overwrite an actively played decrypted audio manifest!
+    if (!prev || (!isPrefetch) || !(prev.playedAt > 0)) {
+      bucket.audioManifests.set(aKey, { ...msg.audio, frameId, playedAt });
+      scheduleOverlayPush(tabId);
+    }
+    return;
+  }
+
+  if (msg.type === "ENCRYPTED_AUDIO_REF" && msg.url) {
+    bucket.encryptedAudioUrls.add(msg.url);
     return;
   }
 
   if (msg.type === "AUDIO_TRACK_REF" && msg.audioRef && msg.audioRef.url) {
     const key = msg.audioRef.url;
-    if (!bucket.audioTrackRefs.has(key)) {
-      bucket.audioTrackRefs.set(key, msg.audioRef);
+    const prev = bucket.audioTrackRefs.get(key);
+    const incoming = { ...msg.audioRef, frameId };
+    const isRichLabel = (l) => l && l.toLowerCase() !== "audio" && l.toLowerCase() !== "default";
+    if (!prev) {
+      bucket.audioTrackRefs.set(key, incoming);
+      scheduleOverlayPush(tabId);
+    } else if (
+      (!isRichLabel(prev.label) && isRichLabel(incoming.label)) ||
+      (!prev.language && incoming.language) ||
+      (!prev.isDefault && incoming.isDefault)
+    ) {
+      bucket.audioTrackRefs.set(key, {
+        ...prev,
+        frameId,
+        label: isRichLabel(incoming.label) ? incoming.label : prev.label,
+        language: incoming.language || prev.language,
+        isDefault: !!(prev.isDefault || incoming.isDefault)
+      });
       scheduleOverlayPush(tabId);
     }
     return;
   }
 
   if (msg.type === "SUBTITLE_CANDIDATE" && msg.subtitle && msg.subtitle.url) {
-    bucket.subtitles.set(msg.subtitle.url, msg.subtitle);
+    const baseKey = msg.subtitle.url.split("#")[0].split("?")[0];
+    const prev = bucket.subtitles.get(baseKey);
+    const inc = { ...msg.subtitle, frameId };
+    const srcRank = (s) => (s === "json" || s === "dom_track" || s === "hls_media") ? 2 : (s === "fetch" || s === "xhr" ? 1 : 0);
+    const isRich = (item) => Boolean(item && item.hasExplicitMeta && item.label && !/^(?:subtitles|captions|unknown|default|und)$/i.test(item.label.trim()));
+    if (!prev) {
+      bucket.subtitles.set(baseKey, inc);
+      scheduleOverlayPush(tabId);
+    } else {
+      const incBetterLabel = isRich(inc) && (!isRich(prev) || srcRank(inc.source) >= srcRank(prev.source));
+      const mergedLabel = incBetterLabel ? inc.label : (prev.label || inc.label);
+      const incHasLang = Boolean(inc.language && inc.language !== "und");
+      const prevHasLang = Boolean(prev.language && prev.language !== "und");
+      const mergedLang = (incHasLang && (!prevHasLang || srcRank(inc.source) >= srcRank(prev.source)))
+        ? inc.language
+        : (prev.language || inc.language || "und");
+      const mergedExplicit = !!(prev.hasExplicitMeta || inc.hasExplicitMeta);
+      const mergedSource = srcRank(inc.source) >= srcRank(prev.source) ? inc.source : prev.source;
+      if (mergedLabel !== prev.label || mergedLang !== prev.language || inc.url !== prev.url) {
+        bucket.subtitles.set(baseKey, {
+          ...prev,
+          ...inc,
+          label: mergedLabel,
+          language: mergedLang,
+          hasExplicitMeta: mergedExplicit,
+          source: mergedSource
+        });
+        scheduleOverlayPush(tabId);
+      }
+    }
+    return;
+  }
+
+  if (msg.type === "SKIP_SEGMENTS" && Array.isArray(msg.segments)) {
+    for (const seg of msg.segments) {
+      if (!seg || typeof seg.start !== "number" || typeof seg.end !== "number" || seg.end <= seg.start) continue;
+      const sig = `${seg.kind}|${seg.start}|${seg.end}`;
+      bucket.skipSegments.set(sig, {
+        kind: seg.kind,
+        start: seg.start,
+        end: seg.end,
+        title: seg.title || ""
+      });
+    }
+    scheduleOverlayPush(tabId);
+    return;
+  }
+
+  if (msg.type === "CHAPTER_TRACK" && typeof msg.url === "string" && msg.url) {
+    bucket.chapterTrackUrl = msg.url;
     scheduleOverlayPush(tabId);
     return;
   }
 
   if (msg.type === "FRAME_PLAYBACK" && msg.playback && msg.playback.frameUrl) {
-    bucket.framePlayback.set(msg.playback.frameUrl, msg.playback);
+    bucket.framePlayback.set(msg.playback.frameUrl, { ...msg.playback, frameId });
     updateBadge(tabId);
     return;
   }

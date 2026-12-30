@@ -25,6 +25,9 @@ jobs:
             node --check "$f"
           done
 
+      - name: Run Safari extension unit tests
+        run: node --test SafariCastExtension/Tests/*.test.mjs
+
       - name: Validate JSON manifests & ad-block rules
         run: |
           jq empty SafariCastExtension/Resources/manifest.json
@@ -40,6 +43,18 @@ jobs:
         run: |
           xcodebuild -version
           xcodebuild -showsdks
+
+      - name: Run iOS unit tests on Simulator
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | jq -r '[.devices[] | .[] | select(.isAvailable == true and (.name | startswith("iPhone")))] | first | .udid')
+          echo "Running SafariCastTests on simulator: $SIM_ID"
+          xcodebuild \
+            -project SafariCast.xcodeproj \
+            -scheme SafariCast \
+            -destination "platform=iOS Simulator,id=${SIM_ID}" \
+            -derivedDataPath build/Tests \
+            CODE_SIGNING_ALLOWED=NO \
+            test
 
       - name: Build unsigned Release app + Safari extension
         run: |

@@ -1,3 +1,4 @@
+#if canImport(MediaDevice)
 import CryptoKit
 import Darwin
 import dnssd
@@ -917,3 +918,11 @@ final class SafariCastMediaDeviceController {
         }
     }
 }
+#else
+import Foundation
+
+@main
+struct SafariCastMediaDeviceSimulatorStub {
+    static func main() {}
+}
+#endif

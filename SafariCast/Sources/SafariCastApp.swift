@@ -7,17 +7,22 @@ struct SafariCastApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(controller: controller, discovery: controller.discovery, sharePlay: controller.sharePlay)
+            RootView(
+                controller: controller,
+                discovery: controller.discovery,
+                sharePlay: controller.sharePlay,
+                skipEngine: controller.skipEngine
+            )
                 .onOpenURL { url in
                     controller.handleIncomingURL(url)
                 }
-                .onChange(of: scenePhase) { _, phase in
+                .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active {
                         controller.handleAppDidBecomeActive()
                     } else if phase == .background {
                         controller.handleAppDidEnterBackground()
                     } else if phase == .inactive {
-                        controller.flushProgressNow()
+                        controller.handleAppWillResignActive()
                     }
                 }
         }

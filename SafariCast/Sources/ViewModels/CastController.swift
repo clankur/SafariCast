@@ -32,9 +32,11 @@ final class CastController: ObservableObject {
 
     let discovery = CastDiscovery()
     let sharePlay: SharePlayCoordinator
+    let skipEngine = SkipPlaybackEngine()
     private let client = CastClient()
     private let proxy = LocalMediaProxy()
     private let keepAlive = BackgroundKeepAlive()
+    private var activeCastProxySessionId: String?
 
     private let lastDeviceKey = "SafariCast.lastDeviceId"
     private let historyKey = "SafariCast.history"
@@ -58,12 +60,17 @@ final class CastController: ObservableObject {
     private var hasRetriedWithProxy = false
     private var seekHoldTarget: Double?
     private var seekHoldUntil: Date = .distantPast
+    private var audioTrackHoldTarget: Int?
+    private var audioTrackHoldUntil: Date = .distantPast
     private var pendingSeekAfterReconnect: Double?
     private var pendingStopAfterReconnect: Bool = false
     private var lastKnownPlaybackTime: Double = 0
     private var lastProgressPersistAt: Date = .distantPast
     private var autoRecoveryCount: Int = 0
     private var lastPlayHealthyAt: Date = .distantPast
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectAttemptCount: Int = 0
+    private var explicitUserStop: Bool = false
 
     init() {
         self.sharePlay = SharePlayCoordinator(proxy: proxy)
@@ -167,6 +174,71 @@ final class CastController: ObservableObject {
             }
         }
 
+        proxy.onHeuristicSkipSegments = { [weak self] sid, heuristics in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.sharePlay.isLocalModeActive || self.activeCastProxySessionId == sid {
+                    self.skipEngine.applySubtitleHeuristics(heuristics)
+                }
+            }
+        }
+
+        proxy.onListenerEndpointChanged = { [weak self] in
+            Task { @MainActor in
+                guard let self,
+                      !self.explicitUserStop,
+                      !self.sharePlay.isLocalModeActive,
+                      self.useLocalProxy,
+                      self.isConnected,
+                      let payload = self.currentPayload,
+                      self.mediaStatus.playerState == .playing || self.mediaStatus.playerState == .buffering else { return }
+                let resumeAt = max(self.mediaStatus.currentTime, self.lastKnownPlaybackTime)
+                self.appendLog("[Cast] Proxy endpoint changed — reloading stream at \(Int(resumeAt))s")
+                self.castCurrentPayload(payload, startTime: resumeAt)
+            }
+        }
+
+        skipEngine.onLog = { [weak self] msg in
+            Task { @MainActor in self?.appendLog(msg) }
+        }
+
+        skipEngine.onSeekRequested = { [weak self] target in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.sharePlay.isLocalModeActive {
+                    self.sharePlay.seek(to: target)
+                } else {
+                    guard self.isConnected, self.mediaStatus.mediaSessionId != 0 else { return }
+                    self.seek(to: target)
+                }
+            }
+        }
+
+        skipEngine.onRequestFreshStatus = { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.sharePlay.isLocalModeActive, self.isConnected else { return }
+                self.client.refreshMediaStatus()
+            }
+        }
+
+        sharePlay.onPlaybackTick = { [weak self] cur, dur, isPlaying, allowAutoSkip in
+            Task { @MainActor in
+                self?.skipEngine.updatePlayback(
+                    currentTime: cur,
+                    duration: dur,
+                    isPlaying: isPlaying,
+                    allowAutoSkipInSession: allowAutoSkip
+                )
+            }
+        }
+
+        sharePlay.onRemotePayloadReceived = { [weak self] payload, isHost in
+            Task { @MainActor in
+                self?.currentPayload = payload
+                self?.skipEngine.prepareForPayload(payload, allowAutoSkipInSession: isHost)
+            }
+        }
+
         sharePlay.onLog = { [weak self] msg in
             Task { @MainActor in self?.appendLog(msg) }
         }
@@ -200,9 +272,40 @@ final class CastController: ObservableObject {
                 guard let self else { return }
                 self.isConnected = connected
                 self.appendLog("[Cast] \(connected ? "Connected" : "Disconnected")\(error.map { " (\($0))" } ?? "")")
+                if connected {
+                    self.reconnectTask?.cancel()
+                    self.reconnectTask = nil
+                    self.reconnectAttemptCount = 0
+                } else {
+                    // Pause extrapolated skip clock immediately when Cast socket drops
+                    if !self.sharePlay.isLocalModeActive {
+                        let dur = self.mediaStatus.duration > 0 ? self.mediaStatus.duration : (self.currentPayload?.duration ?? 0)
+                        self.skipEngine.updatePlayback(
+                            currentTime: max(self.mediaStatus.currentTime, self.lastKnownPlaybackTime),
+                            duration: dur,
+                            isPlaying: false,
+                            allowAutoSkipInSession: true
+                        )
+                    }
+                    // Auto-reconnect promptly if the socket dropped mid-playback (not after an explicit Stop)
+                    if !self.explicitUserStop,
+                       !self.sharePlay.isLocalModeActive,
+                       self.selectedDevice != nil,
+                       self.currentPayload != nil,
+                       self.mediaStatus.playerState == .playing || self.mediaStatus.playerState == .paused || self.mediaStatus.playerState == .buffering || self.mediaStatus.playerState == .loading {
+                        self.scheduleAutoReconnect()
+                    }
+                }
                 if let error {
-                    // Ignore routine POSIX ECONNABORTED (error 53) when iOS suspends an idle socket in background
-                    if !error.contains("error 53") && !error.contains("Software caused connection abort") {
+                    // Ignore routine transient POSIX socket errors when auto-reconnecting
+                    let isTransient = error.contains("error 53") || error.contains("Software caused connection abort") ||
+                        error.contains("error 57") || error.contains("Socket is not connected") ||
+                        error.contains("error 54") || error.contains("Connection reset") ||
+                        error.contains("error 32") || error.contains("Broken pipe") ||
+                        error.contains("error 60") || error.contains("timed out") ||
+                        error.contains("Cast heartbeat timeout") ||
+                        error.contains("Peer closed connection")
+                    if !isTransient || self.reconnectAttemptCount >= 4 {
                         self.errorMessage = "Cast connection error: \(error)"
                     }
                 }
@@ -247,8 +350,20 @@ final class CastController: ObservableObject {
                 let prevTime = self.mediaStatus.currentTime
                 self.mediaStatus = merged
                 let audioIds = Set(merged.audioTracks.map { $0.id })
-                self.activeAudioTrackId = merged.activeTrackIds.first(where: { audioIds.contains($0) }) ?? merged.audioTracks.first?.id
-                self.activeSubtitleTrackId = merged.activeTrackIds.first(where: { !audioIds.contains($0) })
+                let reportedAudio = merged.activeTrackIds.first(where: { audioIds.contains($0) }) ?? merged.audioTracks.first?.id
+                if let holdAudio = self.audioTrackHoldTarget {
+                    if reportedAudio == holdAudio || Date() >= self.audioTrackHoldUntil {
+                        self.audioTrackHoldTarget = nil
+                        self.activeAudioTrackId = reportedAudio
+                    } else {
+                        self.activeAudioTrackId = holdAudio
+                    }
+                } else {
+                    self.activeAudioTrackId = reportedAudio
+                }
+                // Only match SafariCast subtitle track IDs (>= subtitleTrackIdBase) so Chromecast's video track ID (e.g. 1) is never mistaken for a subtitle track!
+                let validSubIds = Set((0..<(self.currentPayload?.subtitles?.count ?? 0)).map { Self.subtitleTrackIdBase + $0 })
+                self.activeSubtitleTrackId = merged.activeTrackIds.first(where: { validSubIds.contains($0) || $0 >= Self.subtitleTrackIdBase })
 
                 if status.playerState == .playing || status.playerState == .paused || status.playerState == .buffering {
                     let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
@@ -266,7 +381,8 @@ final class CastController: ObservableObject {
                         }
                     }
                     self.keepAlive.ensureRunning()
-                    let title = self.currentPayload?.displayTitle ?? "SafariCast"
+                    let rawTitle = self.currentPayload?.displayTitle ?? "SafariCast"
+                    let title = self.skipEngine.enrichedTitle(fallback: rawTitle)
                     let devName = self.selectedDevice?.name ?? "Chromecast"
                     self.keepAlive.updateNowPlaying(
                         title: title,
@@ -275,10 +391,33 @@ final class CastController: ObservableObject {
                         currentTime: merged.currentTime,
                         isPlaying: status.playerState == .playing
                     )
+                    if !self.sharePlay.isLocalModeActive {
+                        self.skipEngine.updatePlayback(
+                            currentTime: merged.currentTime,
+                            duration: dur,
+                            isPlaying: status.playerState == .playing,
+                            allowAutoSkipInSession: true
+                        )
+                    }
                 } else if status.playerState == .idle && prevState != .idle && prevState != .unknown {
                     let resumeAt = max(prevTime, self.lastKnownPlaybackTime)
+                    if !self.sharePlay.isLocalModeActive {
+                        let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
+                        self.skipEngine.updatePlayback(
+                            currentTime: resumeAt,
+                            duration: dur,
+                            isPlaying: false,
+                            allowAutoSkipInSession: true
+                        )
+                    }
+                    let dur = status.duration > 0 ? status.duration : (self.currentPayload?.duration ?? 0)
+                    let nearEnd = dur > 60 && resumeAt >= dur - 25
                     self.appendLog("[Cast] Playback became IDLE (reason=\(status.idleReason ?? "none"), at=\(Int(resumeAt))s)")
-                    if status.idleReason == "ERROR",
+                    let isRecoverableReason = (status.idleReason == "ERROR" || status.idleReason == "INTERRUPTED" || status.idleReason == nil)
+                    if isRecoverableReason,
+                       (prevState == .playing || prevState == .buffering),
+                       !nearEnd,
+                       !self.explicitUserStop,
                        resumeAt > 10,
                        self.autoRecoveryCount < 2,
                        let payload = self.currentPayload,
@@ -295,11 +434,6 @@ final class CastController: ObservableObject {
                         }
                         self.lastKnownPlaybackTime = 0
                         self.keepAlive.stop()
-                        if !self.sharePlay.isLocalModeActive {
-                            self.proxy.stop()
-                        } else {
-                            self.proxy.clearCache()
-                        }
                     }
                 }
             }
@@ -368,7 +502,8 @@ final class CastController: ObservableObject {
         }
 
         markExtensionSetupComplete()
-        appendLog("[App] Deep link received (inlineV=\(payload.inlineManifest?.count ?? 0)B, inlineA=\(payload.inlineAudioManifest?.count ?? 0)B, subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
+        let audioSummary = (payload.audioTracks ?? []).map { "\($0.label)(\($0.language ?? "und"))" }.joined(separator: ",")
+        appendLog("[App] Deep link received (inlineV=\(payload.inlineManifest?.count ?? 0)B, inlineA=\(payload.inlineAudioManifest?.count ?? 0)B, audio=[\(audioSummary)], subs=\(payload.subtitles?.count ?? 0), ref=\(payload.referer != nil && !payload.referer!.isEmpty))")
 
         // If a SharePlay session is already active, handle refresh or live episode switch!
         if sharePlay.isSharePlayActive {
@@ -401,6 +536,7 @@ final class CastController: ObservableObject {
         pendingBlockedLocalAction = nil
         currentPayload = payload
         saveToHistory(payload)
+        skipEngine.prepareForPayload(payload, allowAutoSkipInSession: true)
         let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
         sharePlay.watchLocally(payload: payload, startTime: resumeStart)
     }
@@ -415,6 +551,7 @@ final class CastController: ObservableObject {
         pendingBlockedLocalAction = nil
         currentPayload = payload
         saveToHistory(payload)
+        skipEngine.prepareForPayload(payload, allowAutoSkipInSession: true)
         let resumeStart = startTime ?? savedProgress(for: payload)?.position ?? 0
         sharePlay.startSharePlay(payload: payload, startTime: resumeStart)
     }
@@ -450,9 +587,11 @@ final class CastController: ObservableObject {
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
         pendingStopAfterReconnect = false
+        explicitUserStop = false
         lastKnownPlaybackTime = targetStart
         errorMessage = nil
         saveToHistory(payload)
+        skipEngine.prepareForPayload(payload, allowAutoSkipInSession: true)
 
         if selectedDevice?.id == device.id && isConnected {
             pendingAutoCastAfterConnect = false
@@ -470,6 +609,14 @@ final class CastController: ObservableObject {
             pendingAutoCastAfterConnect = true
             pendingStartTime = targetStart
             pendingAutoResumed = false
+            keepAlive.start(
+                title: skipEngine.enrichedTitle(fallback: payload.displayTitle),
+                subtitle: device.name,
+                duration: payload.duration ?? 0,
+                currentTime: targetStart,
+                isPlaying: true,
+                artworkURL: skipEngine.enrichedArtworkURL(fallback: payload.artworkURL)
+            )
             client.connect(to: device, stopPreviousApp: switchingTV && !wasLocal)
         }
     }
@@ -543,6 +690,7 @@ final class CastController: ObservableObject {
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
         pendingStopAfterReconnect = false
+        explicitUserStop = false
         lastKnownPlaybackTime = effectiveStart
         pendingStartTime = effectiveStart
         pendingAutoResumed = autoResumed
@@ -550,6 +698,7 @@ final class CastController: ObservableObject {
         lastPlayHealthyAt = .distantPast
         errorMessage = nil
         saveToHistory(payload)
+        skipEngine.prepareForPayload(payload, allowAutoSkipInSession: true)
 
         // Only honor payload.deviceId on a fresh Safari deep link — never let a stale saved deviceId
         // hijack the user back to an old TV when switching TVs or playing from Recent!
@@ -598,6 +747,16 @@ final class CastController: ObservableObject {
             statusBanner = "Connecting to \(device.name)..."
             statusBannerIsSuccess = false
             showRestartInBanner = false
+            // Activate background keep-alive eagerly while still in foreground so locking or
+            // switching apps during TCP/TLS connect cannot block AVAudioSession activation.
+            keepAlive.start(
+                title: skipEngine.enrichedTitle(fallback: payload.displayTitle),
+                subtitle: device.name,
+                duration: payload.duration ?? 0,
+                currentTime: effectiveStart,
+                isPlaying: true,
+                artworkURL: skipEngine.enrichedArtworkURL(fallback: payload.artworkURL)
+            )
             client.connect(to: device)
         } else {
             pendingStartTime = 0
@@ -631,6 +790,7 @@ final class CastController: ObservableObject {
                 audioPlaylistURL: payload.audioPlaylistURL,
                 audioTracks: proxyAudioTracks
             )
+            activeCastProxySessionId = sid
             let hasInlineAudio = (payload.inlineAudioManifest?.isEmpty == false) ||
                 proxyAudioTracks.contains(where: { $0.inlineManifest?.isEmpty == false })
 
@@ -655,15 +815,17 @@ final class CastController: ObservableObject {
             }
 
             if !isAudioOnlyReceiver, let subs = payload.subtitles {
-                for (i, sub) in subs.enumerated() {
+                let rankedSubs = SubtitleTrack.rankedForEnglishDefault(subs)
+                for (i, sub) in rankedSubs.enumerated() {
                     if let pSub = proxy.proxiedURL(for: sub.url, sessionId: sid, forceExtension: "vtt") {
-                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: pSub, label: sub.label, language: sub.language ?? "en"))
+                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: pSub, label: sub.label, language: sub.language ?? "und"))
                     }
                 }
             }
         } else {
             finalURL = payload.url
             if !isAudioOnlyReceiver, let subs = payload.subtitles, !subs.isEmpty {
+                let rankedSubs = SubtitleTrack.rankedForEnglishDefault(subs)
                 // Always proxy subtitles for CORS + .srt/.ass -> .vtt conversion when LAN proxy is available
                 if proxy.startIfNeeded() {
                     let sid = proxy.registerSession(
@@ -672,13 +834,14 @@ final class CastController: ObservableObject {
                         cookies: payload.cookies,
                         inlineBaseURL: payload.url
                     )
-                    for (i, sub) in subs.enumerated() {
+                    activeCastProxySessionId = sid
+                    for (i, sub) in rankedSubs.enumerated() {
                         let subURL = proxy.proxiedURL(for: sub.url, sessionId: sid, kind: "vtt") ?? sub.url
-                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: subURL, label: sub.label, language: sub.language ?? "en"))
+                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: subURL, label: sub.label, language: sub.language ?? "und"))
                     }
                 } else {
-                    for (i, sub) in subs.enumerated() {
-                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: sub.url, label: sub.label, language: sub.language ?? "en"))
+                    for (i, sub) in rankedSubs.enumerated() {
+                        resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: sub.url, label: sub.label, language: sub.language ?? "und"))
                     }
                 }
             }
@@ -696,23 +859,25 @@ final class CastController: ObservableObject {
             showRestartInBanner = false
         }
         mediaStatus.playerState = .loading
+        let castTitle = skipEngine.enrichedTitle(fallback: payload.displayTitle)
+        let castArtwork = skipEngine.enrichedArtworkURL(fallback: payload.artworkURL)
         client.loadMedia(
             contentURL: finalURL,
             contentType: payload.inferredContentType,
-            title: payload.displayTitle,
-            artworkURL: payload.artworkURL,
+            title: castTitle,
+            artworkURL: castArtwork,
             subtitles: resolvedSubs,
             subtitleStyle: subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale),
             startTime: startTime
         )
 
         keepAlive.start(
-            title: payload.displayTitle,
+            title: castTitle,
             subtitle: selectedDevice?.name ?? "Chromecast",
             duration: payload.duration ?? 0,
             currentTime: startTime,
             isPlaying: true,
-            artworkURL: payload.artworkURL
+            artworkURL: castArtwork
         )
     }
 
@@ -726,13 +891,19 @@ final class CastController: ObservableObject {
             subtitle: selectedDevice?.name ?? "Chromecast",
             duration: dur,
             currentTime: cur,
-            isPlaying: playing,
-            force: true
+            isPlaying: playing
         )
     }
 
     func play() {
+        // If Chromecast is idle or lost its mediaSessionId, reload from last known position instead of dropping PLAY!
+        if (mediaStatus.playerState == .idle || mediaStatus.mediaSessionId == 0), let payload = currentPayload {
+            let resumeAt = max(mediaStatus.currentTime, lastKnownPlaybackTime)
+            startCasting(payload: payload, startTime: resumeAt)
+            return
+        }
         mediaStatus.playerState = .playing
+        keepAlive.ensureRunning(reason: "play")
         syncNowPlaying(isPlayingOverride: true)
         client.play()
     }
@@ -758,6 +929,10 @@ final class CastController: ObservableObject {
     func seek(to seconds: Double) {
         let maxDur = mediaStatus.duration > 0 ? mediaStatus.duration : (currentPayload?.duration ?? 0)
         let clamped = maxDur > 0 ? min(maxDur, max(0, seconds)) : max(0, seconds)
+        if mediaStatus.playerState == .idle && mediaStatus.mediaSessionId == 0, let payload = currentPayload {
+            startCasting(payload: payload, startTime: clamped)
+            return
+        }
         seekHoldTarget = clamped
         seekHoldUntil = Date().addingTimeInterval(3.0)
         mediaStatus.currentTime = clamped
@@ -800,9 +975,14 @@ final class CastController: ObservableObject {
         client.setMuted(next)
     }
 
+    private func preservedNonAudioSubTrackIds() -> [Int] {
+        let audioIds = Set(mediaStatus.audioTracks.map { $0.id })
+        return mediaStatus.activeTrackIds.filter { !audioIds.contains($0) && $0 < Self.subtitleTrackIdBase }
+    }
+
     func selectSubtitle(trackId: Int?) {
         activeSubtitleTrackId = trackId
-        var ids: [Int] = []
+        var ids = preservedNonAudioSubTrackIds()
         if let audioId = activeAudioTrackId { ids.append(audioId) }
         if let subId = trackId { ids.append(subId) }
         let style = trackId != nil ? subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale) : nil
@@ -811,9 +991,16 @@ final class CastController: ObservableObject {
 
     func selectAudioTrack(trackId: Int) {
         activeAudioTrackId = trackId
-        var ids: [Int] = [trackId]
-        if let subId = activeSubtitleTrackId { ids.append(subId) }
-        let style = activeSubtitleTrackId != nil ? subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale) : nil
+        audioTrackHoldTarget = trackId
+        audioTrackHoldUntil = Date().addingTimeInterval(2.5)
+        var ids = preservedNonAudioSubTrackIds()
+        ids.append(trackId)
+        if let subId = activeSubtitleTrackId, subId >= Self.subtitleTrackIdBase {
+            ids.append(subId)
+        }
+        let style = (activeSubtitleTrackId ?? 0) >= Self.subtitleTrackIdBase
+            ? subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale)
+            : nil
         client.setActiveTracks(ids, style: style)
     }
 
@@ -835,11 +1022,13 @@ final class CastController: ObservableObject {
         }
         pendingAutoCastAfterConnect = false
         pendingSeekAfterReconnect = nil
+        explicitUserStop = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        activeCastProxySessionId = nil
+        skipEngine.resetSession()
         autoRecoveryCount = 2 // Prevent idle-error auto-recovery from restarting after an explicit stop
         keepAlive.stop()
-        if !sharePlay.isLocalModeActive {
-            proxy.stop()
-        }
         mediaStatus.playerState = .idle
         statusBannerIsSuccess = false
         showRestartInBanner = false
@@ -854,17 +1043,45 @@ final class CastController: ObservableObject {
     }
 
     func handleAppDidBecomeActive() {
-        client.setBackgroundMode(false)
+        if !sharePlay.isLocalModeActive && currentPayload != nil && !explicitUserStop {
+            keepAlive.ensureRunning(reason: "foreground")
+            if useLocalProxy {
+                proxy.ensureListening()
+            }
+        }
         reconnectIfNeeded()
-        discovery.startIfNeeded()
+    }
+
+    func handleAppWillResignActive() {
+        flushProgressNow()
+        if !sharePlay.isLocalModeActive && currentPayload != nil && !explicitUserStop && !keepAlive.isPlaying {
+            keepAlive.ensureRunning(reason: "willResignActive")
+        }
     }
 
     func handleAppDidEnterBackground() {
         flushProgressNow()
-        client.setBackgroundMode(true)
-        // Stop mDNS Bonjour browsing in background unless actively waiting to discover a requested TV
-        if pendingRequestedDeviceId == nil {
-            discovery.stop()
+        if !sharePlay.isLocalModeActive && currentPayload != nil && !explicitUserStop {
+            appendLog("[App] Backgrounded (\(keepAlive.debugSummary))")
+        }
+    }
+
+    private func scheduleAutoReconnect() {
+        guard reconnectTask == nil, reconnectAttemptCount < 5 else { return }
+        let delays: [UInt64] = [1_500_000_000, 3_000_000_000, 6_000_000_000, 10_000_000_000, 15_000_000_000]
+        let delay = delays[min(reconnectAttemptCount, delays.count - 1)]
+        reconnectAttemptCount += 1
+        let attempt = reconnectAttemptCount
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self else { return }
+                self.reconnectTask = nil
+                guard !self.isConnected, !self.explicitUserStop, let device = self.selectedDevice else { return }
+                self.appendLog("[Cast] Auto-reconnecting to \(device.name) (attempt \(attempt)/5)...")
+                self.client.connect(to: device)
+            }
         }
     }
 
@@ -926,9 +1143,8 @@ final class CastController: ObservableObject {
             }
             return
         }
-        let shouldPersist = forcePersist || Date().timeIntervalSince(lastProgressPersistAt) >= 30.0
-        if shouldPersist {
-            savedProgress[key] = SavedPlaybackProgress(position: position, duration: duration, updatedAt: Date())
+        savedProgress[key] = SavedPlaybackProgress(position: position, duration: duration, updatedAt: Date())
+        if forcePersist || Date().timeIntervalSince(lastProgressPersistAt) >= 5.0 {
             persistSavedProgress()
         }
     }

@@ -4,11 +4,13 @@ struct RootView: View {
     @ObservedObject var controller: CastController
     @ObservedObject var discovery: CastDiscovery
     @ObservedObject var sharePlay: SharePlayCoordinator
+    @ObservedObject var skipEngine: SkipPlaybackEngine
 
     @State private var isScrubbing: Bool = false
     @State private var scrubPosition: Double = 0
     @State private var showSubtitleSheet: Bool = false
     @State private var showAudioSheet: Bool = false
+    @State private var showSkipSheet: Bool = false
     @State private var showSetupSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showCastLinkSheet: Bool = false
@@ -40,6 +42,17 @@ struct RootView: View {
                     .ignoresSafeArea()
                 if sharePlay.isWaitingForHostStream {
                     waitingOverlay
+                }
+                if let activeSeg = skipEngine.activeSegment {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            floatingSkipPill(for: activeSeg)
+                        }
+                        .padding(.trailing, 24)
+                        .padding(.bottom, 58)
+                    }
                 }
             }
             .sheet(item: $sharePlay.shareSheetActivity) { activity in
@@ -155,6 +168,7 @@ struct RootView: View {
                 .sheet(isPresented: $showSettingsSheet) {
                     SettingsSheet(
                         controller: controller,
+                        skipEngine: skipEngine,
                         quickSkipSeconds: $quickSkipSeconds,
                         isExtensionEnabled: controller.isExtensionSetupComplete,
                         onOpenSetupGuide: {
@@ -164,6 +178,9 @@ struct RootView: View {
                             }
                         }
                     )
+                }
+                .sheet(isPresented: $showSkipSheet) {
+                    SkipChaptersSheet(controller: controller, skipEngine: skipEngine)
                 }
                 .sheet(isPresented: $showSetupSheet) {
                     SafariSetupSheet(
@@ -232,6 +249,17 @@ struct RootView: View {
                 EmbeddedAVPlayerView(player: sharePlay.player)
                 if sharePlay.isWaitingForHostStream {
                     waitingOverlay
+                }
+                if let activeSeg = skipEngine.activeSegment {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            floatingSkipPill(for: activeSeg)
+                        }
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 50)
+                    }
                 }
             }
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -351,6 +379,16 @@ struct RootView: View {
 
                 Spacer()
 
+                if let activeSeg = skipEngine.activeSegment {
+                    HStack {
+                        Spacer()
+                        floatingSkipPill(for: activeSeg)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
                 // Bottom interactive scrubber + timestamps
                 VStack(spacing: 4) {
                     GeometryReader { geo in
@@ -360,6 +398,17 @@ struct RootView: View {
                             Capsule()
                                 .fill(Color.white.opacity(0.28))
                                 .frame(height: 4)
+                            if duration > 1 {
+                                ForEach(skipEngine.segments) { seg in
+                                    let startFrac = min(1, max(0, seg.startTime / duration))
+                                    let endFrac = min(1, max(startFrac, seg.endTime / duration))
+                                    let segW = max(3, (endFrac - startFrac) * width)
+                                    Capsule()
+                                        .fill(seg.kind.markerColor.opacity(0.88))
+                                        .frame(width: segW, height: 5)
+                                        .offset(x: startFrac * width)
+                                }
+                            }
                             Capsule()
                                 .fill(Color.accentColor)
                                 .frame(width: thumbX, height: 4)
@@ -428,7 +477,7 @@ struct RootView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                if let artStr = payload.artworkURL, let artURL = URL(string: artStr) {
+                if let artStr = skipEngine.enrichedArtworkURL(fallback: payload.artworkURL), let artURL = URL(string: artStr) {
                     AsyncImage(url: artURL) { phase in
                         if case .success(let img) = phase {
                             img
@@ -442,6 +491,33 @@ struct RootView: View {
             }
         }
         .clipped()
+    }
+
+    private func floatingSkipPill(for segment: SkipSegment) -> some View {
+        Button {
+            skipEngine.skipActiveSegment()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "forward.end.fill")
+                    .font(.caption.weight(.bold))
+                Text(segment.kind.skipActionLabel)
+                    .font(.caption.weight(.bold))
+                Text("→ \(SkipSegment.formatTimestamp(segment.endTime))")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.82))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.78), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(segment.kind.markerColor.opacity(0.85), lineWidth: 1.2)
+            )
+            .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(segment.kind.skipActionLabel) to \(SkipSegment.formatTimestamp(segment.endTime))")
     }
 
     private func flashGesture(_ label: String) {
@@ -463,7 +539,7 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 12) {
             // Title + clean metadata line
             VStack(alignment: .leading, spacing: 4) {
-                Text(payload.displayTitle)
+                Text(skipEngine.enrichedTitle(fallback: payload.displayTitle))
                     .font(.title3.weight(.bold))
                     .lineLimit(2)
 
@@ -498,62 +574,78 @@ struct RootView: View {
                 }
             }
 
-            // Single YouTube-style horizontal control pill bar
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    outputDestinationMenu(for: payload)
+            // Wrapping control pill bar: stays single-row on iPad and wraps cleanly on iPhone so CC & Audio never hide off-screen!
+            PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                outputDestinationMenu(for: payload)
+                    .fixedSize()
 
-                    if quickSkipSeconds > 0 {
+                if !sharePlay.isLocalModeActive {
+                    let audioTracks = controller.mediaStatus.audioTracks
+                    if audioTracks.count > 1 {
                         Button {
-                            if sharePlay.isLocalModeActive {
-                                sharePlay.seekRelative(Double(quickSkipSeconds))
-                            } else {
-                                controller.seekRelative(Double(quickSkipSeconds))
-                            }
+                            showAudioSheet = true
                         } label: {
-                            Label("+\(quickSkipSeconds)s", systemImage: "goforward")
-                                .font(.subheadline.monospacedDigit().weight(.semibold))
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
-                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                            let activeName = audioTracks.first(where: { $0.id == controller.activeAudioTrackId })?.displayLabel
+                            HStack(spacing: 6) {
+                                Image(systemName: "waveform")
+                                Text(activeName ?? "Audio")
+                                    .lineLimit(1)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .fixedSize()
                     }
 
-                    if !sharePlay.isLocalModeActive {
-                        let subCount = payload.subtitles?.count ?? 0
-                        if subCount > 0 {
-                            Button {
-                                showSubtitleSheet = true
-                            } label: {
-                                Label(
-                                    controller.activeSubtitleTrackId == nil ? "CC (\(subCount))" : "CC On",
-                                    systemImage: controller.activeSubtitleTrackId == nil ? "captions.bubble" : "captions.bubble.fill"
-                                )
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(controller.activeSubtitleTrackId == nil ? Color.primary : Color.accentColor)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
-                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                    let subCount = payload.subtitles?.count ?? 0
+                    if subCount > 0 {
+                        Button {
+                            showSubtitleSheet = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: controller.activeSubtitleTrackId == nil ? "captions.bubble" : "captions.bubble.fill")
+                                Text(controller.activeSubtitleTrackId == nil ? "CC (\(subCount))" : "CC On")
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(controller.activeSubtitleTrackId == nil ? Color.primary : Color.accentColor)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                         }
-
-                        let audioTracks = controller.mediaStatus.audioTracks
-                        if audioTracks.count > 1 {
-                            Button {
-                                showAudioSheet = true
-                            } label: {
-                                let activeName = audioTracks.first(where: { $0.id == controller.activeAudioTrackId })?.displayLabel
-                                Label(activeName ?? "Audio", systemImage: "waveform")
-                                    .font(.subheadline.weight(.semibold))
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 8)
-                                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
                     }
+                }
+
+                if skipEngine.preferences.lookupEnabled {
+                    skipMetadataPill
+                        .fixedSize()
+                }
+
+                if quickSkipSeconds > 0 {
+                    Button {
+                        if sharePlay.isLocalModeActive {
+                            sharePlay.seekRelative(Double(quickSkipSeconds))
+                        } else {
+                            controller.seekRelative(Double(quickSkipSeconds))
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "goforward")
+                            Text("+\(quickSkipSeconds)s")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
                 }
             }
 
@@ -618,6 +710,49 @@ struct RootView: View {
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
             }
         }
+    }
+
+    @ViewBuilder
+    private var skipMetadataPill: some View {
+        let count = skipEngine.segments.count
+        Button {
+            showSkipSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                if case .searching = skipEngine.lookupState {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Matching…")
+                } else if count > 0 {
+                    Image(systemName: "forward.end.fill")
+                    Text(skipSummaryPillLabel)
+                } else {
+                    Image(systemName: "sparkle.magnifyingglass")
+                    Text("Skip Lookup")
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(count > 0 ? Color.accentColor : Color.primary)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .background(
+                count > 0 ? Color.accentColor.opacity(0.14) : Color(.secondarySystemGroupedBackground),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var skipSummaryPillLabel: String {
+        let kinds = skipEngine.segments.map(\.kind)
+        var tags: [String] = []
+        if kinds.contains(.recap) { tags.append("Recap") }
+        if kinds.contains(.opening) { tags.append("OP") }
+        if kinds.contains(.ending) { tags.append("ED") }
+        if tags.isEmpty {
+            return "Skips (\(skipEngine.segments.count))"
+        }
+        return tags.joined(separator: " · ")
     }
 
     /// Single unified destination pill: switch seamlessly between Chromecast TVs and SharePlay / This Device!
@@ -706,6 +841,17 @@ struct RootView: View {
 
     @ViewBuilder
     private var statusAndErrorBanners: some View {
+        if let undo = skipEngine.lastAutoSkipUndo {
+            bannerView(
+                text: "Skipped \(undo.segment.kind.displayLabel) → \(SkipSegment.formatTimestamp(undo.segment.endTime))",
+                tint: undo.segment.kind.markerColor,
+                icon: "forward.end.fill",
+                actionTitle: "Undo",
+                onAction: { skipEngine.undoLastAutoSkip() },
+                onDismiss: { skipEngine.dismissUndoBanner() }
+            )
+        }
+
         if let blockedHost = controller.blockedLocalNetworkHost {
             HStack(spacing: 10) {
                 Image(systemName: "network.badge.shield.half.filled")
@@ -1174,6 +1320,50 @@ struct RootView: View {
     }
 }
 
+struct PillFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + horizontalSpacing
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + horizontalSpacing
+        }
+    }
+}
+
 struct SubtitlePickerSheet: View {
     @ObservedObject var controller: CastController
     @Environment(\.dismiss) private var dismiss
@@ -1359,6 +1549,7 @@ struct CastLinkSheet: View {
 
 struct SettingsSheet: View {
     @ObservedObject var controller: CastController
+    @ObservedObject var skipEngine: SkipPlaybackEngine
     @Binding var quickSkipSeconds: Int
     var isExtensionEnabled: Bool
     var onOpenSetupGuide: () -> Void
@@ -1423,6 +1614,23 @@ struct SettingsSheet: View {
                     Text("Subtitle Appearance")
                 } footer: {
                     Text("Uses a clean sans-serif font with no dark box by default. Changes apply live to your TV.")
+                }
+
+                Section {
+                    Toggle("Smart Skip Lookup", isOn: $skipEngine.preferences.lookupEnabled)
+                    if skipEngine.preferences.lookupEnabled {
+                        Toggle("Auto-Skip Opening", isOn: $skipEngine.preferences.autoSkipOpening)
+                        Toggle("Auto-Skip Ending", isOn: $skipEngine.preferences.autoSkipEnding)
+                        Toggle("Auto-Skip Recap", isOn: $skipEngine.preferences.autoSkipRecap)
+                        Toggle("Clean Show Title & Artwork", isOn: $skipEngine.preferences.enrichTitleAndArtwork)
+                        if controller.allowLocalNetworkStreams {
+                            Toggle("Lookup Titles on Home Network", isOn: $skipEngine.preferences.allowExternalLookupForLAN)
+                        }
+                    }
+                } header: {
+                    Text("Opening & Ending Skip")
+                } footer: {
+                    Text("Automatically detects exact opening, ending, and recap timestamps from embedded player chapters, AniSkip (Anime), IntroDB (TV & Movies), and local ASS subtitles. Auto-Skip is opt-in and shows an Undo button.")
                 }
 
                 Section {
@@ -1497,7 +1705,8 @@ struct SettingsSheet: View {
                                     if let p = controller.currentPayload {
                                         lines.append("URL: \(p.url)")
                                         if let r = p.referer, !r.isEmpty { lines.append("Referer: \(r)") }
-                                        lines.append("InlineV: \(p.inlineManifest?.count ?? 0)B, InlineA: \(p.inlineAudioManifest?.count ?? 0)B, Subs: \(p.subtitles?.count ?? 0)")
+                                        let audDesc = (p.audioTracks ?? []).map { "\($0.label)(\($0.language ?? "und"),\($0.inlineManifest?.count ?? 0)B)" }.joined(separator: ", ")
+                                        lines.append("InlineV: \(p.inlineManifest?.count ?? 0)B, InlineA: \(p.inlineAudioManifest?.count ?? 0)B, AudioTracks: \(p.audioTracks?.count ?? 0) [\(audDesc)], CastAudio: \(controller.mediaStatus.audioTracks.count), Subs: \(p.subtitles?.count ?? 0)")
                                     }
                                     lines.append(contentsOf: controller.debugLogs)
                                     UIPasteboard.general.string = lines.joined(separator: "\n")
