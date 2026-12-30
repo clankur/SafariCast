@@ -12,6 +12,7 @@ final class CastLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(CastClient.tcpKeepaliveIdleSeconds, 10)
         XCTAssertEqual(CastClient.heartbeatIntervalSeconds, 5.0)
         XCTAssertEqual(CastClient.statusPollIntervalSeconds, 2.0)
+        XCTAssertEqual(CastClient.maxMissedHeartbeats, 4)
     }
 
     func testCastDiscoveryIncludesPeerToPeer() {
@@ -228,6 +229,139 @@ final class CastLifecycleRegressionTests: XCTestCase {
             }),
             "Pending LOAD must automatically replay onto the relaunched receiver transport"
         )
+
+        // Relaunched CC1AD845 may reuse the same mediaSessionId (e.g. 7) — it must NOT be fenced off!
+        let drainBeforeRelaunch = expectation(description: "Drain prior main-queue statuses before relaunch check")
+        DispatchQueue.main.async { drainBeforeRelaunch.fulfill() }
+        wait(for: [drainBeforeRelaunch], timeout: 2.0)
+
+        var relaunchedStatuses: [CastMediaStatus] = []
+        client.onMediaStatus = { relaunchedStatuses.append($0) }
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: "tid-fresh",
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": 7,
+                    "playerState": "PLAYING",
+                    "currentTime": 0.5,
+                    "media": ["contentId": "https://cdn.example/new-video.m3u8", "duration": 600.0]
+                ]]
+            ]
+        )
+        let drain = expectation(description: "Drain main queue after relaunched status")
+        DispatchQueue.main.async { drain.fulfill() }
+        wait(for: [drain], timeout: 2.0)
+        XCTAssertEqual(relaunchedStatuses.count, 1, "New video on relaunched CC1AD845 reusing mediaSessionId must not be fenced")
+        XCTAssertEqual(relaunchedStatuses.first?.playerState, .playing)
+    }
+
+    func testCastClientFencesStaleVideoAfterFreshReconnectWhereCurrentMediaSessionWasZero() {
+        let client = CastClient()
+        var sentMessages: [(ns: String, dest: String, type: String)] = []
+        client.testSendInterceptor = { ns, dest, payload in
+            sentMessages.append((ns, dest, (payload["type"] as? String) ?? ""))
+        }
+
+        var receivedStatuses: [CastMediaStatus] = []
+        client.onMediaStatus = { receivedStatuses.append($0) }
+
+        // Fresh reconnect: CastClient has currentMediaSessionId == 0 and queues LOAD for Video 2
+        client.loadMedia(
+            contentURL: "https://cdn.example/video-2.m3u8",
+            contentType: "application/x-mpegurl",
+            title: "Video 2",
+            subtitles: []
+        )
+        client.flushQueueForTesting()
+
+        // RECEIVER_STATUS attaches to existing CC1AD845 transport (still playing Video 1) and fires pendingLoad
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.receiver",
+            payload: [
+                "type": "RECEIVER_STATUS",
+                "status": [
+                    "applications": [[
+                        "appId": CastClient.defaultMediaReceiverAppId,
+                        "transportId": "tid-existing",
+                        "sessionId": "sess-existing"
+                    ]]
+                ]
+            ]
+        )
+        XCTAssertTrue(sentMessages.contains(where: { $0.dest == "tid-existing" && $0.type == "LOAD" }))
+
+        // Stale Video 1 PLAYING status (different contentId), follow-up poll without media, and IDLE(INTERRUPTED) must all be fenced!
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: "tid-existing",
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": 1,
+                    "playerState": "PLAYING",
+                    "currentTime": 420.0,
+                    "media": ["contentId": "https://cdn.example/video-1.m3u8", "duration": 1440.0]
+                ]]
+            ]
+        )
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: "tid-existing",
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": 1,
+                    "playerState": "PLAYING",
+                    "currentTime": 421.0
+                ]]
+            ]
+        )
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: "tid-existing",
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": 1,
+                    "playerState": "IDLE",
+                    "idleReason": "INTERRUPTED",
+                    "currentTime": 421.0
+                ]]
+            ]
+        )
+
+        let drain1 = expectation(description: "Drain main queue after fenced Video 1 statuses")
+        DispatchQueue.main.async { drain1.fulfill() }
+        wait(for: [drain1], timeout: 2.0)
+        XCTAssertTrue(receivedStatuses.isEmpty, "Stale Video 1 PLAYING/INTERRUPTED after fresh reconnect must be fenced")
+
+        // Real Video 2 status arrives and must be delivered
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: "tid-existing",
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": 2,
+                    "playerState": "PLAYING",
+                    "currentTime": 0.2,
+                    "media": ["contentId": "https://cdn.example/video-2.m3u8", "duration": 1800.0]
+                ]]
+            ]
+        )
+        let drain2 = expectation(description: "Drain main queue after Video 2 status")
+        DispatchQueue.main.async { drain2.fulfill() }
+        wait(for: [drain2], timeout: 2.0)
+        XCTAssertEqual(receivedStatuses.count, 1)
+        XCTAssertEqual(receivedStatuses.first?.mediaSessionId, 2)
+        XCTAssertEqual(receivedStatuses.first?.playerState, .playing)
     }
 
     @MainActor
@@ -302,10 +436,11 @@ final class CastLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(loadedContentIDs.last, "https://cdn.example/episode-2.mp4")
 
         // If client socket already became nil before onConnectionStateChange(false) reached MainActor,
-        // startCasting must detect !client.hasActiveConnection and arm reconnect instead of dropping LOAD.
+        // startCasting must detect !client.hasActiveConnection, clear stale isConnected, and arm reconnect.
         controller.client.testSendInterceptor = nil
         controller.isConnected = true
         controller.startCasting(payload: video2, startTime: 0, honorPayloadDevice: true)
+        XCTAssertFalse(controller.isConnected, "startCasting must clear stale isConnected while reconnecting")
         XCTAssertEqual(controller.statusBanner, "Connecting to Living Room TV...")
         controller.client.disconnect()
     }

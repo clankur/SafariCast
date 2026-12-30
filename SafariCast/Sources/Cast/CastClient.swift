@@ -35,6 +35,7 @@ final class CastClient {
     private var currentMediaSessionId: Int = 0
     private var supersededMediaSessionId: Int = 0
     private var pendingLoadRequestId: Int = 0
+    private var pendingLoadContentURL: String?
     private var pendingLoad: (() -> Void)?
     private var pendingLoadRetry: (() -> Void)?
     private var pendingSeekTime: Double?
@@ -153,6 +154,7 @@ final class CastClient {
         currentMediaSessionId = 0
         supersededMediaSessionId = 0
         pendingLoadRequestId = 0
+        pendingLoadContentURL = nil
         pendingLoad = nil
         pendingLoadRetry = nil
         loadInFlightUntil = .distantPast
@@ -186,6 +188,7 @@ final class CastClient {
         currentMediaSessionId = 0
         supersededMediaSessionId = 0
         pendingLoadRequestId = 0
+        pendingLoadContentURL = nil
         pendingLoad = nil
         pendingLoadRetry = nil
         loadInFlightUntil = .distantPast
@@ -238,6 +241,7 @@ final class CastClient {
             self.loadConfirmWorkItem = nil
             self.supersededMediaSessionId = 0
             self.pendingLoadRequestId = 0
+            self.pendingLoadContentURL = nil
             self.loadInFlightUntil = .distantPast
             self.targetAppId = Self.castStreamingAudioAppId
             self.statusPollTimer?.cancel()
@@ -372,6 +376,7 @@ final class CastClient {
                         payload["activeTrackIds"] = activeIds
                     }
                     self.pendingLoadRequestId = reqId
+                    self.pendingLoadContentURL = contentURL
                     self.loadInFlightUntil = Date().addingTimeInterval(6.0)
                     self.pendingLoadRetry = allowRelaunchOnClose ? makePerformLoad(allowRelaunchOnClose: false) : nil
                     self.sendJSON(namespace: self.nsMedia, destination: tid, payload: payload)
@@ -427,6 +432,7 @@ final class CastClient {
             self.pendingLoadRetry = nil
             self.supersededMediaSessionId = 0
             self.pendingLoadRequestId = 0
+            self.pendingLoadContentURL = nil
             self.loadInFlightUntil = .distantPast
             self.pendingSeekTime = nil
             var sent = false
@@ -788,6 +794,7 @@ final class CastClient {
                     appTransportId = nil
                     appSessionId = nil
                     currentMediaSessionId = 0
+                    supersededMediaSessionId = 0
                     if let retryLoad = pendingLoadRetry {
                         pendingLoadRetry = nil
                         pendingLoad = retryLoad
@@ -883,6 +890,7 @@ final class CastClient {
                     appTransportId = nil
                     appSessionId = nil
                     currentMediaSessionId = 0
+                    supersededMediaSessionId = 0
                     if let retryLoad = pendingLoadRetry, pendingLoad == nil {
                         loadConfirmWorkItem?.cancel()
                         loadConfirmWorkItem = nil
@@ -919,19 +927,34 @@ final class CastClient {
                 let msgRequestId = (json["requestId"] as? NSNumber)?.intValue ?? 0
                 if let first = statuses.first {
                     let incomingSid = (first["mediaSessionId"] as? NSNumber)?.intValue ?? 0
-                    // Fence off stale polls and IDLE(INTERRUPTED) teardown notices from the
-                    // previous video while a replacement LOAD is still in flight.
-                    if Date() < loadInFlightUntil,
-                       supersededMediaSessionId != 0,
-                       incomingSid == supersededMediaSessionId,
-                       msgRequestId != pendingLoadRequestId {
-                        return
+                    // Fence off stale polls and IDLE(INTERRUPTED/CANCELLED) teardown notices from the
+                    // previous video while a replacement LOAD is still in flight (including after a fresh
+                    // reconnect where currentMediaSessionId started at 0).
+                    if Date() < loadInFlightUntil, msgRequestId != pendingLoadRequestId {
+                        if supersededMediaSessionId != 0 && incomingSid == supersededMediaSessionId {
+                            return
+                        }
+                        let incomingState = (first["playerState"] as? String)?.uppercased()
+                        let incomingIdleReason = (first["idleReason"] as? String)?.uppercased()
+                        if incomingState == "IDLE" && (incomingIdleReason == "INTERRUPTED" || incomingIdleReason == "CANCELLED") {
+                            return
+                        }
+                        if let expectedURL = pendingLoadContentURL,
+                           let incomingMedia = first["media"] as? [String: Any],
+                           let incomingURL = incomingMedia["contentId"] as? String,
+                           incomingURL != expectedURL {
+                            if incomingSid != 0 {
+                                supersededMediaSessionId = incomingSid
+                            }
+                            return
+                        }
                     }
                     loadConfirmWorkItem?.cancel()
                     loadConfirmWorkItem = nil
                     loadInFlightUntil = .distantPast
                     supersededMediaSessionId = 0
                     pendingLoadRequestId = 0
+                    pendingLoadContentURL = nil
                     pendingLoadRetry = nil
                     if let sid = (first["mediaSessionId"] as? NSNumber)?.intValue {
                         currentMediaSessionId = sid
@@ -993,6 +1016,7 @@ final class CastClient {
                     self.loadInFlightUntil = .distantPast
                     self.supersededMediaSessionId = 0
                     self.pendingLoadRequestId = 0
+                    self.pendingLoadContentURL = nil
                     self.pendingLoadRetry = nil
                 }
                 if type == "INVALID_REQUEST" && reason == "INVALID_MEDIA_SESSION_ID" {

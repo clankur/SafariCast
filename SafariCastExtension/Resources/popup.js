@@ -298,6 +298,9 @@ function renderStreams(data) {
   const otherList = document.getElementById("otherList");
 
   if (!currentStreams.length) {
+    heroBuildSeq += 1;
+    preparedHeroDeepLink = "";
+    preparedHeroKey = "";
     emptyState.classList.remove("hidden");
     heroSection.classList.add("hidden");
     otherSection.classList.add("hidden");

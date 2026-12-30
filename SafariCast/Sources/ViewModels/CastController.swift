@@ -582,6 +582,8 @@ final class CastController: ObservableObject {
         UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
         selectedDevice = device
         isConnected = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
         let prevVol = mediaStatus.volumeLevel
         let prevMuted = mediaStatus.isMuted
         mediaStatus = CastMediaStatus(volumeLevel: prevVol, isMuted: prevMuted)
@@ -627,6 +629,8 @@ final class CastController: ObservableObject {
             UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
             selectedDevice = device
             isConnected = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
             mediaStatus = CastMediaStatus()
             statusBannerIsSuccess = false
             statusBanner = "Connecting to \(device.name)..."
@@ -797,6 +801,9 @@ final class CastController: ObservableObject {
         }
 
         if !isConnected || !client.hasActiveConnection {
+            isConnected = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
             pendingAutoCastAfterConnect = true
             statusBanner = "Connecting to \(device.name)..."
             statusBannerIsSuccess = false
@@ -1138,7 +1145,7 @@ final class CastController: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 self.reconnectTask = nil
-                guard !self.isConnected, !self.explicitUserStop, let device = self.selectedDevice else { return }
+                guard !self.isConnected, !self.client.hasActiveConnection, !self.explicitUserStop, let device = self.selectedDevice else { return }
                 self.appendLog("[Cast] Auto-reconnecting to \(device.name) (attempt \(attempt)/5)...")
                 self.client.connect(to: device)
             }

@@ -727,6 +727,7 @@
       if (isTopFrame) {
         overlayDismissedForPage = false;
         overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: overlayState.device };
+        overlayBuildSeq += 1;
         preparedOverlayDeepLink = "";
         preparedOverlayKey = "";
         updateOverlayPosition();

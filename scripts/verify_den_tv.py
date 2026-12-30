@@ -49,22 +49,22 @@ from typing import Any, Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_DEVICE_NAME = "Den TV"
-DEFAULT_VALHALLA_ID = "269AA76F-0C7A-5ED6-93A4-20EDA296271B"
+DEFAULT_DEVICE_ID = ""
 DEFAULT_BUNDLE_ID = "com.ankur.safaricast"
 DEFAULT_SIM_NAME = "iPad Pro 11-inch (M5)"
 
 # Two distinct, publicly playable HLS streams (both exercise SafariCast's LocalMediaProxy)
 DEFAULT_VIDEO1_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"
-DEFAULT_VIDEO1_TITLE = "MF GHOST Season 2 - Episode 8"
-DEFAULT_VIDEO1_REFERER = "https://lunarx.cz/anime/171642/1/8"
+DEFAULT_VIDEO1_TITLE = "SafariCast Verification - Episode 1"
+DEFAULT_VIDEO1_REFERER = "https://example.com/watch/show/1"
 
 DEFAULT_VIDEO2_URL = "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8"
-DEFAULT_VIDEO2_TITLE = "MF GHOST Season 2 - Episode 9"
-DEFAULT_VIDEO2_REFERER = "https://lunarx.cz/anime/171642/1/9"
+DEFAULT_VIDEO2_TITLE = "SafariCast Verification - Episode 2"
+DEFAULT_VIDEO2_REFERER = "https://example.com/watch/show/2"
 
 DEFAULT_VIDEO3_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"
-DEFAULT_VIDEO3_TITLE = "MF GHOST Season 2 - Episode 10"
-DEFAULT_VIDEO3_REFERER = "https://lunarx.cz/anime/171642/1/10"
+DEFAULT_VIDEO3_TITLE = "SafariCast Verification - Episode 3"
+DEFAULT_VIDEO3_REFERER = "https://example.com/watch/show/3"
 
 
 def log(msg: str) -> None:
@@ -932,28 +932,34 @@ def run_sim_probe_mode(args: argparse.Namespace, tv: CastTarget) -> int:
                 if s.player_state == "PLAYING" and title_substr.lower() in s.title.lower()
             ]
 
-        p1 = playing_for("Episode 8") if "Episode 8" in args.video1_title else playing_for(args.video1_title)
-        p2 = playing_for("Episode 9") if "Episode 9" in args.video2_title else playing_for(args.video2_title)
-        p3 = playing_for("Episode 10") if "Episode 10" in args.video3_title else playing_for(args.video3_title)
+        p1 = playing_for(args.video1_title)
+        p2 = playing_for(args.video2_title)
+        p3 = playing_for(args.video3_title) if args.video3_url else []
 
         assert p1, "TV observer never saw Video 1 PLAYING!"
         assert p2, "TV observer never saw Video 2 PLAYING!"
-        assert p3, "TV observer never saw Video 3 PLAYING (after stale-socket reconnect)!"
+        if args.video3_url:
+            assert p3, "TV observer never saw Video 3 PLAYING (after stale-socket reconnect)!"
 
-        s1, s2, s3 = p1[0].media_session_id, p2[0].media_session_id, p3[0].media_session_id
+        s1, s2 = p1[0].media_session_id, p2[0].media_session_id
         assert s1 != s2, f"Video 2 did not change mediaSessionId ({s1} == {s2})"
-        assert s2 != s3, f"Video 3 did not change mediaSessionId ({s2} == {s3})"
         assert p1[0].content_id != p2[0].content_id, "Video 2 contentId did not change!"
-        assert p2[0].content_id != p3[0].content_id, "Video 3 contentId did not change!"
         assert p2[0].current_time < 6.0, f"Video 2 started late at {p2[0].current_time:.2f}s"
-        assert p3[0].current_time < 6.0, f"Video 3 started late at {p3[0].current_time:.2f}s"
 
-        log(
-            f"INDEPENDENT TV OBSERVER VERIFIED:\n"
-            f"  Phase 1 (V1): session={s1} title={p1[0].title!r} t={p1[0].current_time:.2f}s->{p1[-1].current_time:.2f}s contentId={p1[0].content_id}\n"
-            f"  Phase 2 (V2 overwrite): session={s2} title={p2[0].title!r} t={p2[0].current_time:.2f}s->{p2[-1].current_time:.2f}s contentId={p2[0].content_id}\n"
-            f"  Phase 3 (V3 stale-socket reconnect): session={s3} title={p3[0].title!r} t={p3[0].current_time:.2f}s->{p3[-1].current_time:.2f}s contentId={p3[0].content_id}"
-        )
+        summary_lines = [
+            f"  Phase 1 (V1): session={s1} title={p1[0].title!r} t={p1[0].current_time:.2f}s->{p1[-1].current_time:.2f}s contentId={p1[0].content_id}",
+            f"  Phase 2 (V2 overwrite): session={s2} title={p2[0].title!r} t={p2[0].current_time:.2f}s->{p2[-1].current_time:.2f}s contentId={p2[0].content_id}",
+        ]
+        if args.video3_url:
+            s3 = p3[0].media_session_id
+            assert s2 != s3, f"Video 3 did not change mediaSessionId ({s2} == {s3})"
+            assert p2[0].content_id != p3[0].content_id, "Video 3 contentId did not change!"
+            assert p3[0].current_time < 6.0, f"Video 3 started late at {p3[0].current_time:.2f}s"
+            summary_lines.append(
+                f"  Phase 3 (V3 stale-socket reconnect): session={s3} title={p3[0].title!r} t={p3[0].current_time:.2f}s->{p3[-1].current_time:.2f}s contentId={p3[0].content_id}"
+            )
+
+        log("INDEPENDENT TV OBSERVER VERIFIED:\n" + "\n".join(summary_lines))
         log("OVERALL VERDICT: PASS")
         return 0
     finally:
@@ -1046,7 +1052,7 @@ def run_device_mode(args: argparse.Namespace, tv: CastTarget) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="End-to-end Den TV overwrite verification for SafariCast.")
     parser.add_argument("--target", choices=["device", "sim-probe"], default="device")
-    parser.add_argument("--device", default=DEFAULT_VALHALLA_ID, help="Physical device identifier (devicectl)")
+    parser.add_argument("--device", default=DEFAULT_DEVICE_ID, help="Physical device identifier or name (devicectl, required for --target device)")
     parser.add_argument("--sim-udid", default="", help="Optional Simulator UDID for --target sim-probe")
     parser.add_argument("--bundle-id", default=DEFAULT_BUNDLE_ID)
     parser.add_argument("--tv-name", default=DEFAULT_DEVICE_NAME)
@@ -1066,6 +1072,8 @@ def main() -> int:
     log(f"Discovered: fn={tv.friendly_name!r} model={tv.model!r} id={tv.device_id} ip={tv.ip}:{tv.port}")
 
     if args.target == "device":
+        if not args.device:
+            parser.error("--device is required when --target device is used")
         return run_device_mode(args, tv)
     return run_sim_probe_mode(args, tv)
 
