@@ -1001,7 +1001,7 @@ function decodeDeepLinkPayload(url) {
   return JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
 }
 
-test("background.js: DISCOVER_DEVICES caches devices and SAVE_LAST_DEVICE ignores __pick_in_app__", async () => {
+test("background.js: DISCOVER_DEVICES caches devices and SAVE_LAST_DEVICE persists chosen TV", async () => {
   const { send, nativeMessages } = loadBackgroundHarness({
     nativeHandler: async () => ({
       ok: true,
@@ -1022,7 +1022,6 @@ test("background.js: DISCOVER_DEVICES caches devices and SAVE_LAST_DEVICE ignore
   assert.equal(disc.devices.length, 2);
 
   await send({ type: "SAVE_LAST_DEVICE", device: { id: "tv-bedroom", name: "Bedroom TV" } }, {});
-  await send({ type: "SAVE_LAST_DEVICE", device: { id: "__pick_in_app__", name: "Choose TV in SafariCast" } }, {});
 
   const cached = await send({ type: "GET_CAST_DEVICES" }, {});
   assert.equal(cached.devices.length, 2);
@@ -1144,26 +1143,27 @@ test("popup.js: single-screen popup pre-selects last used TV inline, allows swit
   assert.equal(savedDevices[0].id, "tv-living");
   assert.equal(popupClosed, true);
 
-  // When 0 TVs are discovered and last-used TV is absent, button disables safely and Choose TV in SafariCast sends deviceId: null
+  // When 0 TVs are discovered and last-used TV is absent, button disables safely and SharePlay remains selectable
   mockDevices = [];
   mockLastDevice = { id: "tv-other-home", name: "Old TV" };
   elements.get("deviceScanBtn").click();
   await flushMicrotasks(10);
   assert.equal(heroCastBtn.disabled, true, "Unavailable device must clear selection instead of guessing");
   assert.equal(heroCastBtn.textContent, "Select a Device");
+  assert.ok(!deviceList.children.some((el) => el.textContent.includes("Choose TV in SafariCast")), "Choose TV in SafariCast option must be removed");
 
-  const pickInAppBtn = deviceList.children.find((el) => el.textContent.includes("Choose TV in SafariCast"));
-  assert.ok(pickInAppBtn);
-  pickInAppBtn.click();
+  const sharePlayBtn = deviceList.children.find((el) => el.textContent.includes("SharePlay (This Device)"));
+  assert.ok(sharePlayBtn);
+  sharePlayBtn.click();
   await flushMicrotasks(10);
-  assert.equal(heroCastBtn.textContent, "Open SafariCast");
+  assert.equal(heroCastBtn.textContent, "Watch with SharePlay");
   heroCastBtn.click();
   await flushMicrotasks(10);
   const openCalls2 = sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST");
   assert.equal(openCalls2.length, 2);
-  const decodedFallback = decodeDeepLinkPayload(openCalls2[1].msg.url);
-  assert.equal(decodedFallback.deviceId, null);
-  assert.equal(decodedFallback.deviceName, null);
+  const decodedLocal = decodeDeepLinkPayload(openCalls2[1].msg.url);
+  assert.equal(decodedLocal.deviceId, "__local__");
+  assert.equal(decodedLocal.deviceName, "SharePlay (This Device)");
 });
 
 test("bridge.js: Floating on-video Cast button opens confirmation modal without auto-casting, confirms chosen TV, and closes on SPA_RESET", async () => {
@@ -1460,7 +1460,7 @@ test("bridge.js: slower GET_CAST_DEVICES never overwrites fresh DISCOVER_DEVICES
 
   // Fresh TV is present; now resolve slow stale cache and verify it does NOT overwrite Fresh TV
   assert.ok(devList.children.some((el) => el.textContent.includes("Fresh TV")));
-  assert.ok(devList.children.some((el) => el.textContent.includes("Choose TV in SafariCast")), "Choose TV in SafariCast must always be accessible");
+  assert.ok(!devList.children.some((el) => el.textContent.includes("Choose TV in SafariCast")), "Choose TV in SafariCast option must not be shown");
   resolveSlowCache();
   await flushMicrotasks(10);
 
@@ -1613,8 +1613,8 @@ test("popup.js: mini-cast uses selected inline device, surfaces discovery error 
     "Discovery error must still surface even when cached TVs are displayed"
   );
   assert.ok(
-    elements.get("confirmDeviceList").children.some((el) => el.textContent.includes("Choose TV in SafariCast")),
-    "Choose TV in SafariCast must remain available even when cached TVs exist"
+    !elements.get("confirmDeviceList").children.some((el) => el.textContent.includes("Choose TV in SafariCast")),
+    "Choose TV in SafariCast option must not be shown"
   );
 
   // Select Cached TV -> enables hero and mini-cast, then fire 1.5s re-check timer

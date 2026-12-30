@@ -346,8 +346,6 @@
   // -------------------------------------------------------
   const LOCAL_DEVICE_ID = "__local__";
   const LOCAL_DEVICE_NAME = "SharePlay (This Device)";
-  const PICK_IN_APP_ID = "__pick_in_app__";
-  const PICK_IN_APP_NAME = "Choose TV in SafariCast";
 
   let overlayDismissedForPage = false;
   let overlayState = { topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: null };
@@ -485,7 +483,6 @@
 
   async function buildModalDeepLink(snap, device) {
     const s = snap.stream;
-    const isPickInApp = !device || device.id === PICK_IN_APP_ID;
     const payload = {
       url: s.url,
       title: snap.title,
@@ -498,8 +495,8 @@
       audioTracks: Array.isArray(s.audioTracks) && s.audioTracks.length ? s.audioTracks.slice(0, 6) : null,
       duration: s.duration || null,
       resolution: s.resolution || null,
-      deviceId: isPickInApp ? null : device.id,
-      deviceName: isPickInApp ? null : device.name,
+      deviceId: device ? device.id : null,
+      deviceName: device ? device.name : null,
       inlineManifest: s.inlineManifest || null,
       inlineAudioManifest: s.inlineAudioManifest || null,
       audioBaseURL: s.audioBaseUrl || null,
@@ -607,8 +604,6 @@
     modalConfirmBtnEl.classList.toggle("local-mode", isLocal);
     if (isLocal) {
       modalConfirmBtnEl.textContent = "Watch with SharePlay";
-    } else if (modalChosenDevice.id === PICK_IN_APP_ID) {
-      modalConfirmBtnEl.textContent = "Open SafariCast";
     } else {
       modalConfirmBtnEl.textContent = `Cast to ${modalChosenDevice.name}`;
     }
@@ -624,10 +619,10 @@
         : "Scanning Wi-Fi for TVs…";
     } else if (modalDiscoveryError) {
       modalStatusTextEl.textContent = modalDevices.length
-        ? "Local Network unavailable — showing saved TVs or choose in SafariCast"
+        ? "Local Network unavailable — showing saved TVs"
         : "Open SafariCast once to allow Local Network";
     } else if (modalDevices.length > 0 && modalDevicesFromCache) {
-      modalStatusTextEl.textContent = "Showing saved TVs — tap ↻ to rescan or choose in SafariCast";
+      modalStatusTextEl.textContent = "Showing saved TVs — tap ↻ to rescan";
     } else if (modalDevices.length > 0) {
       modalStatusTextEl.textContent = "Choose a device, then confirm to open SafariCast";
     } else {
@@ -646,12 +641,6 @@
         name: LOCAL_DEVICE_NAME,
         sub: "Watch on this device or with FaceTime",
         isLocal: true
-      },
-      {
-        id: PICK_IN_APP_ID,
-        name: PICK_IN_APP_NAME,
-        sub: "Open SafariCast and pick a TV there",
-        isLocal: false
       }
     ];
 
@@ -662,7 +651,7 @@
     }
 
     // Pre-select last-used device if available (never overriding an explicit tap)
-    if (!modalUserPickedDevice && !modalChosenDevice && modalLastDeviceId && modalLastDeviceId !== PICK_IN_APP_ID) {
+    if (!modalUserPickedDevice && !modalChosenDevice && modalLastDeviceId) {
       const match = targets.find((t) => t.id === modalLastDeviceId);
       if (match) {
         modalChosenDevice = { id: match.id, name: match.name };
@@ -832,13 +821,11 @@
     const key = modalDeepLinkKey(snap, dev);
     const readyLink = (key === preparedModalKey && preparedModalDeepLink) ? preparedModalDeepLink : "";
 
-    if (dev.id !== PICK_IN_APP_ID) {
-      modalLastDeviceId = dev.id;
-      browser.runtime.sendMessage({
-        type: "SAVE_LAST_DEVICE",
-        device: { id: dev.id, name: dev.name }
-      }).catch(() => {});
-    }
+    modalLastDeviceId = dev.id;
+    browser.runtime.sendMessage({
+      type: "SAVE_LAST_DEVICE",
+      device: { id: dev.id, name: dev.name }
+    }).catch(() => {});
 
     closeConfirmModal();
 

@@ -22,8 +22,6 @@ let castInFlight = false;
 
 const LOCAL_DEVICE_ID = "__local__";
 const LOCAL_DEVICE_NAME = "SharePlay (This Device)";
-const PICK_IN_APP_ID = "__pick_in_app__";
-const PICK_IN_APP_NAME = "Choose TV in SafariCast";
 
 function formatDuration(sec) {
   if (!sec || !Number.isFinite(sec) || sec <= 0) return "";
@@ -124,7 +122,6 @@ async function buildDeepLink(stream, device) {
   }
   if (!Object.keys(pageMeta).length) pageMeta = null;
 
-  const isPickInApp = !device || device.id === PICK_IN_APP_ID;
   const payload = {
     url: stream.url,
     title: stream.title,
@@ -137,8 +134,8 @@ async function buildDeepLink(stream, device) {
     audioTracks: Array.isArray(stream.audioTracks) && stream.audioTracks.length ? stream.audioTracks.slice(0, 6) : null,
     duration: stream.duration || null,
     resolution: stream.resolution || null,
-    deviceId: isPickInApp ? null : device.id,
-    deviceName: isPickInApp ? null : device.name,
+    deviceId: device ? device.id : null,
+    deviceName: device ? device.name : null,
     inlineManifest: stream.inlineManifest || null,
     inlineAudioManifest: stream.inlineAudioManifest || null,
     audioBaseURL: stream.audioBaseUrl || null,
@@ -188,8 +185,6 @@ function updateCastButtons() {
       btn.classList.toggle("local-mode", isLocal);
       if (isLocal) {
         btn.textContent = "Watch with SharePlay";
-      } else if (chosenDevice.id === PICK_IN_APP_ID) {
-        btn.textContent = "Open SafariCast";
       } else {
         btn.textContent = `Cast to ${chosenDevice.name}`;
       }
@@ -217,10 +212,10 @@ function renderDeviceList() {
       : "Scanning Wi-Fi for TVs…";
   } else if (lastDiscoveryError) {
     statusText.textContent = discoveredDevices.length
-      ? "Local Network unavailable — showing saved TVs or choose in SafariCast"
+      ? "Local Network unavailable — showing saved TVs"
       : "Open SafariCast once to allow Local Network";
   } else if (discoveredDevices.length > 0 && devicesFromCacheOnly) {
-    statusText.textContent = "Showing saved TVs — tap ↻ to rescan or choose in SafariCast";
+    statusText.textContent = "Showing saved TVs — tap ↻ to rescan";
   } else if (discoveredDevices.length > 0) {
     statusText.textContent = "Confirm destination to open SafariCast";
   } else {
@@ -239,12 +234,6 @@ function renderDeviceList() {
       name: LOCAL_DEVICE_NAME,
       sub: "Watch on this device or with FaceTime",
       isLocal: true
-    },
-    {
-      id: PICK_IN_APP_ID,
-      name: PICK_IN_APP_NAME,
-      sub: "Open SafariCast and pick a TV there",
-      isLocal: false
     }
   ];
 
@@ -256,7 +245,7 @@ function renderDeviceList() {
   }
 
   // Pre-select last-used device if it is available (never overriding an explicit tap)
-  if (!userPickedDevice && !chosenDevice && lastUsedDeviceId && lastUsedDeviceId !== PICK_IN_APP_ID) {
+  if (!userPickedDevice && !chosenDevice && lastUsedDeviceId) {
     const match = targets.find((t) => t.id === lastUsedDeviceId);
     if (match) {
       chosenDevice = { id: match.id, name: match.name };
@@ -366,14 +355,12 @@ async function castStream(stream) {
   const isHero = currentStreams.length > 0 && currentStreams[0].url === stream.url;
   const key = deepLinkCacheKey(stream, device);
 
-  if (device.id !== PICK_IN_APP_ID) {
-    lastUsedDeviceId = device.id;
-    // Save last-used device without blocking the user gesture
-    browser.runtime.sendMessage({
-      type: "SAVE_LAST_DEVICE",
-      device: { id: device.id, name: device.name }
-    }).catch(() => {});
-  }
+  lastUsedDeviceId = device.id;
+  // Save last-used device without blocking the user gesture
+  browser.runtime.sendMessage({
+    type: "SAVE_LAST_DEVICE",
+    device: { id: device.id, name: device.name }
+  }).catch(() => {});
 
   let deepLink = (isHero && key === preparedHeroKey && preparedHeroDeepLink)
     ? preparedHeroDeepLink

@@ -1083,7 +1083,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
   if (msg.type === "SAVE_LAST_DEVICE") {
     const dev = msg.device;
-    if (dev && typeof dev.id === "string" && dev.id && dev.id !== "__pick_in_app__") {
+    if (dev && typeof dev.id === "string" && dev.id) {
       return browser.storage.local.set({
         [DEVICE_STORAGE_KEY]: { id: dev.id, name: String(dev.name || "") }
       }).then(() => ({ ok: true })).catch(() => ({ ok: false }));
