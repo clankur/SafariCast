@@ -102,4 +102,9 @@ final class CastDiscovery: ObservableObject {
         browser = nil
         isScanning = false
     }
+
+    /// Internal test seam for deterministically exercising Bonjour device-arrival order.
+    func setDevicesForTesting(_ devices: [CastDevice]) {
+        self.devices = devices
+    }
 }

@@ -14,6 +14,8 @@ struct RootView: View {
     @State private var showSetupSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showCastLinkSheet: Bool = false
+    @State private var activeConfirmation: PendingCastConfirmation? = nil
+    @State private var presentedConfirmationId: UUID? = nil
     @State private var showJumpAlert: Bool = false
     @State private var jumpTimeInput: String = ""
     @State private var doubleTapFeedback: String? = nil
@@ -32,34 +34,76 @@ struct RootView: View {
         activePayload != nil && isPlayerExpanded
     }
 
+    private var hasModalSheetOpen: Bool {
+        showCastLinkSheet || showSettingsSheet || showSubtitleSheet || showAudioSheet || showSkipSheet || showSetupSheet || sharePlay.shareSheetActivity != nil
+    }
+
+    private func presentPendingConfirmationIfReady() {
+        guard !hasModalSheetOpen, activeConfirmation == nil,
+              let pending = controller.pendingDeviceConfirmation else { return }
+        presentedConfirmationId = pending.id
+        activeConfirmation = pending
+    }
+
+    private func syncPendingConfirmation(_ pending: PendingCastConfirmation?) {
+        guard let pending else {
+            presentedConfirmationId = nil
+            activeConfirmation = nil
+            return
+        }
+        if let current = activeConfirmation, current.id != pending.id {
+            activeConfirmation = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                presentPendingConfirmationIfReady()
+            }
+            return
+        }
+        if hasModalSheetOpen {
+            showCastLinkSheet = false
+            showSettingsSheet = false
+            showSubtitleSheet = false
+            showAudioSheet = false
+            showSkipSheet = false
+            showSetupSheet = false
+            sharePlay.shareSheetActivity = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                presentPendingConfirmationIfReady()
+            }
+        } else {
+            presentedConfirmationId = pending.id
+            activeConfirmation = pending
+        }
+    }
+
     var body: some View {
         let isLandscapeVideo = (verticalSizeClass == .compact && sharePlay.isLocalModeActive && isPlayerExpanded)
 
-        if isLandscapeVideo {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                EmbeddedAVPlayerView(player: sharePlay.player)
-                    .ignoresSafeArea()
-                if sharePlay.isWaitingForHostStream {
-                    waitingOverlay
-                }
-                if let activeSeg = skipEngine.activeSegment {
-                    VStack {
-                        Spacer()
-                        HStack {
+        Group {
+            if isLandscapeVideo {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    EmbeddedAVPlayerView(player: sharePlay.player)
+                        .ignoresSafeArea()
+                    if sharePlay.isWaitingForHostStream {
+                        waitingOverlay
+                    }
+                    if let activeSeg = skipEngine.activeSegment {
+                        VStack {
                             Spacer()
-                            floatingSkipPill(for: activeSeg)
+                            HStack {
+                                Spacer()
+                                floatingSkipPill(for: activeSeg)
+                            }
+                            .padding(.trailing, 24)
+                            .padding(.bottom, 58)
                         }
-                        .padding(.trailing, 24)
-                        .padding(.bottom, 58)
                     }
                 }
-            }
-            .sheet(item: $sharePlay.shareSheetActivity) { activity in
-                GroupActivitySharingSheet(activity: activity)
-            }
-        } else {
-            NavigationStack {
+                .sheet(item: $sharePlay.shareSheetActivity, onDismiss: presentPendingConfirmationIfReady) { activity in
+                    GroupActivitySharingSheet(activity: activity)
+                }
+            } else {
+                NavigationStack {
                 VStack(spacing: 0) {
                     // Unified YouTube-style 16:9 top stage when a video is active & expanded
                     if showingStage, let payload = activePayload {
@@ -162,10 +206,10 @@ struct RootView: View {
                         .accessibilityLabel("Settings")
                     }
                 }
-                .sheet(isPresented: $showCastLinkSheet) {
+                .sheet(isPresented: $showCastLinkSheet, onDismiss: presentPendingConfirmationIfReady) {
                     CastLinkSheet(controller: controller)
                 }
-                .sheet(isPresented: $showSettingsSheet) {
+                .sheet(isPresented: $showSettingsSheet, onDismiss: presentPendingConfirmationIfReady) {
                     SettingsSheet(
                         controller: controller,
                         skipEngine: skipEngine,
@@ -179,22 +223,22 @@ struct RootView: View {
                         }
                     )
                 }
-                .sheet(isPresented: $showSkipSheet) {
+                .sheet(isPresented: $showSkipSheet, onDismiss: presentPendingConfirmationIfReady) {
                     SkipChaptersSheet(controller: controller, skipEngine: skipEngine)
                 }
-                .sheet(isPresented: $showSetupSheet) {
+                .sheet(isPresented: $showSetupSheet, onDismiss: presentPendingConfirmationIfReady) {
                     SafariSetupSheet(
                         isAlreadyEnabled: controller.isExtensionSetupComplete,
                         onMarkComplete: { controller.markExtensionSetupComplete() }
                     )
                 }
-                .sheet(isPresented: $showSubtitleSheet) {
+                .sheet(isPresented: $showSubtitleSheet, onDismiss: presentPendingConfirmationIfReady) {
                     SubtitlePickerSheet(controller: controller)
                 }
-                .sheet(isPresented: $showAudioSheet) {
+                .sheet(isPresented: $showAudioSheet, onDismiss: presentPendingConfirmationIfReady) {
                     AudioTrackPickerSheet(controller: controller)
                 }
-                .sheet(item: $sharePlay.shareSheetActivity) { activity in
+                .sheet(item: $sharePlay.shareSheetActivity, onDismiss: presentPendingConfirmationIfReady) { activity in
                     GroupActivitySharingSheet(activity: activity)
                 }
                 .alert("Jump to Timestamp", isPresented: $showJumpAlert) {
@@ -223,9 +267,6 @@ struct RootView: View {
                 } message: {
                     Text("This removes all items from your Recent list and their saved resume positions.")
                 }
-                .onChange(of: discovery.devices) { _, _ in
-                    controller.autoSelectPreferredDeviceIfNeeded()
-                }
                 .onChange(of: controller.currentPayload?.url) { _, newURL in
                     if newURL != nil { isPlayerExpanded = true }
                 }
@@ -236,6 +277,28 @@ struct RootView: View {
                     if active { isPlayerExpanded = true }
                 }
             }
+            }
+        }
+        .onChange(of: discovery.devices) { _, _ in
+            controller.autoSelectPreferredDeviceIfNeeded()
+        }
+        .onChange(of: controller.pendingDeviceConfirmation, initial: true) { _, pending in
+            syncPendingConfirmation(pending)
+        }
+        .sheet(item: $activeConfirmation, onDismiss: {
+            let dismissedId = presentedConfirmationId
+            presentedConfirmationId = nil
+            if let dismissedId, controller.pendingDeviceConfirmation?.id == dismissedId {
+                controller.cancelPendingDeviceConfirmation()
+            } else if controller.pendingDeviceConfirmation != nil {
+                presentPendingConfirmationIfReady()
+            }
+        }) { pending in
+            ConfirmCastDeviceSheet(
+                payload: pending.payload,
+                controller: controller,
+                discovery: discovery
+            )
         }
     }
 
@@ -1477,6 +1540,7 @@ struct CastLinkSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .accessibilityIdentifier("castLink.urlField")
                 } header: {
                     Text("Video or SafariCast Link")
                 } footer: {
@@ -1492,6 +1556,7 @@ struct CastLinkSheet: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
                     .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("castLink.openButton")
                 }
             }
             .navigationTitle("Open a Link")
@@ -1538,11 +1603,7 @@ struct CastLinkSheet: View {
             audioBaseURL: nil,
             audioPlaylistURL: nil
         )
-        if controller.discovery.videoDevices.isEmpty {
-            controller.watchLocally(payload: payload)
-        } else {
-            controller.startCasting(payload: payload)
-        }
+        controller.requestDeviceConfirmation(for: payload)
         dismiss()
     }
 }
@@ -1789,6 +1850,227 @@ struct SafariSetupSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+struct ConfirmCastDeviceSheet: View {
+    private enum Selection: Equatable {
+        case device(String)
+        case sharePlay
+    }
+
+    let payload: CastPayload
+    @ObservedObject var controller: CastController
+    @ObservedObject var discovery: CastDiscovery
+    @State private var selection: Selection? = nil
+    @State private var hasUserChangedSelection: Bool = false
+
+    private func preselectLastUsedIfNeeded() {
+        guard !hasUserChangedSelection, selection == nil,
+              let lastId = controller.lastSelectedDeviceId,
+              discovery.videoDevices.contains(where: { $0.id == lastId }) else { return }
+        selection = .device(lastId)
+    }
+
+    private var selectedDevice: CastDevice? {
+        guard case .device(let id) = selection else { return nil }
+        return discovery.videoDevices.first(where: { $0.id == id })
+    }
+
+    private var confirmTitle: String {
+        switch selection {
+        case .device:
+            if let device = selectedDevice {
+                return "Cast to \(device.name)"
+            }
+            return "Select a Device"
+        case .sharePlay:
+            return "Watch with SharePlay"
+        case nil:
+            return "Select a Device"
+        }
+    }
+
+    private var canConfirm: Bool {
+        switch selection {
+        case .device:
+            return selectedDevice != nil
+        case .sharePlay:
+            return true
+        case nil:
+            return false
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Video") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(payload.displayTitle)
+                            .font(.headline)
+                            .lineLimit(2)
+                        HStack(spacing: 6) {
+                            Text(payload.isHLS ? "HLS" : "MP4")
+                                .font(.caption.monospaced().weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            if let res = payload.resolution, !res.isEmpty {
+                                Text("•").font(.caption).foregroundStyle(.secondary)
+                                Text(res)
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let subCount = payload.subtitles?.count, subCount > 0 {
+                                Text("•").font(.caption).foregroundStyle(.secondary)
+                                Text("CC (\(subCount))")
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Section {
+                    if discovery.videoDevices.isEmpty {
+                        HStack(spacing: 10) {
+                            if discovery.isScanning {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "tv.slash")
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(discovery.statusMessage ?? (discovery.isScanning ? "Searching Wi-Fi for Cast TVs…" : "No Cast TVs found on Wi-Fi"))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        ForEach(discovery.videoDevices) { device in
+                            let isSelected = selection == .device(device.id)
+                            Button {
+                                hasUserChangedSelection = true
+                                selection = .device(device.id)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(device.name)
+                                                .font(.body.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            if controller.lastSelectedDeviceId == device.id {
+                                                Text("Last used")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                                            }
+                                        }
+                                        Text(device.model)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "tv.and.mediabox")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    let isLocalSelected = selection == .sharePlay
+                    Button {
+                        hasUserChangedSelection = true
+                        selection = .sharePlay
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: isLocalSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isLocalSelected ? Color.green : Color.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("SharePlay (This Device)")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("Watch on this device or with FaceTime")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "shareplay")
+                                .foregroundStyle(.green)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("confirmCastDevice.sharePlayOption")
+                } header: {
+                    Text("Choose Destination")
+                } footer: {
+                    Text("Select a device and tap Confirm to start playback.")
+                }
+            }
+            .navigationTitle("Cast to Device")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") {
+                        controller.cancelPendingDeviceConfirmation()
+                    }
+                    .accessibilityIdentifier("confirmCastDevice.cancelButton")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        controller.refreshDevices()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("Rescan Wi-Fi")
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    switch selection {
+                    case .device:
+                        if let device = selectedDevice {
+                            controller.confirmPendingDeviceCast(device: device)
+                        }
+                    case .sharePlay:
+                        controller.confirmPendingDeviceSharePlay()
+                    case nil:
+                        break
+                    }
+                } label: {
+                    Text(confirmTitle)
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(selection == .sharePlay ? .green : .accentColor)
+                .disabled(!canConfirm)
+                .accessibilityIdentifier("confirmCastDevice.confirmButton")
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+            }
+        }
+        .onAppear {
+            preselectLastUsedIfNeeded()
+        }
+        .onChange(of: discovery.devices) { _, _ in
+            if case .device(let selectedId) = selection,
+               !discovery.videoDevices.contains(where: { $0.id == selectedId }) {
+                selection = nil
+            }
+            preselectLastUsedIfNeeded()
         }
     }
 }

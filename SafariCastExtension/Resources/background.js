@@ -1,8 +1,10 @@
 const tabState = new Map();
 const PAUSED_HOSTS_KEY = "safaricast_paused_hosts";
 const DEVICE_STORAGE_KEY = "safaricast_selected_tv";
+const CACHED_DEVICES_KEY = "safaricast_cached_tvs";
 const FILTER_META_KEY = "safaricast_filter_meta";
 const overlayPushTimers = new Map();
+let discoverDevicesInFlight = null;
 
 const ALLOW_RULE_MIN = 10000;
 const ALLOW_RULE_MAX = 19999;
@@ -871,6 +873,58 @@ function updateBadge(tabId) {
   scheduleOverlayPush(tabId);
 }
 
+async function getCastDevicesState() {
+  try {
+    const [cachedRes, lastRes] = await Promise.all([
+      browser.storage.local.get(CACHED_DEVICES_KEY),
+      browser.storage.local.get(DEVICE_STORAGE_KEY)
+    ]);
+    const devices = Array.isArray(cachedRes[CACHED_DEVICES_KEY]) ? cachedRes[CACHED_DEVICES_KEY] : [];
+    const rawLast = lastRes[DEVICE_STORAGE_KEY];
+    const lastDevice = (rawLast && typeof rawLast === "object" && rawLast.id)
+      ? { id: String(rawLast.id), name: String(rawLast.name || "") }
+      : null;
+    return { devices, lastDevice };
+  } catch (_) {
+    return { devices: [], lastDevice: null };
+  }
+}
+
+async function discoverCastDevices() {
+  if (discoverDevicesInFlight) return discoverDevicesInFlight;
+  discoverDevicesInFlight = (async () => {
+    const cached = await getCastDevicesState();
+    let devices = cached.devices;
+    let error = "";
+    let fromCache = cached.devices.length > 0;
+    try {
+      if (browser.runtime && typeof browser.runtime.sendNativeMessage === "function") {
+        const resp = await browser.runtime.sendNativeMessage("com.ankur.safaricast", {
+          action: "discover_devices"
+        });
+        if (resp && resp.error) {
+          error = String(resp.error);
+        }
+        if (resp && Array.isArray(resp.devices) && resp.devices.length > 0) {
+          devices = resp.devices;
+          fromCache = Boolean(error);
+          if (!error) {
+            await browser.storage.local.set({ [CACHED_DEVICES_KEY]: devices });
+          }
+        }
+      }
+    } catch (err) {
+      error = String(err && err.message ? err.message : err);
+    }
+    return { devices, lastDevice: cached.lastDevice, error, fromCache };
+  })();
+  try {
+    return await discoverDevicesInFlight;
+  } finally {
+    discoverDevicesInFlight = null;
+  }
+}
+
 async function getOverlayConfig() {
   try {
     const res = await browser.storage.local.get(DEVICE_STORAGE_KEY);
@@ -1017,6 +1071,24 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       }
       return { enabled: nextEnabled };
     });
+  }
+
+  if (msg.type === "GET_CAST_DEVICES") {
+    return getCastDevicesState();
+  }
+
+  if (msg.type === "DISCOVER_DEVICES") {
+    return discoverCastDevices();
+  }
+
+  if (msg.type === "SAVE_LAST_DEVICE") {
+    const dev = msg.device;
+    if (dev && typeof dev.id === "string" && dev.id) {
+      return browser.storage.local.set({
+        [DEVICE_STORAGE_KEY]: { id: dev.id, name: String(dev.name || "") }
+      }).then(() => ({ ok: true })).catch(() => ({ ok: false }));
+    }
+    return Promise.resolve({ ok: false });
   }
 
   if (msg.type === "TV_SELECTION_CHANGED") {

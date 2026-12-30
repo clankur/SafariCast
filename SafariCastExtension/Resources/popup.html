@@ -13,15 +13,8 @@
         <span class="dot"></span>
         <span id="shieldText">Shield On</span>
       </button>
+      <button id="deviceScanBtn" class="tv-refresh" type="button" title="Rescan TVs on Wi-Fi" aria-label="Rescan TVs on Wi-Fi">↻</button>
     </header>
-
-    <section class="tv-bar">
-      <span id="tvDot" class="tv-dot scanning"></span>
-      <select id="tvSelect" class="tv-select" aria-label="Select Chromecast or Google TV">
-        <option value="">Searching for TVs…</option>
-      </select>
-      <button id="tvScanBtn" class="tv-refresh" title="Rescan TVs on Wi-Fi">↻</button>
-    </section>
 
     <main id="content">
       <div id="emptyState" class="empty-card hidden">
@@ -37,11 +30,21 @@
         </div>
         <div id="heroTitle" class="hero-title">Web Video</div>
         <div id="heroMeta" class="meta-row"></div>
-        <div id="heroDomain" class="domain"></div>
+        <div class="hero-foot">
+          <div id="heroDomain" class="domain"></div>
+          <button id="heroCopyBtn" class="btn-copy-inline" type="button">Copy</button>
+        </div>
+
+        <div class="device-section" aria-label="Cast Destination">
+          <div class="confirm-status-row">
+            <span id="confirmDot" class="tv-dot scanning"></span>
+            <span id="confirmStatusText" class="confirm-status-text">Scanning Wi-Fi for TVs…</span>
+          </div>
+          <div id="confirmDeviceList" class="device-list" role="radiogroup" aria-label="Available Cast Devices"></div>
+        </div>
 
         <div class="cta-row">
-          <button id="heroCastBtn" class="btn-primary">Cast to TV</button>
-          <button id="heroCopyBtn" class="btn-secondary">Copy</button>
+          <button id="heroCastBtn" class="btn-primary" type="button" disabled>Select a Device</button>
         </div>
       </section>
 

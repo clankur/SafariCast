@@ -7,6 +7,11 @@ struct SavedPlaybackProgress: Codable, Equatable {
     var updatedAt: Date
 }
 
+struct PendingCastConfirmation: Identifiable, Equatable {
+    let id = UUID()
+    let payload: CastPayload
+}
+
 @MainActor
 final class CastController: ObservableObject {
     @Published var selectedDevice: CastDevice?
@@ -22,6 +27,7 @@ final class CastController: ObservableObject {
     @Published var isExtensionSetupComplete: Bool = false
     @Published var allowLocalNetworkStreams: Bool = false
     @Published var blockedLocalNetworkHost: String?
+    @Published var pendingDeviceConfirmation: PendingCastConfirmation?
     @Published var activeSubtitleTrackId: Int?
     @Published var activeAudioTrackId: Int?
     @Published var subtitleStylePreset: SubtitleStylePreset = .cinema
@@ -46,7 +52,7 @@ final class CastController: ObservableObject {
     private let subtitleScaleKey = "SafariCast.subtitleScale"
     private let allowLocalNetworkKey = "SafariCast.allowLocalNetworkStreams"
     private enum PendingLocalAction {
-        case cast(CastPayload, Double?, Bool)
+        case cast(CastPayload, Double?, Bool, CastDevice?)
         case watchLocal(CastPayload, Double?)
         case sharePlay(CastPayload, Double?)
     }
@@ -114,8 +120,8 @@ final class CastController: ObservableObject {
         guard let action = pendingBlockedLocalAction else { return }
         pendingBlockedLocalAction = nil
         switch action {
-        case .cast(let payload, let startTime, let honorDevice):
-            startCasting(payload: payload, startTime: startTime, honorPayloadDevice: honorDevice)
+        case .cast(let payload, let startTime, let honorDevice, let targetDevice):
+            startCasting(payload: payload, startTime: startTime, honorPayloadDevice: honorDevice, targetDevice: targetDevice)
         case .watchLocal(let payload, let startTime):
             watchLocally(payload: payload, startTime: startTime)
         case .sharePlay(let payload, let startTime):
@@ -189,6 +195,7 @@ final class CastController: ObservableObject {
         proxy.onListenerEndpointChanged = { [weak self] in
             Task { @MainActor in
                 guard let self,
+                      self.pendingRequestedDeviceId == nil,
                       !self.explicitUserStop,
                       !self.sharePlay.isLocalModeActive,
                       self.useLocalProxy,
@@ -327,7 +334,7 @@ final class CastController: ObservableObject {
                 if connected && self.pendingStopAfterReconnect {
                     self.pendingStopAfterReconnect = false
                     self.client.stop()
-                } else if connected && self.pendingAutoCastAfterConnect, let payload = self.currentPayload {
+                } else if connected && self.pendingAutoCastAfterConnect && self.pendingRequestedDeviceId == nil && self.pendingDeviceConfirmation == nil, let payload = self.currentPayload {
                     self.pendingAutoCastAfterConnect = false
                     let startAt = self.pendingStartTime
                     let wasResumed = self.pendingAutoResumed
@@ -335,13 +342,15 @@ final class CastController: ObservableObject {
                     self.pendingAutoResumed = false
                     self.castCurrentPayload(payload, startTime: startAt, isAutoResume: wasResumed)
                 } else if connected {
-                    if let queuedSeek = self.pendingSeekAfterReconnect {
+                    if self.pendingRequestedDeviceId == nil, self.pendingDeviceConfirmation == nil, let queuedSeek = self.pendingSeekAfterReconnect {
                         self.pendingSeekAfterReconnect = nil
                         self.client.seek(to: queuedSeek)
                     }
-                    let devName = self.selectedDevice?.name ?? "TV"
-                    self.statusBanner = "Connected to \(devName)"
-                    self.statusBannerIsSuccess = true
+                    if self.pendingRequestedDeviceId == nil {
+                        let devName = self.selectedDevice?.name ?? "TV"
+                        self.statusBanner = "Connected to \(devName)"
+                        self.statusBannerIsSuccess = true
+                    }
                 } else if self.statusBannerIsSuccess {
                     self.statusBanner = nil
                     self.statusBannerIsSuccess = false
@@ -351,7 +360,7 @@ final class CastController: ObservableObject {
 
         client.onMediaStatus = { [weak self] status in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.pendingRequestedDeviceId == nil else { return }
                 var merged = status
                 // Prevent in-flight pre-seek MEDIA_STATUS polls from snapping the scrubber back
                 if let holdTarget = self.seekHoldTarget {
@@ -460,7 +469,7 @@ final class CastController: ObservableObject {
 
         client.onLoadError = { [weak self] reason in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.pendingRequestedDeviceId == nil else { return }
                 self.appendLog("[Cast] ERROR: \(reason)")
                 // If direct casting failed, automatically retry once via Local Proxy!
                 if !self.useLocalProxy && !self.hasRetriedWithProxy, let payload = self.currentPayload {
@@ -527,6 +536,8 @@ final class CastController: ObservableObject {
 
         // If a SharePlay session is already active, handle refresh or live episode switch!
         if sharePlay.isSharePlayActive {
+            clearPendingRequestedDevice()
+            pendingDeviceConfirmation = nil
             currentPayload = payload
             saveToHistory(payload)
             if sharePlay.needsSafariRefresh {
@@ -539,11 +550,56 @@ final class CastController: ObservableObject {
 
         // If the user picked "SharePlay" in Safari, open straight into the SharePlay player!
         if payload.wantsLocalPlayback {
+            clearPendingRequestedDevice()
+            pendingDeviceConfirmation = nil
             startSharePlay(payload: payload)
             return
         }
 
-        startCasting(payload: payload, honorPayloadDevice: true)
+        // If the browser link already carries an explicitly confirmed TV, cast to it directly.
+        if let reqId = payload.deviceId, !reqId.isEmpty {
+            pendingDeviceConfirmation = nil
+            startCasting(payload: payload, honorPayloadDevice: true)
+            return
+        }
+
+        // No target device was specified in the link: prompt the user to choose & confirm
+        // a device inside SafariCast rather than silently casting to a previously used TV.
+        requestDeviceConfirmation(for: payload)
+    }
+
+    private func clearPendingRequestedDevice() {
+        pendingRequestedDeviceId = nil
+        pendingRequestedDeviceName = nil
+    }
+
+    var lastSelectedDeviceId: String? {
+        UserDefaults.standard.string(forKey: lastDeviceKey)
+    }
+
+    func confirmPendingDeviceCast(device: CastDevice) {
+        guard let pending = pendingDeviceConfirmation else { return }
+        pendingDeviceConfirmation = nil
+        let targeted = pending.payload.withTargetDevice(id: device.id, name: device.name)
+        startCasting(payload: targeted, honorPayloadDevice: true, targetDevice: device)
+    }
+
+    func confirmPendingDeviceSharePlay() {
+        guard let pending = pendingDeviceConfirmation else { return }
+        pendingDeviceConfirmation = nil
+        clearPendingRequestedDevice()
+        startSharePlay(payload: pending.payload)
+    }
+
+    func requestDeviceConfirmation(for payload: CastPayload) {
+        clearPendingRequestedDevice()
+        pendingAutoCastAfterConnect = false
+        pendingDeviceConfirmation = PendingCastConfirmation(payload: payload)
+        discovery.start()
+    }
+
+    func cancelPendingDeviceConfirmation() {
+        pendingDeviceConfirmation = nil
     }
 
     func watchLocally(payload: CastPayload, startTime: Double? = nil) {
@@ -552,6 +608,7 @@ final class CastController: ObservableObject {
             pendingBlockedLocalAction = .watchLocal(payload, startTime)
             return
         }
+        clearPendingRequestedDevice()
         blockedLocalNetworkHost = nil
         pendingBlockedLocalAction = nil
         currentPayload = payload
@@ -567,6 +624,7 @@ final class CastController: ObservableObject {
             pendingBlockedLocalAction = .sharePlay(payload, startTime)
             return
         }
+        clearPendingRequestedDevice()
         blockedLocalNetworkHost = nil
         pendingBlockedLocalAction = nil
         currentPayload = payload
@@ -577,6 +635,7 @@ final class CastController: ObservableObject {
     }
 
     func selectDevice(_ device: CastDevice, stopPreviousApp: Bool = false, preservePendingCast: Bool = false) {
+        clearPendingRequestedDevice()
         let switchingDevice = (selectedDevice?.id != device.id)
         let savedTime = max(mediaStatus.currentTime, lastKnownPlaybackTime)
         UserDefaults.standard.set(device.id, forKey: lastDeviceKey)
@@ -604,6 +663,7 @@ final class CastController: ObservableObject {
 
     /// Switches playback cleanly to a specific Chromecast (stopping the previous TV if switching TVs).
     func switchToDevice(_ device: CastDevice, payload: CastPayload, startTime: Double? = nil) {
+        clearPendingRequestedDevice()
         let wasLocal = sharePlay.isLocalModeActive
         if wasLocal {
             sharePlay.exitLocalMode()
@@ -652,35 +712,43 @@ final class CastController: ObservableObject {
     func retryCurrentCast() {
         guard let payload = currentPayload else { return }
         hasRetriedWithProxy = false
-        startCasting(payload: payload, startTime: mediaStatus.currentTime)
+        let waitingForRequestedTV = (pendingRequestedDeviceId != nil)
+        startCasting(
+            payload: payload,
+            startTime: waitingForRequestedTV ? pendingStartTime : mediaStatus.currentTime,
+            honorPayloadDevice: waitingForRequestedTV
+        )
     }
 
     func autoSelectPreferredDeviceIfNeeded() {
+        guard pendingDeviceConfirmation == nil else { return }
         let videoDevices = discovery.videoDevices
         guard !videoDevices.isEmpty else { return }
 
-        // If Safari requested a specific TV, switch to it as soon as Bonjour discovers it.
-        if let reqId = pendingRequestedDeviceId,
-           let requested = videoDevices.first(where: { $0.id == reqId })
-            ?? videoDevices.first(where: {
-                guard let name = pendingRequestedDeviceName else { return false }
-                return $0.name.caseInsensitiveCompare(name) == .orderedSame
-            }) {
-            pendingRequestedDeviceId = nil
-            pendingRequestedDeviceName = nil
-            if selectedDevice?.id != requested.id || !isConnected || !client.hasActiveConnection {
-                selectDevice(
-                    requested,
-                    stopPreviousApp: selectedDevice != nil && selectedDevice?.id != requested.id,
-                    preservePendingCast: pendingAutoCastAfterConnect
-                )
-            } else if pendingAutoCastAfterConnect, let payload = currentPayload {
-                pendingAutoCastAfterConnect = false
-                let startAt = pendingStartTime
-                let wasResumed = pendingAutoResumed
-                pendingStartTime = 0
-                pendingAutoResumed = false
-                castCurrentPayload(payload, startTime: startAt, isAutoResume: wasResumed)
+        // If Safari requested a specific TV, wait strictly for that TV — NEVER fall through
+        // to videoDevices.first and hijack a different TV if another device answers Bonjour first!
+        if let reqId = pendingRequestedDeviceId {
+            if let requested = videoDevices.first(where: { $0.id == reqId })
+                ?? videoDevices.first(where: {
+                    guard let name = pendingRequestedDeviceName else { return false }
+                    return $0.name.caseInsensitiveCompare(name) == .orderedSame
+                }) {
+                pendingRequestedDeviceId = nil
+                pendingRequestedDeviceName = nil
+                if selectedDevice?.id != requested.id || !isConnected || !client.hasActiveConnection {
+                    selectDevice(
+                        requested,
+                        stopPreviousApp: selectedDevice != nil && selectedDevice?.id != requested.id,
+                        preservePendingCast: pendingAutoCastAfterConnect
+                    )
+                } else if pendingAutoCastAfterConnect, let payload = currentPayload {
+                    pendingAutoCastAfterConnect = false
+                    let startAt = pendingStartTime
+                    let wasResumed = pendingAutoResumed
+                    pendingStartTime = 0
+                    pendingAutoResumed = false
+                    castCurrentPayload(payload, startTime: startAt, isAutoResume: wasResumed)
+                }
             }
             return
         }
@@ -693,10 +761,10 @@ final class CastController: ObservableObject {
         }
     }
 
-    func startCasting(payload: CastPayload, startTime: Double? = nil, honorPayloadDevice: Bool = false) {
+    func startCasting(payload: CastPayload, startTime: Double? = nil, honorPayloadDevice: Bool = false, targetDevice: CastDevice? = nil) {
         if let blockedHost = privateLANHostIfBlocked(in: payload) {
             blockedLocalNetworkHost = blockedHost
-            pendingBlockedLocalAction = .cast(payload, startTime, honorPayloadDevice)
+            pendingBlockedLocalAction = .cast(payload, startTime, honorPayloadDevice, targetDevice)
             return
         }
         blockedLocalNetworkHost = nil
@@ -759,7 +827,14 @@ final class CastController: ObservableObject {
 
         // Only honor payload.deviceId on a fresh Safari deep link — never let a stale saved deviceId
         // hijack the user back to an old TV when switching TVs or playing from Recent!
-        if honorPayloadDevice, let reqId = payload.deviceId, !reqId.isEmpty {
+        if let explicitDevice = targetDevice {
+            UserDefaults.standard.set(explicitDevice.id, forKey: lastDeviceKey)
+            if selectedDevice?.id != explicitDevice.id {
+                pendingAutoCastAfterConnect = true
+                selectDevice(explicitDevice, stopPreviousApp: selectedDevice != nil, preservePendingCast: true)
+                return
+            }
+        } else if honorPayloadDevice, let reqId = payload.deviceId, !reqId.isEmpty {
             UserDefaults.standard.set(reqId, forKey: lastDeviceKey)
             let selectedMatches = selectedDevice.map { dev in
                 dev.id == reqId || (payload.deviceName.map { dev.name.caseInsensitiveCompare($0) == .orderedSame } ?? false)
@@ -960,6 +1035,10 @@ final class CastController: ObservableObject {
     }
 
     func play() {
+        if pendingRequestedDeviceId != nil {
+            discovery.start()
+            return
+        }
         // If Chromecast is idle or lost its mediaSessionId, reload from last known position instead of dropping PLAY!
         if (mediaStatus.playerState == .idle || mediaStatus.mediaSessionId == 0), let payload = currentPayload {
             let resumeAt = max(mediaStatus.currentTime, lastKnownPlaybackTime)
@@ -973,6 +1052,7 @@ final class CastController: ObservableObject {
     }
 
     func pause() {
+        guard pendingRequestedDeviceId == nil else { return }
         mediaStatus.playerState = .paused
         syncNowPlaying(isPlayingOverride: false)
         if let payload = currentPayload, mediaStatus.currentTime >= 10 {
@@ -991,6 +1071,7 @@ final class CastController: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        guard pendingRequestedDeviceId == nil else { return }
         let maxDur = mediaStatus.duration > 0 ? mediaStatus.duration : (currentPayload?.duration ?? 0)
         let clamped = maxDur > 0 ? min(maxDur, max(0, seconds)) : max(0, seconds)
         if mediaStatus.playerState == .idle && mediaStatus.mediaSessionId == 0, let payload = currentPayload {
@@ -1084,6 +1165,7 @@ final class CastController: ObservableObject {
             let dur = mediaStatus.duration > 0 ? mediaStatus.duration : (payload.duration ?? 0)
             recordProgress(for: payload, position: pos, duration: dur, forcePersist: true)
         }
+        clearPendingRequestedDevice()
         pendingAutoCastAfterConnect = false
         pendingSeekAfterReconnect = nil
         hasUnconfirmedLoad = false
@@ -1132,7 +1214,8 @@ final class CastController: ObservableObject {
     }
 
     private func scheduleAutoReconnect(immediate: Bool = false) {
-        guard reconnectTask == nil, reconnectAttemptCount < 5 else { return }
+        guard reconnectTask == nil, reconnectAttemptCount < 5,
+              pendingRequestedDeviceId == nil, pendingDeviceConfirmation == nil else { return }
         let delays: [UInt64] = [1_500_000_000, 3_000_000_000, 6_000_000_000, 10_000_000_000, 15_000_000_000]
         let delay: UInt64 = (immediate && reconnectAttemptCount == 0)
             ? 150_000_000
@@ -1145,7 +1228,9 @@ final class CastController: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 self.reconnectTask = nil
-                guard !self.isConnected, !self.client.hasActiveConnection, !self.explicitUserStop, let device = self.selectedDevice else { return }
+                guard !self.isConnected, !self.client.hasActiveConnection, !self.explicitUserStop,
+                      self.pendingRequestedDeviceId == nil, self.pendingDeviceConfirmation == nil,
+                      let device = self.selectedDevice else { return }
                 self.appendLog("[Cast] Auto-reconnecting to \(device.name) (attempt \(attempt)/5)...")
                 self.client.connect(to: device)
             }
@@ -1153,6 +1238,7 @@ final class CastController: ObservableObject {
     }
 
     func reconnectIfNeeded() {
+        guard pendingRequestedDeviceId == nil, pendingDeviceConfirmation == nil else { return }
         if let device = selectedDevice, !isConnected, !client.hasActiveConnection {
             client.connect(to: device)
         }

@@ -4,12 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RESOURCES_DIR = path.resolve(__dirname, "../Resources");
 
-function loadBackgroundHarness() {
+function loadBackgroundHarness({ nativeHandler = null } = {}) {
   const src = fs.readFileSync(path.join(RESOURCES_DIR, "background.js"), "utf8");
   const listeners = {
     onMessage: [],
@@ -18,12 +19,18 @@ function loadBackgroundHarness() {
   };
   const storageData = {};
   const sentTabMessages = [];
+  const nativeMessages = [];
 
   const browser = {
     storage: {
       local: {
-        async get(key) {
-          return { [key]: storageData[key] };
+        async get(keys) {
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const k of keys) out[k] = storageData[k];
+            return out;
+          }
+          return { [keys]: storageData[keys] };
         },
         async set(obj) {
           Object.assign(storageData, obj);
@@ -47,6 +54,11 @@ function loadBackgroundHarness() {
       onMessage: { addListener(fn) { listeners.onMessage.push(fn); } },
       onInstalled: { addListener() {} },
       onStartup: { addListener() {} },
+      async sendNativeMessage(appId, msg) {
+        nativeMessages.push({ appId, msg });
+        if (nativeHandler) return await nativeHandler(appId, msg);
+        return { ok: true, devices: [] };
+      },
     },
     alarms: {
       create() {},
@@ -85,7 +97,7 @@ function loadBackgroundHarness() {
     }
   }
 
-  return { send, sentTabMessages, triggerTabUpdated };
+  return { send, sentTabMessages, nativeMessages, storageData, triggerTabUpdated };
 }
 
 function loadDetectorHarness({ href = "https://player.example/e/episode-2", fetchImpl = null, cryptoObj = null } = {}) {
@@ -848,4 +860,957 @@ test("background.js: SPA_NAV message clears stale episode when pushState changes
   assert.ok(sentTabMessages.slice(prevCount).some((m) => m.payload.type === "SPA_RESET"));
   const state = await send({ type: "GET_OVERLAY_STATE", tabId: 1 });
   assert.equal(state.topStream, null);
+});
+
+// -------------------------------------------------------
+// Browser Device Confirmation Prompt Regression Tests
+// -------------------------------------------------------
+
+class FakeClassList {
+  constructor(owner) {
+    this.owner = owner;
+    this._set = new Set();
+  }
+  _syncFromString(str) {
+    this._set = new Set(String(str || "").split(/\s+/).filter(Boolean));
+  }
+  toString() { return Array.from(this._set).join(" "); }
+  add(...names) { for (const n of names) if (n) this._set.add(n); }
+  remove(...names) { for (const n of names) this._set.delete(n); }
+  contains(name) { return this._set.has(name); }
+  toggle(name, force) {
+    if (force === true) { this._set.add(name); return true; }
+    if (force === false) { this._set.delete(name); return false; }
+    if (this._set.has(name)) { this._set.delete(name); return false; }
+    this._set.add(name); return true;
+  }
+}
+
+class FakeElement {
+  constructor(tagName = "div", id = "") {
+    this.tagName = String(tagName).toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.parentNode = null;
+    this.classList = new FakeClassList(this);
+    this.style = {};
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.disabled = false;
+    this._textContent = "";
+    this.href = "";
+    this.offsetWidth = 96;
+    this.offsetHeight = 34;
+    this.onclick = null;
+    this._shadow = null;
+  }
+  get className() { return this.classList.toString(); }
+  set className(v) { this.classList._syncFromString(v); }
+  get textContent() {
+    if (this.children.length === 0) return this._textContent;
+    return this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this._textContent = String(v ?? "");
+    this.children = [];
+  }
+  get innerHTML() { return this._innerHTML || ""; }
+  set innerHTML(v) {
+    this._innerHTML = String(v ?? "");
+    this.children = [];
+    this._textContent = "";
+    if (this._innerHTML.includes("sc-lbl")) {
+      const span = new FakeElement("span");
+      span.className = "sc-lbl";
+      span.textContent = "Cast";
+      this.appendChild(span);
+    }
+  }
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  attachShadow() {
+    this._shadow = new FakeElement("#shadow");
+    return this._shadow;
+  }
+  querySelector(sel) {
+    const match = (el) => {
+      if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+      if (sel.startsWith("#")) return el.id === sel.slice(1);
+      return el.tagName.toLowerCase() === sel.toLowerCase();
+    };
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (match(ch)) return ch;
+        const found = walk(ch);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(this);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = (el) => {
+      if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+      if (sel.startsWith("#")) return el.id === sel.slice(1);
+      return el.tagName.toLowerCase() === sel.toLowerCase();
+    };
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (match(ch)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  click() {
+    if (this.disabled) return;
+    const ev = {
+      target: this,
+      preventDefault() {},
+      stopPropagation() {},
+    };
+    if (typeof this.onclick === "function") this.onclick(ev);
+    for (const fn of this.listeners.get("click") || []) fn.call(this, ev);
+  }
+}
+
+function decodeDeepLinkPayload(url) {
+  const u = new URL(url);
+  assert.equal(u.protocol, "safaricast:");
+  const p = u.searchParams.get("p");
+  assert.ok(p, `Expected uncompressed p= param in test harness URL: ${url}`);
+  let b64 = p.replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4) b64 += "=";
+  return JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+}
+
+test("background.js: DISCOVER_DEVICES caches devices and SAVE_LAST_DEVICE persists chosen TV", async () => {
+  const { send, nativeMessages } = loadBackgroundHarness({
+    nativeHandler: async () => ({
+      ok: true,
+      devices: [
+        { id: "tv-living", name: "Living Room TV", model: "Google TV" },
+        { id: "tv-bedroom", name: "Bedroom TV", model: "Chromecast" },
+      ],
+    }),
+  });
+
+  const initial = await send({ type: "GET_CAST_DEVICES" }, {});
+  assert.equal(initial.devices.length, 0);
+  assert.equal(initial.lastDevice, null);
+  assert.equal(nativeMessages.length, 0);
+
+  const disc = await send({ type: "DISCOVER_DEVICES" }, {});
+  assert.equal(nativeMessages.length, 1);
+  assert.equal(disc.devices.length, 2);
+
+  await send({ type: "SAVE_LAST_DEVICE", device: { id: "tv-bedroom", name: "Bedroom TV" } }, {});
+
+  const cached = await send({ type: "GET_CAST_DEVICES" }, {});
+  assert.equal(cached.devices.length, 2);
+  assert.equal(cached.lastDevice.id, "tv-bedroom");
+  assert.equal(cached.lastDevice.name, "Bedroom TV");
+});
+
+test("popup.js: single-screen popup pre-selects last used TV inline, allows switching before casting, and stays disabled when no last-used match", async () => {
+  const src = fs.readFileSync(path.join(RESOURCES_DIR, "popup.js"), "utf8");
+  const ids = [
+    "shieldBtn", "shieldText", "deviceScanBtn", "content", "emptyState", "emptyRescanBtn",
+    "heroSection", "heroStatus", "heroTitle", "heroMeta", "heroDomain",
+    "heroCastBtn", "heroCopyBtn", "otherSection", "drawerToggle", "drawerLabel",
+    "drawerArrow", "otherList", "confirmDot", "confirmStatusText",
+    "confirmDeviceList", "toast",
+  ];
+  const elements = new Map(ids.map((id) => [id, new FakeElement("div", id)]));
+  elements.get("heroCastBtn").disabled = true;
+
+  const sentTabMessages = [];
+  const savedDevices = [];
+  let popupClosed = false;
+  let mockDevices = [
+    { id: "tv-living", name: "Living Room TV", model: "Google TV" },
+    { id: "tv-bedroom", name: "Bedroom TV", model: "Chromecast" },
+  ];
+  let mockLastDevice = { id: "tv-bedroom", name: "Bedroom TV" };
+
+  const browser = {
+    tabs: {
+      async query() {
+        return [{ id: 42, url: "https://watch.example/ep1", title: "Episode 1" }];
+      },
+      async sendMessage(tabId, msg) {
+        sentTabMessages.push({ tabId, msg });
+        if (msg.type === "GET_PAGE_META") return { title: "Episode 1", artworkUrl: "", pageMeta: null };
+        return { opened: true };
+      },
+    },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "GET_CAST_DEVICES" || msg.type === "DISCOVER_DEVICES") {
+          return { devices: mockDevices, lastDevice: mockLastDevice, error: "", fromCache: false };
+        }
+        if (msg.type === "SAVE_LAST_DEVICE") {
+          savedDevices.push(msg.device);
+          return { ok: true };
+        }
+        if (msg.type === "GET_TAB_STREAMS") {
+          return {
+            shieldEnabled: true,
+            shieldBlocked: 0,
+            hiddenAdCount: 0,
+            subtitles: [],
+            embeddedSegments: [],
+            chapterTrackUrl: "",
+            streams: [{
+              url: "https://cdn.example/ep1.m3u8",
+              title: "Episode 1",
+              format: "HLS",
+              resolution: "1080p",
+              duration: 1440,
+              host: "cdn.example",
+              contentType: "application/x-mpegurl",
+              isPlaying: true,
+            }],
+          };
+        }
+        return {};
+      },
+    },
+  };
+
+  const sandbox = {
+    browser,
+    document: {
+      getElementById: (id) => elements.get(id) || null,
+      createElement: (tag) => new FakeElement(tag),
+    },
+    window: { close: () => { popupClosed = true; } },
+    navigator: { clipboard: { writeText: async () => {} } },
+    URL,
+    TextEncoder,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    console,
+  };
+
+  vm.runInNewContext(src, sandbox, { filename: "popup.js" });
+  await flushMicrotasks(15);
+
+  const heroCastBtn = elements.get("heroCastBtn");
+  const deviceList = elements.get("confirmDeviceList");
+
+  // Last used TV (Bedroom TV) is visibly pre-selected on the single-screen popup, with 0 auto-casts
+  assert.equal(heroCastBtn.disabled, false);
+  assert.equal(heroCastBtn.textContent, "Cast to Bedroom TV");
+  assert.equal(sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST").length, 0);
+
+  // Switching to Living Room TV updates CTA without casting yet
+  const livingBtn = deviceList.children.find((el) => el.textContent.includes("Living Room TV"));
+  assert.ok(livingBtn, "Expected Living Room TV option inline in popup");
+  livingBtn.click();
+  await flushMicrotasks(10);
+
+  assert.equal(heroCastBtn.textContent, "Cast to Living Room TV");
+  assert.equal(sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST").length, 0);
+
+  // Tapping primary Cast button opens SafariCast with Living Room TV
+  heroCastBtn.click();
+  await flushMicrotasks(10);
+
+  const openCalls = sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST");
+  assert.equal(openCalls.length, 1);
+  const decoded = decodeDeepLinkPayload(openCalls[0].msg.url);
+  assert.equal(decoded.deviceId, "tv-living");
+  assert.equal(decoded.deviceName, "Living Room TV");
+  assert.equal(savedDevices[0].id, "tv-living");
+  assert.equal(popupClosed, true);
+
+  // When 0 TVs are discovered and last-used TV is absent, button disables safely and SharePlay remains selectable
+  mockDevices = [];
+  mockLastDevice = { id: "tv-other-home", name: "Old TV" };
+  elements.get("deviceScanBtn").click();
+  await flushMicrotasks(10);
+  assert.equal(heroCastBtn.disabled, true, "Unavailable device must clear selection instead of guessing");
+  assert.equal(heroCastBtn.textContent, "Select a Device");
+  assert.ok(!deviceList.children.some((el) => el.textContent.includes("Choose TV in SafariCast")), "Choose TV in SafariCast option must be removed");
+
+  const sharePlayBtn = deviceList.children.find((el) => el.textContent.includes("SharePlay (This Device)"));
+  assert.ok(sharePlayBtn);
+  sharePlayBtn.click();
+  await flushMicrotasks(10);
+  assert.equal(heroCastBtn.textContent, "Watch with SharePlay");
+  heroCastBtn.click();
+  await flushMicrotasks(10);
+  const openCalls2 = sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST");
+  assert.equal(openCalls2.length, 2);
+  const decodedLocal = decodeDeepLinkPayload(openCalls2[1].msg.url);
+  assert.equal(decodedLocal.deviceId, "__local__");
+  assert.equal(decodedLocal.deviceName, "SharePlay (This Device)");
+});
+
+test("bridge.js: Floating on-video Cast button opens confirmation modal without auto-casting, confirms chosen TV, and closes on SPA_RESET", async () => {
+  const src = fs.readFileSync(path.join(RESOURCES_DIR, "bridge.js"), "utf8");
+  const messageListeners = [];
+  const docElement = new FakeElement("html");
+  const docBody = new FakeElement("body");
+  docElement.appendChild(docBody);
+
+  const triggeredDeepLinks = [];
+  const originalCreateElement = (tag) => {
+    const el = new FakeElement(tag);
+    if (String(tag).toLowerCase() === "a") {
+      const baseClick = el.click.bind(el);
+      el.click = () => {
+        if (el.href && el.href.startsWith("safaricast://")) {
+          triggeredDeepLinks.push(el.href);
+        }
+        baseClick();
+      };
+    }
+    return el;
+  };
+
+  const videoEl = {
+    getBoundingClientRect: () => ({ top: 40, left: 20, right: 660, bottom: 400, width: 640, height: 360 }),
+  };
+
+  const browser = {
+    runtime: {
+      onMessage: { addListener: (fn) => messageListeners.push(fn) },
+      async sendMessage(msg) {
+        if (msg.type === "GET_SHIELD_STATE") return { enabled: true };
+        if (msg.type === "GET_OVERLAY_STATE") {
+          return {
+            type: "OVERLAY_STATE",
+            topStream: {
+              url: "https://cdn.example/show-ep1.m3u8",
+              title: "Show Ep 1",
+              format: "HLS",
+              resolution: "1080p",
+              duration: 1400,
+              contentType: "application/x-mpegurl",
+            },
+            subtitles: [],
+            embeddedSegments: [],
+            chapterTrackUrl: "",
+            device: { id: "tv-bedroom", name: "Bedroom TV" },
+          };
+        }
+        if (msg.type === "GET_CAST_DEVICES" || msg.type === "DISCOVER_DEVICES") {
+          return {
+            devices: [
+              { id: "tv-living", name: "Living Room TV", model: "Google TV" },
+              { id: "tv-bedroom", name: "Bedroom TV", model: "Chromecast" },
+            ],
+            lastDevice: { id: "tv-bedroom", name: "Bedroom TV" },
+            error: "",
+          };
+        }
+        if (msg.type === "SAVE_LAST_DEVICE") return { ok: true };
+        return {};
+      },
+    },
+  };
+
+  const windowObj = {
+    innerWidth: 800,
+    innerHeight: 600,
+    location: new URL("https://watch.example/ep1"),
+    addEventListener() {},
+    dispatchEvent() {},
+    CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+  };
+  windowObj.top = windowObj;
+  windowObj.window = windowObj;
+
+  const sandbox = {
+    browser,
+    window: windowObj,
+    location: windowObj.location,
+    navigator: { userAgent: "TestSafari" },
+    document: {
+      title: "Show Ep 1",
+      cookie: "",
+      hidden: false,
+      documentElement: docElement,
+      head: docElement,
+      body: docBody,
+      createElement: originalCreateElement,
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === "video" ? [videoEl] : []),
+      addEventListener() {},
+    },
+    CustomEvent: windowObj.CustomEvent,
+    URL,
+    TextEncoder,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    console,
+  };
+
+  vm.runInNewContext(src, sandbox, { filename: "bridge.js" });
+  await flushMicrotasks(15);
+
+  const hostEl = docElement.children.find((c) => c.id === "safaricast-video-overlay-host");
+  assert.ok(hostEl && hostEl._shadow, "Expected floating Cast overlay shadow host");
+  const shadow = hostEl._shadow;
+
+  const castBtn = shadow.querySelector(".sc-cast-btn");
+  const lbl = shadow.querySelector(".sc-lbl");
+  const backdrop = shadow.querySelector(".sc-backdrop");
+  const confirmBtn = shadow.querySelector(".sc-btn-confirm");
+  const devList = shadow.querySelector(".sc-dev-list");
+
+  assert.equal(lbl.textContent, "Cast", "Floating Cast pill must stay 'Cast' and never imply auto-casting to old TV");
+
+  // Step 1: Tap floating Cast button -> opens modal with Last Used TV pre-selected, triggers ZERO deep links
+  castBtn.click();
+  await flushMicrotasks(15);
+
+  assert.equal(backdrop.classList.contains("open"), true, "Confirmation modal must open on floating Cast tap");
+  assert.equal(triggeredDeepLinks.length, 0, "Tapping floating Cast button must NOT trigger safaricast:// directly");
+  assert.equal(confirmBtn.disabled, false, "Last used TV (Bedroom TV) must be pre-selected in modal");
+  assert.equal(confirmBtn.textContent, "Cast to Bedroom TV");
+
+  // Step 2: SPA_RESET closes open confirmation modal cleanly
+  for (const fn of messageListeners) fn({ type: "SPA_RESET" });
+  assert.equal(backdrop.classList.contains("open"), false, "SPA_RESET must close an open confirmation modal");
+
+  // Restore stream and open modal again
+  for (const fn of messageListeners) {
+    fn({
+      type: "OVERLAY_STATE",
+      topStream: {
+        url: "https://cdn.example/show-ep2.m3u8",
+        title: "Show Ep 2",
+        format: "HLS",
+        resolution: "1080p",
+        duration: 1450,
+        contentType: "application/x-mpegurl",
+      },
+      subtitles: [],
+      embeddedSegments: [],
+      chapterTrackUrl: "",
+      device: { id: "tv-bedroom", name: "Bedroom TV" },
+    });
+  }
+  castBtn.click();
+  await flushMicrotasks(15);
+
+  // Step 3: Select Living Room TV -> prebuilds deep link & enables Confirm button
+  const livingOpt = devList.children.find((el) => el.textContent.includes("Living Room TV"));
+  assert.ok(livingOpt, "Expected Living Room TV in modal device list");
+  livingOpt.click();
+  await flushMicrotasks(10);
+
+  assert.equal(confirmBtn.disabled, false);
+  assert.equal(confirmBtn.textContent, "Cast to Living Room TV");
+  assert.equal(triggeredDeepLinks.length, 0, "Selecting a device must wait for Confirm tap before opening SafariCast");
+
+  // Step 4: Tap Confirm -> synchronously opens safaricast:// with Living Room TV
+  confirmBtn.click();
+  assert.equal(backdrop.classList.contains("open"), false, "Modal must close after confirming");
+  assert.equal(triggeredDeepLinks.length, 1, "Confirm must trigger safaricast:// synchronously without awaiting");
+  const decoded = decodeDeepLinkPayload(triggeredDeepLinks[0]);
+  assert.equal(decoded.url, "https://cdn.example/show-ep2.m3u8");
+  assert.equal(decoded.deviceId, "tv-living");
+  assert.equal(decoded.deviceName, "Living Room TV");
+});
+
+test("bridge.js: slower GET_CAST_DEVICES never overwrites fresh DISCOVER_DEVICES, late OVERLAY_STATE refreshes modal payload, and null stream closes modal", async () => {
+  const src = fs.readFileSync(path.join(RESOURCES_DIR, "bridge.js"), "utf8");
+  const messageListeners = [];
+  const docElement = new FakeElement("html");
+  const docBody = new FakeElement("body");
+  docElement.appendChild(docBody);
+
+  const triggeredDeepLinks = [];
+  const originalCreateElement = (tag) => {
+    const el = new FakeElement(tag);
+    if (String(tag).toLowerCase() === "a") {
+      const baseClick = el.click.bind(el);
+      el.click = () => {
+        if (el.href && el.href.startsWith("safaricast://")) {
+          triggeredDeepLinks.push(el.href);
+        }
+        baseClick();
+      };
+    }
+    return el;
+  };
+
+  let resolveSlowCache = null;
+  const videoEl = {
+    getBoundingClientRect: () => ({ top: 40, left: 20, right: 660, bottom: 400, width: 640, height: 360 }),
+  };
+
+  const browser = {
+    runtime: {
+      onMessage: { addListener: (fn) => messageListeners.push(fn) },
+      sendMessage(msg) {
+        if (msg.type === "GET_SHIELD_STATE") return Promise.resolve({ enabled: true });
+        if (msg.type === "GET_OVERLAY_STATE") {
+          return Promise.resolve({
+            type: "OVERLAY_STATE",
+            topStream: {
+              url: "https://cdn.example/live-ep.m3u8",
+              title: "Live Ep",
+              format: "HLS",
+              resolution: "1080p",
+              duration: 1400,
+              contentType: "application/x-mpegurl",
+            },
+            subtitles: [],
+            embeddedSegments: [],
+            chapterTrackUrl: "",
+            device: null,
+          });
+        }
+        if (msg.type === "GET_CAST_DEVICES") {
+          // Resolves AFTER DISCOVER_DEVICES with stale cached list
+          return new Promise((resolve) => {
+            resolveSlowCache = () => resolve({
+              devices: [{ id: "tv-stale", name: "Stale Cached TV", model: "Old" }],
+              lastDevice: null,
+            });
+          });
+        }
+        if (msg.type === "DISCOVER_DEVICES") {
+          return Promise.resolve({
+            devices: [{ id: "tv-fresh", name: "Fresh TV", model: "Google TV" }],
+            lastDevice: null,
+            error: "",
+            fromCache: false,
+          });
+        }
+        return Promise.resolve({ ok: true });
+      },
+    },
+  };
+
+  const windowObj = {
+    innerWidth: 800,
+    innerHeight: 600,
+    location: new URL("https://watch.example/live-ep"),
+    addEventListener() {},
+    dispatchEvent() {},
+    CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+  };
+  windowObj.top = windowObj;
+  windowObj.window = windowObj;
+
+  const sandbox = {
+    browser,
+    window: windowObj,
+    location: windowObj.location,
+    navigator: { userAgent: "TestSafari" },
+    document: {
+      title: "Live Ep",
+      cookie: "",
+      hidden: false,
+      documentElement: docElement,
+      head: docElement,
+      body: docBody,
+      createElement: originalCreateElement,
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === "video" ? [videoEl] : []),
+      addEventListener() {},
+    },
+    CustomEvent: windowObj.CustomEvent,
+    URL,
+    TextEncoder,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    console,
+  };
+
+  vm.runInNewContext(src, sandbox, { filename: "bridge.js" });
+  await flushMicrotasks(15);
+
+  const shadow = docElement.children.find((c) => c.id === "safaricast-video-overlay-host")._shadow;
+  const castBtn = shadow.querySelector(".sc-cast-btn");
+  const backdrop = shadow.querySelector(".sc-backdrop");
+  const devList = shadow.querySelector(".sc-dev-list");
+  const confirmBtn = shadow.querySelector(".sc-btn-confirm");
+
+  castBtn.click();
+  await flushMicrotasks(10);
+
+  // Fresh TV is present; now resolve slow stale cache and verify it does NOT overwrite Fresh TV
+  assert.ok(devList.children.some((el) => el.textContent.includes("Fresh TV")));
+  assert.ok(!devList.children.some((el) => el.textContent.includes("Choose TV in SafariCast")), "Choose TV in SafariCast option must not be shown");
+  resolveSlowCache();
+  await flushMicrotasks(10);
+
+  assert.ok(devList.children.some((el) => el.textContent.includes("Fresh TV")), "Slow GET_CAST_DEVICES must NOT overwrite fresh DISCOVER_DEVICES");
+  assert.ok(!devList.children.some((el) => el.textContent.includes("Stale Cached TV")));
+
+  // Select Fresh TV, then late-arriving OVERLAY_STATE adds English subtitles + inline audio while modal is open
+  devList.children.find((el) => el.textContent.includes("Fresh TV")).click();
+  await flushMicrotasks(10);
+
+  for (const fn of messageListeners) {
+    fn({
+      type: "OVERLAY_STATE",
+      topStream: {
+        url: "https://cdn.example/live-ep.m3u8",
+        title: "Live Ep",
+        format: "HLS",
+        resolution: "1080p",
+        duration: 1400,
+        contentType: "application/x-mpegurl",
+        inlineAudioManifest: "#EXTM3U\n#EXTINF:6,\naudio.ts\n",
+      },
+      subtitles: [{ url: "https://cdn.example/en.vtt", label: "English", language: "en" }],
+      embeddedSegments: [],
+      chapterTrackUrl: "",
+      device: null,
+    });
+  }
+  await flushMicrotasks(10);
+
+  confirmBtn.click();
+  assert.equal(triggeredDeepLinks.length, 1);
+  const decoded = decodeDeepLinkPayload(triggeredDeepLinks[0]);
+  assert.equal(decoded.deviceId, "tv-fresh");
+  assert.equal(decoded.subtitles.length, 1, "Late-arriving subtitles while modal is open must refresh prebuilt deep link");
+  assert.ok(decoded.inlineAudioManifest.includes("audio.ts"), "Late-arriving audio manifest while modal is open must refresh prebuilt deep link");
+
+  // Reopen modal and verify null topStream (e.g. FRAME_UNLOAD) closes it
+  castBtn.click();
+  await flushMicrotasks(10);
+  assert.equal(backdrop.classList.contains("open"), true);
+  for (const fn of messageListeners) {
+    fn({ type: "OVERLAY_STATE", topStream: null, subtitles: [], embeddedSegments: [], chapterTrackUrl: "", device: null });
+  }
+  assert.equal(backdrop.classList.contains("open"), false, "Null topStream must close open confirmation modal");
+});
+
+test("popup.js: mini-cast uses selected inline device, surfaces discovery error with cached TVs, and 1.5s re-check updates prebuilt hero link", async () => {
+  const src = fs.readFileSync(path.join(RESOURCES_DIR, "popup.js"), "utf8");
+  const ids = [
+    "shieldBtn", "shieldText", "deviceScanBtn", "content", "emptyState", "emptyRescanBtn",
+    "heroSection", "heroStatus", "heroTitle", "heroMeta", "heroDomain",
+    "heroCastBtn", "heroCopyBtn", "otherSection", "drawerToggle", "drawerLabel",
+    "drawerArrow", "otherList", "confirmDot", "confirmStatusText",
+    "confirmDeviceList", "toast",
+  ];
+  const elements = new Map(ids.map((id) => [id, new FakeElement("div", id)]));
+  elements.get("heroCastBtn").disabled = true;
+
+  const scheduledTimers = [];
+  const sentTabMessages = [];
+  let streamCallCount = 0;
+
+  const browser = {
+    tabs: {
+      async query() { return [{ id: 9, url: "https://watch.example/ep2", title: "Ep 2" }]; },
+      async sendMessage(tabId, msg) {
+        sentTabMessages.push({ tabId, msg });
+        if (msg.type === "GET_PAGE_META") return { title: "Ep 2", artworkUrl: "", pageMeta: null };
+        return { opened: true };
+      },
+    },
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "GET_CAST_DEVICES") {
+          return { devices: [{ id: "tv-cached", name: "Cached TV", model: "Chromecast" }], lastDevice: null };
+        }
+        if (msg.type === "DISCOVER_DEVICES") {
+          return {
+            devices: [{ id: "tv-cached", name: "Cached TV", model: "Chromecast" }],
+            lastDevice: null,
+            error: "Local Network denied",
+            fromCache: true,
+          };
+        }
+        if (msg.type === "GET_TAB_STREAMS") {
+          streamCallCount += 1;
+          const hasDecryptedAudio = streamCallCount >= 2;
+          return {
+            shieldEnabled: true,
+            shieldBlocked: 0,
+            hiddenAdCount: 0,
+            subtitles: hasDecryptedAudio ? [{ url: "https://cdn.example/en.vtt", label: "English", language: "en" }] : [],
+            embeddedSegments: [],
+            chapterTrackUrl: "",
+            streams: [
+              {
+                url: "https://cdn.example/main.m3u8",
+                title: "Ep 2",
+                format: "HLS",
+                resolution: "1080p",
+                duration: 1400,
+                host: "cdn.example",
+                contentType: "application/x-mpegurl",
+                needsAudioPlayHint: !hasDecryptedAudio,
+                inlineAudioManifest: hasDecryptedAudio ? "#EXTM3U\n#EXTINF:6,\ndecrypted.ts\n" : "",
+              },
+              {
+                url: "https://cdn.example/alt-720.m3u8",
+                title: "Ep 2 Alt",
+                format: "HLS",
+                resolution: "720p",
+                duration: 1400,
+                host: "cdn.example",
+                contentType: "application/x-mpegurl",
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+    },
+  };
+
+  const sandbox = {
+    browser,
+    document: {
+      getElementById: (id) => elements.get(id) || null,
+      createElement: (tag) => new FakeElement(tag),
+    },
+    window: { close: () => {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    URL,
+    TextEncoder,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: (fn, ms) => { scheduledTimers.push({ fn, ms }); return scheduledTimers.length; },
+    clearTimeout: () => {},
+    console,
+  };
+
+  vm.runInNewContext(src, sandbox, { filename: "popup.js" });
+  await flushMicrotasks(15);
+
+  // Without a last-used device, both heroCastBtn and mini-cast stay disabled until a device is picked
+  const miniCast = elements.get("otherList").querySelector(".mini-cast");
+  assert.ok(miniCast, "Expected mini-cast button in other streams list");
+  assert.equal(miniCast.disabled, true, "mini-cast must stay disabled when no device is selected");
+  assert.ok(
+    elements.get("confirmStatusText").textContent.includes("Local Network unavailable"),
+    "Discovery error must still surface even when cached TVs are displayed"
+  );
+  assert.ok(
+    !elements.get("confirmDeviceList").children.some((el) => el.textContent.includes("Choose TV in SafariCast")),
+    "Choose TV in SafariCast option must not be shown"
+  );
+
+  // Select Cached TV -> enables hero and mini-cast, then fire 1.5s re-check timer
+  elements.get("confirmDeviceList").children.find((el) => el.textContent.includes("Cached TV")).click();
+  await flushMicrotasks(10);
+  assert.equal(miniCast.disabled, false);
+
+  const recheck = scheduledTimers.find((t) => t.ms === 1500);
+  assert.ok(recheck, "Expected 1.5s recheck timer when needsAudioPlayHint was true");
+  recheck.fn();
+  await flushMicrotasks(15);
+
+  elements.get("heroCastBtn").click();
+  await flushMicrotasks(10);
+
+  const opens = sentTabMessages.filter((m) => m.msg.type === "OPEN_SAFARICAST");
+  assert.equal(opens.length, 1);
+  const decoded = decodeDeepLinkPayload(opens[0].msg.url);
+  assert.equal(decoded.subtitles.length, 1, "1.5s recheck must update hero deep link subtitles");
+  assert.ok(decoded.inlineAudioManifest.includes("decrypted.ts"), "1.5s recheck must update hero deep link audio manifest");
+});
+
+test("end-to-end extension integration: detector_main.js -> bridge.js -> background.js -> popup.js -> bridge.js emits deflate-compressed safaricast:// with confirmed TV", async () => {
+  // 1. Load real background.js with native discovery returning 2 TVs and a stale saved Bedroom TV
+  const { send: bgSend, storageData } = loadBackgroundHarness({
+    nativeHandler: async (_appId, msg) => {
+      assert.equal(msg.action, "discover_devices");
+      return {
+        ok: true,
+        devices: [
+          { id: "tv-living", name: "Living Room TV", model: "Google TV" },
+          { id: "tv-bedroom", name: "Bedroom TV", model: "Chromecast" },
+        ],
+      };
+    },
+  });
+  storageData["safaricast_selected_tv"] = { id: "tv-bedroom", name: "Bedroom TV" };
+
+  // 2. Wire real bridge.js talking directly to real background.js
+  const bridgeSrc = fs.readFileSync(path.join(RESOURCES_DIR, "bridge.js"), "utf8");
+  const bridgeMsgListeners = [];
+  const docElement = new FakeElement("html");
+  const docBody = new FakeElement("body");
+  docElement.appendChild(docBody);
+  const openedDeepLinks = [];
+  const videoRect = { top: 20, left: 20, right: 660, bottom: 380, width: 640, height: 360 };
+  const windowListeners = new Map();
+
+  const bridgeWindow = {
+    innerWidth: 800,
+    innerHeight: 600,
+    location: new URL("https://stream.example/watch/ep5"),
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of windowListeners.get(ev.type) || []) fn(ev);
+    },
+    CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+  };
+  bridgeWindow.top = bridgeWindow;
+  bridgeWindow.window = bridgeWindow;
+
+  vm.runInNewContext(bridgeSrc, {
+    browser: {
+      runtime: {
+        onMessage: { addListener: (fn) => bridgeMsgListeners.push(fn) },
+        sendMessage: (msg) => bgSend(msg, { tab: { id: 77 }, frameId: 0 }),
+      },
+    },
+    window: bridgeWindow,
+    location: bridgeWindow.location,
+    navigator: { userAgent: "IntegrationSafari" },
+    document: {
+      title: "Integration Anime Ep 5",
+      cookie: "",
+      hidden: false,
+      documentElement: docElement,
+      head: docElement,
+      body: docBody,
+      createElement(tag) {
+        const el = new FakeElement(tag);
+        if (String(tag).toLowerCase() === "a") {
+          const baseClick = el.click.bind(el);
+          el.click = () => {
+            if (el.href && el.href.startsWith("safaricast://")) openedDeepLinks.push(el.href);
+            baseClick();
+          };
+        }
+        return el;
+      },
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === "video" ? [{ getBoundingClientRect: () => videoRect }] : []),
+      addEventListener() {},
+    },
+    CustomEvent: bridgeWindow.CustomEvent,
+    CompressionStream: globalThis.CompressionStream,
+    URL,
+    TextEncoder,
+    Uint8Array,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    console,
+  }, { filename: "bridge.js" });
+
+  // 3. Run real detector_main.js and pipe its CustomEvents straight into bridge.js -> background.js
+  const { sandbox: detSandbox, emitted } = loadDetectorHarness({ href: "https://stream.example/watch/ep5" });
+  const xhr = new detSandbox.XMLHttpRequest();
+  xhr.open("GET", "https://cdn.example/ep5/master.m3u8");
+  xhr.send();
+  xhr._complete({
+    status: 200,
+    responseText: [
+      "#EXTM3U",
+      "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080",
+      "https://cdn.example/ep5/1080p.m3u8",
+    ].join("\n"),
+    headers: { "content-type": "application/vnd.apple.mpegurl" },
+  });
+  for (const detail of emitted) {
+    bridgeWindow.dispatchEvent(new bridgeWindow.CustomEvent("safaricast:candidate:v1", { detail }));
+  }
+  await flushMicrotasks(20);
+
+  // 4. Load real popup.js talking directly to real background.js and real bridge.js
+  const popupSrc = fs.readFileSync(path.join(RESOURCES_DIR, "popup.js"), "utf8");
+  const ids = [
+    "shieldBtn", "shieldText", "deviceScanBtn", "content", "emptyState", "emptyRescanBtn",
+    "heroSection", "heroStatus", "heroTitle", "heroMeta", "heroDomain",
+    "heroCastBtn", "heroCopyBtn", "otherSection", "drawerToggle", "drawerLabel",
+    "drawerArrow", "otherList", "confirmDot", "confirmStatusText",
+    "confirmDeviceList", "toast",
+  ];
+  const elements = new Map(ids.map((id) => [id, new FakeElement("div", id)]));
+  elements.get("heroCastBtn").disabled = true;
+
+  vm.runInNewContext(popupSrc, {
+    browser: {
+      tabs: {
+        async query() { return [{ id: 77, url: "https://stream.example/watch/ep5", title: "Integration Anime Ep 5" }]; },
+        async sendMessage(_tabId, msg) {
+          for (const fn of bridgeMsgListeners) {
+            const res = fn(msg);
+            if (res !== undefined) return await res;
+          }
+          return undefined;
+        },
+      },
+      runtime: {
+        sendMessage: (msg) => bgSend(msg, {}),
+      },
+    },
+    document: {
+      getElementById: (id) => elements.get(id) || null,
+      createElement: (tag) => new FakeElement(tag),
+    },
+    window: { close() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    CompressionStream: globalThis.CompressionStream,
+    URL,
+    TextEncoder,
+    Uint8Array,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    console,
+  }, { filename: "popup.js" });
+
+  await flushMicrotasks(25);
+
+  // Popup opens with Last Used (Bedroom TV) visibly pre-selected on one screen, 0 auto-casts
+  assert.equal(openedDeepLinks.length, 0);
+  assert.equal(elements.get("heroCastBtn").textContent, "Cast to Bedroom TV");
+
+  // User switches to Living Room TV inline and taps Cast to Living Room TV
+  const livingOpt = elements.get("confirmDeviceList").children.find((el) => el.textContent.includes("Living Room TV"));
+  assert.ok(livingOpt, "Expected Living Room TV discovered via real background.js");
+  livingOpt.click();
+  await flushMicrotasks(25);
+  assert.equal(elements.get("heroCastBtn").textContent, "Cast to Living Room TV");
+  elements.get("heroCastBtn").click();
+  await flushMicrotasks(25);
+
+  assert.equal(openedDeepLinks.length, 1, "Confirming must trigger real bridge.js OPEN_SAFARICAST deep link");
+  const u = new URL(openedDeepLinks[0]);
+  assert.equal(u.protocol, "safaricast:");
+  const zParam = u.searchParams.get("z");
+  assert.ok(zParam, "Expected deflate-raw compressed z= deep link");
+  let b64 = zParam.replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4) b64 += "=";
+  const payload = JSON.parse(zlib.inflateRawSync(Buffer.from(b64, "base64")).toString("utf8"));
+  assert.equal(payload.url, "https://cdn.example/ep5/master.m3u8");
+  assert.equal(payload.title, "Integration Anime Ep 5");
+  assert.equal(payload.deviceId, "tv-living");
+  assert.equal(payload.deviceName, "Living Room TV");
 });
