@@ -1000,7 +1000,7 @@ final class CastClient {
                         }
                         let incomingState = (first["playerState"] as? String)?.uppercased()
                         let incomingIdleReason = (first["idleReason"] as? String)?.uppercased()
-                        if incomingState == "IDLE" && (incomingIdleReason == "INTERRUPTED" || incomingIdleReason == "CANCELLED") {
+                        if incomingState == "IDLE" && (incomingIdleReason == "INTERRUPTED" || incomingIdleReason == "CANCELLED" || incomingIdleReason == nil) {
                             return
                         }
                         if let expectedURL = pendingLoadContentURL,

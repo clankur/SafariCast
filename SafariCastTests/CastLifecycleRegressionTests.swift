@@ -1259,4 +1259,68 @@ final class CastLifecycleRegressionTests: XCTestCase {
         let hostMDEProtocols = hostInfo["MDESupportedProtocols"] as? [String: String]
         XCTAssertEqual(hostMDEProtocols?[expectedProtocol], CastClient.defaultMediaReceiverAppId)
     }
+
+    func testCastClientFencesTransientNilReasonIdleDuringInFlightLoad() {
+        let client = CastClient()
+        client.testSendInterceptor = { _, _, _ in }
+
+        establishActiveDefaultMediaSession(on: client, transportId: "tid-1", sessionId: "sess-1", mediaSessionId: 4)
+        let drainSetup = expectation(description: "Drain main queue after setup")
+        DispatchQueue.main.async { drainSetup.fulfill() }
+        wait(for: [drainSetup], timeout: 2.0)
+
+        var statuses: [CastMediaStatus] = []
+        client.onMediaStatus = { statuses.append($0) }
+
+        client.loadMedia(
+            contentURL: "https://cdn.example/resume.m3u8",
+            contentType: "application/x-mpegurl",
+            title: "Resume Test",
+            subtitles: [],
+            startTime: 90
+        )
+        client.flushQueueForTesting()
+
+        // Chromecast always emits an unsolicited IDLE(idleReason=nil) frame right before BUFFERING on LOAD.
+        // It must be fenced so it doesn't prematurely clear loadInFlightUntil or emit bogus IDLE transitions.
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: "tid-1",
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": 5,
+                    "playerState": "IDLE",
+                    "currentTime": 0.0
+                ]]
+            ]
+        )
+
+        let drain1 = expectation(description: "Drain after transient IDLE(nil)")
+        DispatchQueue.main.async { drain1.fulfill() }
+        wait(for: [drain1], timeout: 2.0)
+        XCTAssertTrue(statuses.isEmpty, "Transient IDLE(nil) during in-flight LOAD must be fenced")
+
+        // Real BUFFERING followed by PLAYING must arrive cleanly
+        client.injectIncomingMessageForTesting(
+            namespace: "urn:x-cast:com.google.cast.media",
+            sourceId: "tid-1",
+            payload: [
+                "type": "MEDIA_STATUS",
+                "requestId": 0,
+                "status": [[
+                    "mediaSessionId": 5,
+                    "playerState": "BUFFERING",
+                    "currentTime": 90.0
+                ]]
+            ]
+        )
+        let drain2 = expectation(description: "Drain after BUFFERING")
+        DispatchQueue.main.async { drain2.fulfill() }
+        wait(for: [drain2], timeout: 2.0)
+        XCTAssertEqual(statuses.count, 1)
+        XCTAssertEqual(statuses.first?.playerState, .buffering)
+        XCTAssertEqual(statuses.first?.mediaSessionId, 5)
+    }
 }

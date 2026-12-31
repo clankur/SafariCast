@@ -18,6 +18,11 @@ final class LocalMediaProxy {
         case bareUA = 3          // UA only
     }
 
+    struct SegmentEncryption {
+        let keyURL: String
+        let iv: Data
+    }
+
     struct SessionConfig {
         let hmacKey: SymmetricKey
         let referer: String?
@@ -36,6 +41,10 @@ final class LocalMediaProxy {
         var winningStrategy: HeaderStrategy = .full
         var playlists: [[(url: String, kind: String)]] = []
         var segmentIndexByURL: [String: (playlistIdx: Int, segIdx: Int)] = [:]
+        var segmentEncryptionByURL: [String: SegmentEncryption] = [:]
+        var encryptionKeysByURL: [String: Data] = [:]
+        var spsPpsByPlaylist: [Int: Data] = [:]
+        var loggedSpsRepairPlaylists: Set<Int> = []
     }
 
     private let queue = DispatchQueue(label: "com.ankur.safaricast.proxy", attributes: .concurrent)
@@ -43,6 +52,8 @@ final class LocalMediaProxy {
     private var listener: NWListener?
     private var sessions: [String: SessionConfig] = [:]
     private var sessionOrder: [String] = []
+    private var pendingKeyFetches: [String: [(Data?) -> Void]] = [:]
+    private var pendingSpsProbes: [String: [(Data?) -> Void]] = [:]
     private let maxActiveSessions = 4
     private let maxSubtitleBytes = 24 * 1024 * 1024
     private var _allowLocalNetworkStreams: Bool = false
@@ -420,7 +431,7 @@ final class LocalMediaProxy {
         let path: String
         switch kind {
         case "m3u8": path = "/playlist.m3u8"
-        case "seg_ts": path = "/segment.ts"
+        case "seg_ts", "seg_ts_br": path = "/segment.ts"
         case "seg_fmp4": path = "/segment.m4s"
         case "key": path = "/key.bin"
         case "map": path = "/init.mp4"
@@ -582,7 +593,7 @@ final class LocalMediaProxy {
                 sendSimple(conn: conn, status: "403 Forbidden", body: "Invalid local master signature")
                 return
             }
-            var lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
+            var lines = ["#EXTM3U", "#EXT-X-VERSION:6"]
             let subLines = Self.subtitleMediaLines(for: session, sid: sid, proxyBase: proxyBase)
             lines.append(contentsOf: subLines)
             let subAttr = subLines.isEmpty ? "" : ",SUBTITLES=\"sc-subs\""
@@ -701,9 +712,11 @@ final class LocalMediaProxy {
                     if !mediaLines.isEmpty || !subLines.isEmpty {
                         var lines = [
                             "#EXTM3U",
-                            "#EXT-X-VERSION:6",
-                            "#EXT-X-INDEPENDENT-SEGMENTS"
+                            "#EXT-X-VERSION:6"
                         ]
+                        if manifest.contains("#EXT-X-INDEPENDENT-SEGMENTS") {
+                            lines.append("#EXT-X-INDEPENDENT-SEGMENTS")
+                        }
                         lines.append(contentsOf: mediaLines)
                         lines.append(contentsOf: subLines)
                         let audioAttr = mediaLines.isEmpty ? "" : ",AUDIO=\"sc-audio\""
@@ -768,7 +781,7 @@ final class LocalMediaProxy {
         }
         let pathLower = comps.path.lowercased()
         let urlLower = uString.lowercased()
-        let isExplicitBinary = (kind == "seg_ts" || kind == "seg_fmp4" || kind == "key" || kind == "map")
+        let isExplicitBinary = (kind == "seg_ts" || kind == "seg_ts_br" || kind == "seg_fmp4" || kind == "key" || kind == "map")
         let isPlaylist = !isExplicitBinary && ((kind == "m3u8") || pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8"))
         let isSubtitle = !isExplicitBinary && !isPlaylist && ((kind == "vtt") || pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt") || urlLower.contains(".ass") || urlLower.contains(".ssa"))
 
@@ -803,11 +816,12 @@ final class LocalMediaProxy {
             } else {
                 proxySubtitleWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
             }
-        } else if method == "GET" && rangeHeader == nil && isExplicitBinary {
+        } else if method == "GET" && isExplicitBinary && (kind == "seg_ts" || (rangeHeader == nil && kind != "seg_ts_br")) {
             serveCachedOrStreamSegment(
                 url: upstreamURL,
                 sessionId: sid,
                 kind: kind,
+                rangeHeader: rangeHeader,
                 conn: conn
             )
         } else {
@@ -956,6 +970,7 @@ final class LocalMediaProxy {
         let uriRegex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#, options: [])
         let isMasterPlaylist = content.contains("#EXT-X-STREAM-INF:")
         let usesFMP4 = content.contains("#EXT-X-MAP:")
+        let usesByteRange = content.contains("#EXT-X-BYTERANGE:")
         let isVODMedia = content.contains("#EXTINF:") && content.contains("#EXT-X-ENDLIST") && !content.contains("#EXT-X-PLAYLIST-TYPE:")
         var insertedPlaylistType = false
 
@@ -997,10 +1012,17 @@ final class LocalMediaProxy {
 
         var expectVariantPlaylist = false
         var expectMediaSegment = false
+        var mediaSequence: UInt64 = 0
+        var segmentOrdinal: UInt64 = 0
+        var activeAESKey: (keyURL: String, explicitIV: Data?)?
+        var strippedAnyAESKey = false
+        var emittedPassthroughKey = false
         var discoveredSegments: [(url: String, kind: String)] = []
         var discoveredKeys: [String] = []
+        var discoveredAESKeyURLs: [String] = []
+        var discoveredSegmentEncryption: [String: SegmentEncryption] = [:]
 
-        let out: [String] = lines.enumerated().map { lineIdx, rawLine in
+        let out: [String] = lines.enumerated().compactMap { lineIdx, rawLine in
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return rawLine }
 
@@ -1010,6 +1032,13 @@ final class LocalMediaProxy {
             }
 
             if trimmed.hasPrefix("#") {
+                if trimmed.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                    let seqStr = trimmed.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count).trimmingCharacters(in: .whitespaces)
+                    if let parsedSeq = UInt64(seqStr) {
+                        mediaSequence = parsedSeq
+                    }
+                    return rawLine
+                }
                 if trimmed.hasPrefix("#EXT-X-STREAM-INF:") {
                     expectVariantPlaylist = true
                     expectMediaSegment = false
@@ -1019,6 +1048,58 @@ final class LocalMediaProxy {
                     expectMediaSegment = true
                     expectVariantPlaylist = false
                     return rawLine
+                }
+
+                // Transparently decrypt standard AES-128 MPEG-TS playlists in LocalMediaProxy so we can
+                // also inspect/repair mid-GOP H.264 segments missing SPS/PPS before delivering to Chromecast.
+                // Leave SAMPLE-AES, FairPlay (non-identity KEYFORMAT), fMP4, and #EXT-X-BYTERANGE playlists untouched.
+                if !isMasterPlaylist && !usesFMP4 && !usesByteRange && trimmed.hasPrefix("#EXT-X-KEY:") {
+                    let methodUpper = (Self.extractHLSAttribute("METHOD", from: trimmed) ?? "").uppercased()
+                    let keyFormat = (Self.extractHLSAttribute("KEYFORMAT", from: trimmed) ?? "identity").lowercased()
+                    if methodUpper == "AES-128" && (keyFormat.isEmpty || keyFormat == "identity"),
+                       let rawURI = Self.extractHLSAttribute("URI", from: trimmed),
+                       let resolvedKeyURL = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL,
+                       Self.isAllowedUpstreamURL(resolvedKeyURL, allowPrivateLAN: allowLocalNetworkStreams) {
+                        let rawIV = Self.extractHLSAttribute("IV", from: trimmed)
+                        let parsedIV: Data?
+                        if let rawIV {
+                            guard let iv = AES128HLSDecryptor.parseIV(hexString: rawIV) else {
+                                // Unparseable IV — fall back to passthrough key rewriting below
+                                activeAESKey = nil
+                                emittedPassthroughKey = true
+                                return rewriteTagURI(rawLine, trimmed: trimmed)
+                            }
+                            parsedIV = iv
+                        } else {
+                            parsedIV = nil
+                        }
+                        let keyStr = resolvedKeyURL.absoluteString
+                        activeAESKey = (keyURL: keyStr, explicitIV: parsedIV)
+                        strippedAnyAESKey = true
+                        if !discoveredAESKeyURLs.contains(keyStr) {
+                            discoveredAESKeyURLs.append(keyStr)
+                        }
+                        // If an earlier unstripped key (e.g. SAMPLE-AES) was emitted in this playlist, explicitly reset
+                        // the receiver to METHOD=NONE so it doesn't apply the earlier key to proxy-decrypted segments!
+                        if emittedPassthroughKey {
+                            emittedPassthroughKey = false
+                            return "#EXT-X-KEY:METHOD=NONE"
+                        }
+                        return nil
+                    } else if methodUpper == "NONE" {
+                        activeAESKey = nil
+                        if emittedPassthroughKey {
+                            emittedPassthroughKey = false
+                            return rawLine
+                        }
+                        if strippedAnyAESKey {
+                            return nil
+                        }
+                        return rawLine
+                    } else {
+                        activeAESKey = nil
+                        emittedPassthroughKey = true
+                    }
                 }
 
                 // Normalize #EXT-X-MEDIA:TYPE=AUDIO attributes & substitute inline-cached audio manifests
@@ -1080,42 +1161,12 @@ final class LocalMediaProxy {
                     return mutable
                 }
 
-                // Determine URI kind for tags containing URI="..."
-                let tagKind: String
-                if trimmed.hasPrefix("#EXT-X-KEY:") {
-                    tagKind = "key"
-                } else if trimmed.hasPrefix("#EXT-X-MAP:") {
-                    tagKind = "map"
-                } else if trimmed.hasPrefix("#EXT-X-MEDIA:") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") {
-                    tagKind = "m3u8"
-                } else {
-                    tagKind = "media"
-                }
-
-                guard let regex = uriRegex else { return rawLine }
-                let nsLine = rawLine as NSString
-                let matches = regex.matches(in: rawLine, range: NSRange(location: 0, length: nsLine.length))
-                guard !matches.isEmpty else { return rawLine }
-
-                var mutable = rawLine
-                for match in matches.reversed() {
-                    let uriRange = match.range(at: 1)
-                    let rawURI = nsLine.substring(with: uriRange)
-                    if let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL.absoluteString,
-                       let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: tagKind) {
-                        if tagKind == "key" || tagKind == "map" {
-                            discoveredKeys.append(resolved)
-                        }
-                        if let swiftRange = Range(uriRange, in: mutable) {
-                            mutable.replaceSubrange(swiftRange, with: proxied)
-                        }
-                    }
-                }
-                return mutable
+                return rewriteTagURI(rawLine, trimmed: trimmed)
             } else {
                 // Non-comment URI line: child variant playlist or media segment!
                 let lineLower = trimmed.lowercased()
                 let lineKind: String
+                let tsSegmentKind = usesByteRange ? "seg_ts_br" : "seg_ts"
                 if expectVariantPlaylist {
                     lineKind = "m3u8"
                     expectVariantPlaylist = false
@@ -1124,19 +1175,27 @@ final class LocalMediaProxy {
                     if pathOnly.hasSuffix(".webvtt") {
                         lineKind = "vtt"
                     } else {
-                        lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
+                        lineKind = usesFMP4 ? "seg_fmp4" : tsSegmentKind
                     }
                     expectMediaSegment = false
                 } else if lineLower.contains(".m3u8") {
                     lineKind = "m3u8"
                 } else {
-                    lineKind = usesFMP4 ? "seg_fmp4" : "seg_ts"
+                    lineKind = usesFMP4 ? "seg_fmp4" : tsSegmentKind
                 }
 
-                if let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL.absoluteString,
-                   let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: lineKind) {
+                if let resolvedURL = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+                   let proxied = self.proxiedURL(for: resolvedURL.absoluteString, sessionId: sessionId, kind: lineKind) {
+                    let resolved = resolvedURL.absoluteString
                     if lineKind == "seg_ts" || lineKind == "seg_fmp4" {
-                        discoveredSegments.append((url: resolved, kind: lineKind))
+                        if Self.isAllowedUpstreamURL(resolvedURL, allowPrivateLAN: allowLocalNetworkStreams) {
+                            discoveredSegments.append((url: resolved, kind: lineKind))
+                            if lineKind == "seg_ts", let keyInfo = activeAESKey {
+                                let iv = keyInfo.explicitIV ?? AES128HLSDecryptor.sequenceIV(mediaSequence: mediaSequence &+ segmentOrdinal)
+                                discoveredSegmentEncryption[resolved] = SegmentEncryption(keyURL: keyInfo.keyURL, iv: iv)
+                            }
+                        }
+                        segmentOrdinal &+= 1
                     }
                     return proxied
                 }
@@ -1144,19 +1203,69 @@ final class LocalMediaProxy {
             }
         }
 
+        func rewriteTagURI(_ rawLine: String, trimmed: String) -> String {
+            let tagKind: String
+            if trimmed.hasPrefix("#EXT-X-KEY:") {
+                tagKind = "key"
+            } else if trimmed.hasPrefix("#EXT-X-MAP:") {
+                tagKind = "map"
+            } else if trimmed.hasPrefix("#EXT-X-MEDIA:") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") {
+                tagKind = "m3u8"
+            } else {
+                tagKind = "media"
+            }
+
+            guard let regex = uriRegex else { return rawLine }
+            let nsLine = rawLine as NSString
+            let matches = regex.matches(in: rawLine, range: NSRange(location: 0, length: nsLine.length))
+            guard !matches.isEmpty else { return rawLine }
+
+            var mutable = rawLine
+            for match in matches.reversed() {
+                let uriRange = match.range(at: 1)
+                let rawURI = nsLine.substring(with: uriRange)
+                if let resolvedURL = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL,
+                   let proxied = self.proxiedURL(for: resolvedURL.absoluteString, sessionId: sessionId, kind: tagKind) {
+                    if (tagKind == "key" || tagKind == "map"),
+                       Self.isAllowedUpstreamURL(resolvedURL, allowPrivateLAN: allowLocalNetworkStreams) {
+                        discoveredKeys.append(resolvedURL.absoluteString)
+                    }
+                    if let swiftRange = Range(uriRange, in: mutable) {
+                        mutable.replaceSubrange(swiftRange, with: proxied)
+                    }
+                }
+            }
+            return mutable
+        }
+
         if !discoveredSegments.isEmpty {
             stateLock.lock()
             if var sess = sessions[sessionId] {
-                let pIdx = sess.playlists.count
-                sess.playlists.append(discoveredSegments)
+                let existingIdx = discoveredSegments.first.flatMap { sess.segmentIndexByURL[$0.url]?.playlistIdx }
+                let pIdx: Int
+                if let existingIdx, existingIdx < sess.playlists.count {
+                    pIdx = existingIdx
+                    sess.playlists[pIdx] = discoveredSegments
+                } else {
+                    pIdx = sess.playlists.count
+                    sess.playlists.append(discoveredSegments)
+                }
                 for (sIdx, item) in discoveredSegments.enumerated() {
                     sess.segmentIndexByURL[item.url] = (playlistIdx: pIdx, segIdx: sIdx)
+                }
+                for (segURL, enc) in discoveredSegmentEncryption {
+                    sess.segmentEncryptionByURL[segURL] = enc
                 }
                 sessions[sessionId] = sess
             }
             stateLock.unlock()
 
-            // Warm the HTTP/2 connection + prefetch encryption key & first 2 segments immediately!
+            // Warm encryption keys & first 2 segments immediately!
+            for aesKeyStr in discoveredAESKeyURLs.prefix(2) {
+                if let keyURL = URL(string: aesKeyStr) {
+                    fetchEncryptionKey(url: keyURL, sessionId: sessionId) { _ in }
+                }
+            }
             for keyStr in discoveredKeys.prefix(2) {
                 if let keyURL = URL(string: keyStr) {
                     startPrefetchIfNeeded(url: keyURL, sessionId: sessionId, kind: "key")
@@ -1310,6 +1419,7 @@ final class LocalMediaProxy {
     }
 
     private func startPrefetchIfNeeded(url: URL, sessionId: String, kind: String) {
+        guard Self.isAllowedUpstreamURL(url, allowPrivateLAN: allowLocalNetworkStreams) else { return }
         let key = cacheKey(sessionId: sessionId, url: url)
         cacheLock.lock()
         if let existing = segmentCache[key], !existing.hasFailed {
@@ -1330,9 +1440,10 @@ final class LocalMediaProxy {
         url: URL,
         sessionId: String,
         kind: String,
+        rangeHeader: String? = nil,
         conn: NWConnection
     ) {
-        // Kick off 3-segment lookahead prefetch in the background for smooth playback
+        // Kick off 5-segment lookahead prefetch in the background for smooth playback
         triggerLookaheadPrefetch(for: url, sessionId: sessionId)
 
         let key = cacheKey(sessionId: sessionId, url: url)
@@ -1356,12 +1467,19 @@ final class LocalMediaProxy {
         }
         cacheLock.unlock()
 
-        relay.attach(connection: conn)
+        relay.attach(connection: conn, rangeHeader: rangeHeader)
         relayToStart?.start(attemptIdx: 0, netRetryCount: 0)
     }
 
     private func makeSegmentRelay(url: URL, sessionId: String, kind: String, key: String) -> CachedSegmentRelay {
-        CachedSegmentRelay(
+        let transformer: ((Data, @escaping (Data?) -> Void) -> Void)? = (kind == "seg_ts")
+            ? { [weak self] rawBody, completion in
+                guard let self else { completion(rawBody); return }
+                self.transformTSSegment(rawBody: rawBody, url: url, sessionId: sessionId, completion: completion)
+            }
+            : nil
+
+        return CachedSegmentRelay(
             url: url,
             kind: kind,
             queue: queue,
@@ -1380,6 +1498,7 @@ final class LocalMediaProxy {
             onSuccessStrategy: { [weak self] strategy in
                 self?.setWinningStrategy(strategy, for: sessionId)
             },
+            segmentTransformer: transformer,
             onCacheFailed: { [weak self] failedRelay in
                 guard let self else { return }
                 self.cacheLock.lock()
@@ -1399,6 +1518,387 @@ final class LocalMediaProxy {
                 self?.log(msg)
             }
         )
+    }
+
+    // MARK: - AES-128 Key Cache & H.264 MPEG-TS SPS/PPS Repair
+
+    private func fetchEncryptionKey(url: URL, sessionId: String, completion: @escaping (Data?) -> Void) {
+        let keyURLStr = url.absoluteString
+        let pendingKey = "\(sessionId)|\(keyURLStr)"
+
+        stateLock.lock()
+        if let cached = sessions[sessionId]?.encryptionKeysByURL[keyURLStr] {
+            stateLock.unlock()
+            completion(cached)
+            return
+        }
+        if var waiters = pendingKeyFetches[pendingKey] {
+            waiters.append(completion)
+            pendingKeyFetches[pendingKey] = waiters
+            stateLock.unlock()
+            return
+        }
+        pendingKeyFetches[pendingKey] = [completion]
+        stateLock.unlock()
+
+        fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: 0, netRetry: 0)
+    }
+
+    private func completeKeyFetch(_ keyData: Data?, url: URL, sessionId: String, pendingKey: String) {
+        stateLock.lock()
+        if let keyData {
+            sessions[sessionId]?.encryptionKeysByURL[url.absoluteString] = keyData
+        }
+        let callbacks = pendingKeyFetches.removeValue(forKey: pendingKey) ?? []
+        stateLock.unlock()
+        for cb in callbacks {
+            cb(keyData)
+        }
+    }
+
+    private func fetchEncryptionKeyWithFallback(
+        url: URL,
+        sessionId: String,
+        pendingKey: String,
+        attemptIdx: Int,
+        netRetry: Int
+    ) {
+        guard Self.isAllowedUpstreamURL(url, allowPrivateLAN: allowLocalNetworkStreams) else {
+            completeKeyFetch(nil, url: url, sessionId: sessionId, pendingKey: pendingKey)
+            return
+        }
+
+        let baseStrategy = currentStrategy(for: sessionId)
+        var order: [HeaderStrategy] = [baseStrategy]
+        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+
+        guard attemptIdx < order.count else {
+            log("AES-128 key fetch failed for \(url.lastPathComponent)")
+            completeKeyFetch(nil, url: url, sessionId: sessionId, pendingKey: pendingKey)
+            return
+        }
+
+        let strategy = order[attemptIdx]
+        let req = makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil, timeout: 10)
+        let task = relaySession.dataTask(with: req) { [weak self] data, response, error in
+            guard let self else { return }
+            if let http = response as? HTTPURLResponse {
+                if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
+                    self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx + 1, netRetry: 0)
+                    return
+                }
+                if (http.statusCode == 429 || (http.statusCode >= 500 && http.statusCode <= 504)) && netRetry < 2 {
+                    self.queue.asyncAfter(deadline: .now() + 0.25) {
+                        self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx, netRetry: netRetry + 1)
+                    }
+                    return
+                }
+                if http.statusCode >= 200 && http.statusCode < 300, let data, data.count == 16 {
+                    self.setWinningStrategy(strategy, for: sessionId)
+                    self.completeKeyFetch(data, url: url, sessionId: sessionId, pendingKey: pendingKey)
+                    return
+                }
+                self.log("AES-128 key invalid response: HTTP \(http.statusCode), \(data?.count ?? 0)B")
+                self.completeKeyFetch(nil, url: url, sessionId: sessionId, pendingKey: pendingKey)
+            } else {
+                if netRetry < 2 {
+                    self.queue.asyncAfter(deadline: .now() + 0.25) {
+                        self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx, netRetry: netRetry + 1)
+                    }
+                    return
+                }
+                self.log("AES-128 key network error: \(error?.localizedDescription ?? "unknown")")
+                self.completeKeyFetch(nil, url: url, sessionId: sessionId, pendingKey: pendingKey)
+            }
+        }
+        task.resume()
+    }
+
+    private func transformTSSegment(
+        rawBody: Data,
+        url: URL,
+        sessionId: String,
+        completion: @escaping (Data?) -> Void
+    ) {
+        let urlStr = url.absoluteString
+        stateLock.lock()
+        let encryption = sessions[sessionId]?.segmentEncryptionByURL[urlStr]
+        let playlistIdx = sessions[sessionId]?.segmentIndexByURL[urlStr]?.playlistIdx
+        stateLock.unlock()
+
+        let finalizePlaintextTS: (Data) -> Void = { [weak self] plainData in
+            guard let self else { completion(plainData); return }
+            self.queue.async {
+                let (cleanBody, _) = ProxyHeaderHelper.stripDisguisedTSPrefix(chunk: plainData, kind: "seg_ts", log: self.log)
+                guard let videoPID = MpegTSSpsInjector.findH264VideoPID(in: cleanBody) else {
+                    completion(cleanBody)
+                    return
+                }
+
+                let inspection = MpegTSSpsInjector.inspectH264Parameters(in: cleanBody, videoPID: videoPID)
+                var cachedSpsPps: Data?
+                if let pIdx = playlistIdx {
+                    self.stateLock.lock()
+                    if let found = inspection.spsPpsAnnexB {
+                        self.sessions[sessionId]?.spsPpsByPlaylist[pIdx] = found
+                    }
+                    cachedSpsPps = self.sessions[sessionId]?.spsPpsByPlaylist[pIdx]
+                    self.stateLock.unlock()
+                } else {
+                    cachedSpsPps = inspection.spsPpsAnnexB
+                }
+
+                if inspection.firstAUHasSPSPPS {
+                    completion(cleanBody)
+                    return
+                }
+
+                let applyRepair: (Data?) -> Void = { spsPps in
+                    guard let spsPps, !spsPps.isEmpty else {
+                        completion(cleanBody)
+                        return
+                    }
+                    let repaired = MpegTSSpsInjector.injectSPSPPS(spsPps, into: cleanBody, videoPID: videoPID)
+                    if repaired.count != cleanBody.count, let pIdx = playlistIdx {
+                        self.stateLock.lock()
+                        let shouldLog = self.sessions[sessionId]?.loggedSpsRepairPlaylists.insert(pIdx).inserted ?? false
+                        self.stateLock.unlock()
+                        if shouldLog {
+                            self.log("Repaired mid-GOP H.264 TS segment (injected \(spsPps.count)B SPS+PPS)")
+                        }
+                    }
+                    completion(repaired)
+                }
+
+                if let available = inspection.spsPpsAnnexB ?? cachedSpsPps {
+                    applyRepair(available)
+                } else if let pIdx = playlistIdx {
+                    // Cold-start seek directly to a mid-GOP segment before seg-0 finished warming SPS/PPS
+                    self.resolvePlaylistSPSPPS(sessionId: sessionId, playlistIdx: pIdx, excludingURL: urlStr) { probed in
+                        applyRepair(probed)
+                    }
+                } else {
+                    completion(cleanBody)
+                }
+            }
+        }
+
+        if let encryption, let keyURL = URL(string: encryption.keyURL) {
+            fetchEncryptionKey(url: keyURL, sessionId: sessionId) { [weak self] keyData in
+                guard let self else { completion(nil); return }
+                guard let keyData else {
+                    completion(nil)
+                    return
+                }
+                guard let decrypted = AES128HLSDecryptor.decrypt(ciphertext: rawBody, key: keyData, iv: encryption.iv) else {
+                    self.log("AES-128 decrypt failed for \(url.lastPathComponent) (\(rawBody.count)B)")
+                    completion(nil)
+                    return
+                }
+                finalizePlaintextTS(decrypted)
+            }
+        } else {
+            finalizePlaintextTS(rawBody)
+        }
+    }
+
+    private func completeSpsProbe(_ spsPps: Data?, sessionId: String, playlistIdx: Int, probeKey: String) {
+        stateLock.lock()
+        if let spsPps {
+            sessions[sessionId]?.spsPpsByPlaylist[playlistIdx] = spsPps
+        }
+        let callbacks = pendingSpsProbes.removeValue(forKey: probeKey) ?? []
+        stateLock.unlock()
+        for cb in callbacks {
+            cb(spsPps)
+        }
+    }
+
+    private func resolvePlaylistSPSPPS(
+        sessionId: String,
+        playlistIdx: Int,
+        excludingURL: String,
+        completion: @escaping (Data?) -> Void
+    ) {
+        let probeKey = "\(sessionId)|\(playlistIdx)"
+        var candidates: [(url: URL, encryption: SegmentEncryption?)] = []
+
+        stateLock.lock()
+        if let cached = sessions[sessionId]?.spsPpsByPlaylist[playlistIdx] {
+            stateLock.unlock()
+            completion(cached)
+            return
+        }
+        if var waiters = pendingSpsProbes[probeKey] {
+            waiters.append(completion)
+            pendingSpsProbes[probeKey] = waiters
+            stateLock.unlock()
+            return
+        }
+        if let sess = sessions[sessionId], playlistIdx < sess.playlists.count {
+            let allowLAN = _allowLocalNetworkStreams
+            for item in sess.playlists[playlistIdx] where item.kind == "seg_ts" && item.url != excludingURL {
+                if let u = URL(string: item.url), Self.isAllowedUpstreamURL(u, allowPrivateLAN: allowLAN) {
+                    candidates.append((url: u, encryption: sess.segmentEncryptionByURL[item.url]))
+                    if candidates.count >= 3 { break }
+                }
+            }
+            if !candidates.isEmpty {
+                pendingSpsProbes[probeKey] = [completion]
+            }
+        }
+        stateLock.unlock()
+
+        guard !candidates.isEmpty else {
+            completion(nil)
+            return
+        }
+
+        probeSpsCandidate(
+            candidates: candidates,
+            candidateIdx: 0,
+            attemptIdx: 0,
+            netRetry: 0,
+            sessionId: sessionId,
+            playlistIdx: playlistIdx,
+            probeKey: probeKey
+        )
+    }
+
+    private func probeSpsCandidate(
+        candidates: [(url: URL, encryption: SegmentEncryption?)],
+        candidateIdx: Int,
+        attemptIdx: Int,
+        netRetry: Int,
+        sessionId: String,
+        playlistIdx: Int,
+        probeKey: String
+    ) {
+        guard candidateIdx < candidates.count else {
+            completeSpsProbe(nil, sessionId: sessionId, playlistIdx: playlistIdx, probeKey: probeKey)
+            return
+        }
+        let candidate = candidates[candidateIdx]
+        guard Self.isAllowedUpstreamURL(candidate.url, allowPrivateLAN: allowLocalNetworkStreams) else {
+            probeSpsCandidate(
+                candidates: candidates,
+                candidateIdx: candidateIdx + 1,
+                attemptIdx: 0,
+                netRetry: 0,
+                sessionId: sessionId,
+                playlistIdx: playlistIdx,
+                probeKey: probeKey
+            )
+            return
+        }
+
+        let baseStrategy = currentStrategy(for: sessionId)
+        var order: [HeaderStrategy] = [baseStrategy]
+        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+
+        guard attemptIdx < order.count else {
+            probeSpsCandidate(
+                candidates: candidates,
+                candidateIdx: candidateIdx + 1,
+                attemptIdx: 0,
+                netRetry: 0,
+                sessionId: sessionId,
+                playlistIdx: playlistIdx,
+                probeKey: probeKey
+            )
+            return
+        }
+
+        let strategy = order[attemptIdx]
+        let req = makeRequest(url: candidate.url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil, timeout: 10)
+        let task = relaySession.dataTask(with: req) { [weak self] data, response, _ in
+            guard let self else { return }
+            let advanceCandidate = {
+                self.probeSpsCandidate(
+                    candidates: candidates,
+                    candidateIdx: candidateIdx + 1,
+                    attemptIdx: 0,
+                    netRetry: 0,
+                    sessionId: sessionId,
+                    playlistIdx: playlistIdx,
+                    probeKey: probeKey
+                )
+            }
+
+            if let http = response as? HTTPURLResponse {
+                if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
+                    self.probeSpsCandidate(
+                        candidates: candidates,
+                        candidateIdx: candidateIdx,
+                        attemptIdx: attemptIdx + 1,
+                        netRetry: 0,
+                        sessionId: sessionId,
+                        playlistIdx: playlistIdx,
+                        probeKey: probeKey
+                    )
+                    return
+                }
+                if (http.statusCode == 429 || (http.statusCode >= 500 && http.statusCode <= 504)) && netRetry < 2 {
+                    self.queue.asyncAfter(deadline: .now() + 0.25) {
+                        self.probeSpsCandidate(
+                            candidates: candidates,
+                            candidateIdx: candidateIdx,
+                            attemptIdx: attemptIdx,
+                            netRetry: netRetry + 1,
+                            sessionId: sessionId,
+                            playlistIdx: playlistIdx,
+                            probeKey: probeKey
+                        )
+                    }
+                    return
+                }
+                guard http.statusCode >= 200 && http.statusCode < 300, let data else {
+                    advanceCandidate()
+                    return
+                }
+                self.setWinningStrategy(strategy, for: sessionId)
+
+                let extractFromPlain: (Data) -> Void = { plain in
+                    let (clean, _) = ProxyHeaderHelper.stripDisguisedTSPrefix(chunk: plain, kind: "seg_ts", log: self.log)
+                    if let vpid = MpegTSSpsInjector.findH264VideoPID(in: clean),
+                       let found = MpegTSSpsInjector.inspectH264Parameters(in: clean, videoPID: vpid).spsPpsAnnexB {
+                        self.completeSpsProbe(found, sessionId: sessionId, playlistIdx: playlistIdx, probeKey: probeKey)
+                    } else {
+                        advanceCandidate()
+                    }
+                }
+
+                if let enc = candidate.encryption, let keyURL = URL(string: enc.keyURL) {
+                    self.fetchEncryptionKey(url: keyURL, sessionId: sessionId) { keyData in
+                        guard let keyData,
+                              let decrypted = AES128HLSDecryptor.decrypt(ciphertext: data, key: keyData, iv: enc.iv) else {
+                            advanceCandidate()
+                            return
+                        }
+                        extractFromPlain(decrypted)
+                    }
+                } else {
+                    extractFromPlain(data)
+                }
+            } else {
+                if netRetry < 2 {
+                    self.queue.asyncAfter(deadline: .now() + 0.25) {
+                        self.probeSpsCandidate(
+                            candidates: candidates,
+                            candidateIdx: candidateIdx,
+                            attemptIdx: attemptIdx,
+                            netRetry: netRetry + 1,
+                            sessionId: sessionId,
+                            playlistIdx: playlistIdx,
+                            probeKey: probeKey
+                        )
+                    }
+                    return
+                }
+                advanceCandidate()
+            }
+        }
+        task.resume()
     }
 
     private func streamBinaryWithFallback(
@@ -2253,7 +2753,7 @@ private enum ProxyHeaderHelper {
         let ctLower = contentType.lowercased()
         let isDisguised = ctLower.hasPrefix("image/") || ctLower.hasPrefix("text/") || ctLower.contains("octet-stream") || ctLower.isEmpty
 
-        if kind == "seg_ts" && isDisguised {
+        if (kind == "seg_ts" || kind == "seg_ts_br") && isDisguised {
             if let chunk = firstChunk, chunk.count >= 2, chunk[0] == 0xFF && (chunk[1] & 0xF6) == 0xF0 {
                 contentType = "audio/aac"
             } else {
@@ -2359,6 +2859,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     private let session: URLSession
     private let requestBuilder: (Int) -> (URLRequest, LocalMediaProxy.HeaderStrategy, Bool)?
     private let onSuccessStrategy: (LocalMediaProxy.HeaderStrategy) -> Void
+    private let segmentTransformer: ((Data, @escaping (Data?) -> Void) -> Void)?
     private let onCacheFailed: (CachedSegmentRelay) -> Void
     private let onCacheCompleted: () -> Void
     private let log: (String) -> Void
@@ -2374,9 +2875,10 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     private var headerData: Data?
     private var bodyData = Data()
     private var isComplete = false
+    private var isTransforming = false
     private var failed = false
     private var didRetry = false
-    private var waiters: [NWConnection] = []
+    private var waiters: [(conn: NWConnection, rangeHeader: String?)] = []
     private let maxDeliverableBytes = 48 * 1024 * 1024
     private let maxCacheableBytes = 16 * 1024 * 1024
 
@@ -2409,6 +2911,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         session: URLSession,
         requestBuilder: @escaping (Int) -> (URLRequest, LocalMediaProxy.HeaderStrategy, Bool)?,
         onSuccessStrategy: @escaping (LocalMediaProxy.HeaderStrategy) -> Void,
+        segmentTransformer: ((Data, @escaping (Data?) -> Void) -> Void)? = nil,
         onCacheFailed: @escaping (CachedSegmentRelay) -> Void,
         onCacheCompleted: @escaping () -> Void,
         log: @escaping (String) -> Void
@@ -2420,6 +2923,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         self.session = session
         self.requestBuilder = requestBuilder
         self.onSuccessStrategy = onSuccessStrategy
+        self.segmentTransformer = segmentTransformer
         self.onCacheFailed = onCacheFailed
         self.onCacheCompleted = onCacheCompleted
         self.log = log
@@ -2450,13 +2954,11 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         task.resume()
     }
 
-    func attach(connection conn: NWConnection) {
+    func attach(connection conn: NWConnection, rangeHeader: String? = nil) {
         lock.lock()
-        if isComplete, let hdr = headerData {
-            var full = Data(capacity: hdr.count + bodyData.count)
-            full.append(hdr)
-            full.append(bodyData)
-            finishConnection(conn, with: full)
+        if isComplete, let hdr = headerData, let http = pendingResponse {
+            let responseBytes = buildResponsePayload(http: http, defaultHeaders: hdr, fullBody: bodyData, rangeHeader: rangeHeader)
+            finishConnection(conn, with: responseBytes)
             lock.unlock()
             return
         }
@@ -2465,15 +2967,14 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             lock.unlock()
             return
         }
-        // Wait for the atomic segment download to finish & pass Content-Length verification before sending to TV
-        // (eliminates truncated AES-128 segments on mid-body HTTP/2 drops; 5-seg prefetch makes hits ~3ms!)
-        waiters.append(conn)
+        // Wait for the atomic segment download (and optional decrypt/SPS repair) to finish before sending to TV
+        waiters.append((conn: conn, rangeHeader: rangeHeader))
         lock.unlock()
     }
 
     func cancelPrefetchIfUnattached() {
         lock.lock()
-        let shouldCancel = waiters.isEmpty && !isComplete
+        let shouldCancel = waiters.isEmpty && !isComplete && !isTransforming
         let task = shouldCancel ? activeTask : nil
         if shouldCancel {
             failed = true
@@ -2568,8 +3069,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             waiters.removeAll()
             failed = true
             activeTask = nil
-            for conn in currentWaiters {
-                send502AndClose(conn)
+            for waiter in currentWaiters {
+                send502AndClose(waiter.conn)
             }
             lock.unlock()
             if nsErr.code != NSURLErrorCancelled {
@@ -2584,7 +3085,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             waiters.removeAll()
             failed = true
             activeTask = nil
-            for conn in currentWaiters { send502AndClose(conn) }
+            for waiter in currentWaiters { send502AndClose(waiter.conn) }
             lock.unlock()
             onCacheFailed(self)
             return
@@ -2611,41 +3112,152 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             return
         }
 
+        let isOK = http.statusCode >= 200 && http.statusCode < 300
+        if isOK, let transformer = segmentTransformer {
+            let rawCopy = bodyData
+            isTransforming = true
+            activeTask = nil
+            lock.unlock()
+
+            transformer(rawCopy) { [weak self] transformed in
+                guard let self else { return }
+                guard let finalBody = transformed else {
+                    self.lock.lock()
+                    self.isTransforming = false
+                    self.lock.unlock()
+                    self.failAllWaiters()
+                    return
+                }
+                self.completeDelivery(http: http, finalBody: finalBody, trimmedBytes: 0)
+            }
+            return
+        }
+
         let (cleanBody, trimmed) = ProxyHeaderHelper.stripDisguisedTSPrefix(chunk: bodyData, kind: kind, log: log)
+        activeTask = nil
+        lock.unlock()
+        completeDelivery(http: http, finalBody: cleanBody, trimmedBytes: trimmed)
+    }
+
+    private func completeDelivery(http: HTTPURLResponse, finalBody: Data, trimmedBytes: Int) {
         let hdr = ProxyHeaderHelper.buildHTTPHeaders(
             http: http,
             kind: kind,
-            firstChunk: cleanBody.isEmpty ? nil : cleanBody,
-            trimmedBytes: trimmed,
-            exactBodyLength: cleanBody.count
+            firstChunk: finalBody.isEmpty ? nil : finalBody,
+            trimmedBytes: trimmedBytes,
+            exactBodyLength: finalBody.count
         )
-        bodyData = cleanBody
+
+        lock.lock()
+        isTransforming = false
+        if failed {
+            let currentWaiters = waiters
+            waiters.removeAll()
+            lock.unlock()
+            for waiter in currentWaiters { send502AndClose(waiter.conn) }
+            onCacheFailed(self)
+            return
+        }
+
+        bodyData = finalBody
         headerData = hdr
 
         let currentWaiters = waiters
         waiters.removeAll()
         let isOK = http.statusCode >= 200 && http.statusCode < 300
-        let canCache = isOK && cleanBody.count <= maxCacheableBytes
+        let canCache = isOK && finalBody.count <= maxCacheableBytes
         isComplete = canCache
         failed = !canCache
-        activeTask = nil
 
         if !currentWaiters.isEmpty {
-            var full = Data(capacity: hdr.count + cleanBody.count)
-            full.append(hdr)
-            full.append(cleanBody)
-            for conn in currentWaiters {
-                finishConnection(conn, with: full)
+            for waiter in currentWaiters {
+                let responseBytes = buildResponsePayload(http: http, defaultHeaders: hdr, fullBody: finalBody, rangeHeader: waiter.rangeHeader)
+                finishConnection(waiter.conn, with: responseBytes)
             }
         }
         if !canCache {
-            // Free large (>12MB) segment immediately from RAM once enqueued to the TV
+            // Free large (>16MB) segment immediately from RAM once enqueued to the TV
             bodyData.removeAll(keepingCapacity: false)
             headerData = nil
         }
         lock.unlock()
 
         if canCache { onCacheCompleted() } else { onCacheFailed(self) }
+    }
+
+    private func buildResponsePayload(http: HTTPURLResponse, defaultHeaders: Data, fullBody: Data, rangeHeader: String?) -> Data {
+        if let rangeHeader,
+           http.statusCode >= 200 && http.statusCode < 300,
+           rangeHeader.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("bytes=") {
+            if let byteRange = Self.parseByteRange(rangeHeader, totalLength: fullBody.count) {
+                let slice = fullBody.subdata(in: byteRange.lowerBound..<(byteRange.upperBound + 1))
+                let contentType = Self.resolvedContentType(http: http, kind: kind, firstChunk: fullBody.isEmpty ? nil : fullBody)
+                let headers = [
+                    "HTTP/1.1 206 Partial Content",
+                    "Content-Type: \(contentType)",
+                    "Access-Control-Allow-Origin: *",
+                    "Access-Control-Allow-Headers: *",
+                    "Access-Control-Expose-Headers: *",
+                    "Accept-Ranges: bytes",
+                    "Content-Range: bytes \(byteRange.lowerBound)-\(byteRange.upperBound)/\(fullBody.count)",
+                    "Content-Length: \(slice.count)",
+                    "Connection: close",
+                    "", ""
+                ].joined(separator: "\r\n")
+                var out = Data(capacity: headers.utf8.count + slice.count)
+                out.append(Data(headers.utf8))
+                out.append(slice)
+                return out
+            }
+            let headers = [
+                "HTTP/1.1 416 Range Not Satisfiable",
+                "Access-Control-Allow-Origin: *",
+                "Content-Range: bytes */\(fullBody.count)",
+                "Content-Length: 0",
+                "Connection: close",
+                "", ""
+            ].joined(separator: "\r\n")
+            return Data(headers.utf8)
+        }
+        var full = Data(capacity: defaultHeaders.count + fullBody.count)
+        full.append(defaultHeaders)
+        full.append(fullBody)
+        return full
+    }
+
+    private static func resolvedContentType(http: HTTPURLResponse, kind: String, firstChunk: Data?) -> String {
+        let ct = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        let ctLower = ct.lowercased()
+        let isDisguised = ctLower.hasPrefix("image/") || ctLower.hasPrefix("text/") || ctLower.contains("octet-stream") || ctLower.isEmpty
+        if (kind == "seg_ts" || kind == "seg_ts_br") && isDisguised {
+            if let chunk = firstChunk, chunk.count >= 2, chunk[0] == 0xFF && (chunk[1] & 0xF6) == 0xF0 {
+                return "audio/aac"
+            }
+            return "video/mp2t"
+        }
+        return ct
+    }
+
+    private static func parseByteRange(_ header: String, totalLength: Int) -> ClosedRange<Int>? {
+        guard totalLength > 0 else { return nil }
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes=") else { return nil }
+        let spec = String(trimmed.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let startStr = parts[0].trimmingCharacters(in: .whitespaces)
+        let endStr = parts[1].trimmingCharacters(in: .whitespaces)
+        if startStr.isEmpty {
+            guard let suffix = Int(endStr), suffix > 0 else { return nil }
+            let start = max(0, totalLength - suffix)
+            return start...(totalLength - 1)
+        }
+        guard let start = Int(startStr), start >= 0, start < totalLength else { return nil }
+        if endStr.isEmpty {
+            return start...(totalLength - 1)
+        }
+        guard let end = Int(endStr), end >= start else { return nil }
+        return start...min(end, totalLength - 1)
     }
 
     private func failAllWaiters() {
@@ -2655,8 +3267,8 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         failed = true
         activeTask = nil
         lock.unlock()
-        for conn in currentWaiters {
-            send502AndClose(conn)
+        for waiter in currentWaiters {
+            send502AndClose(waiter.conn)
         }
         onCacheFailed(self)
     }

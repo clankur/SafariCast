@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		02ADFD2B5114BD3CB42CCE2C /* MpegTSSpsInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC4488EB3360C7F28C965252 /* MpegTSSpsInjector.swift */; };
 		054AC05097D045DB48EF7751 /* SkipChaptersSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E062A577D953E6440F962E0 /* SkipChaptersSheet.swift */; };
 		064F24AED20F4349C001E3B4 /* images in Resources */ = {isa = PBXBuildFile; fileRef = 83F9D1772297BCD33BB0F3A7 /* images */; };
 		08856B66C66AA629E2514FCA /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34A67431C7C1A5F4AAAA15D1 /* RootView.swift */; };
@@ -37,6 +38,7 @@
 		A74CC77983271CB92D48930A /* HardwareVolumeSyncController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69AA2B1A0F807B9D3553C34F /* HardwareVolumeSyncController.swift */; };
 		AE983F3E22A3CF2ED5D5FE34 /* CastAudioDriver.c in Sources */ = {isa = PBXBuildFile; fileRef = E281C8BDC4FBC70AC830034B /* CastAudioDriver.c */; };
 		B538FBB486E0A6C295C8BEE6 /* popup.css in Resources */ = {isa = PBXBuildFile; fileRef = 94767542F473745B25E34371 /* popup.css */; };
+		BD3DAD111848B272389F27DB /* MpegTSSpsInjectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 420E794C49E0D62D16E19699 /* MpegTSSpsInjectorTests.swift */; };
 		C52555A1B3F0D23DEDF650E9 /* CastModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC772CC9EF7EEABF3AFB9F99 /* CastModels.swift */; };
 		C7AE84877C0E6B6802A8C2E1 /* SharePlayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA6A88E0142B2A284CE6BC83 /* SharePlayCoordinator.swift */; };
 		C91C615F7ECA77D5D9D92FE2 /* popup.html in Resources */ = {isa = PBXBuildFile; fileRef = 1266364C3F61D9B6D1D11C80 /* popup.html */; };
@@ -121,6 +123,7 @@
 		28C3285E1C3441DBB9023B7B /* rules */ = {isa = PBXFileReference; lastKnownFileType = folder; name = rules; path = SafariCastExtension/Resources/rules; sourceTree = SOURCE_ROOT; };
 		34A67431C7C1A5F4AAAA15D1 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		3B693A398846ECF001C24152 /* SafariCastApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariCastApp.swift; sourceTree = "<group>"; };
+		420E794C49E0D62D16E19699 /* MpegTSSpsInjectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MpegTSSpsInjectorTests.swift; sourceTree = "<group>"; };
 		49CE5E63638E22B62B22815C /* SafariCastTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = SafariCastTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		579EB5FC04807ACB3694E294 /* SubtitleAndAudioProxyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleAndAudioProxyTests.swift; sourceTree = "<group>"; };
 		580D0B1C3F6968089DAD8636 /* SafariCastUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = SafariCastUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -142,6 +145,7 @@
 		A8CBE567C3D36AB1DF2F6C3D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalMediaProxy.swift; sourceTree = "<group>"; };
 		CAA38B90BE1B20E554134B1C /* SafariWebExtensionHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariWebExtensionHandler.swift; sourceTree = "<group>"; };
+		CC4488EB3360C7F28C965252 /* MpegTSSpsInjector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MpegTSSpsInjector.swift; sourceTree = "<group>"; };
 		CC53D6CAE06A8EBE2CB8153F /* SkipMetadataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipMetadataTests.swift; sourceTree = "<group>"; };
 		CC9FA427C300DADE280D3DBA /* SafariCastMediaDevice.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = SafariCastMediaDevice.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		D3AFA2F4A49FEF32193F84F8 /* popup.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = popup.js; sourceTree = "<group>"; };
@@ -175,6 +179,7 @@
 			isa = PBXGroup;
 			children = (
 				B8D1DF46A50703DC96EE329A /* LocalMediaProxy.swift */,
+				CC4488EB3360C7F28C965252 /* MpegTSSpsInjector.swift */,
 			);
 			path = Proxy;
 			sourceTree = "<group>";
@@ -298,6 +303,7 @@
 				E291843B754C9BA76E29DF97 /* BackgroundKeepAliveTests.swift */,
 				1B13899E2CC9CCDF69F47A8E /* CastLifecycleRegressionTests.swift */,
 				A81561E5545BD633A3B3984E /* HardwareVolumeSyncTests.swift */,
+				420E794C49E0D62D16E19699 /* MpegTSSpsInjectorTests.swift */,
 				CC53D6CAE06A8EBE2CB8153F /* SkipMetadataTests.swift */,
 				579EB5FC04807ACB3694E294 /* SubtitleAndAudioProxyTests.swift */,
 			);
@@ -552,6 +558,7 @@
 				DB51AC2980E9842AD7F39635 /* BackgroundKeepAliveTests.swift in Sources */,
 				2D673F730D5878AA6962FFF3 /* CastLifecycleRegressionTests.swift in Sources */,
 				82433A427C0EADA916593CB9 /* HardwareVolumeSyncTests.swift in Sources */,
+				BD3DAD111848B272389F27DB /* MpegTSSpsInjectorTests.swift in Sources */,
 				D02FEA80C9BFE67F19CCE73B /* SkipMetadataTests.swift in Sources */,
 				59211D44F86BB9519EA4DB1C /* SubtitleAndAudioProxyTests.swift in Sources */,
 			);
@@ -571,6 +578,7 @@
 				7EDDA3BFD5949B89F77B2896 /* LocalMediaProxy.swift in Sources */,
 				F691C63B8C3BFC1ECE74FB07 /* MediaTitleParser.swift in Sources */,
 				139D7160187499620FD328D5 /* MetadataLookupService.swift in Sources */,
+				02ADFD2B5114BD3CB42CCE2C /* MpegTSSpsInjector.swift in Sources */,
 				08856B66C66AA629E2514FCA /* RootView.swift in Sources */,
 				A44A0F934CD52DA0EB9ACB49 /* SafariCastApp.swift in Sources */,
 				C7AE84877C0E6B6802A8C2E1 /* SharePlayCoordinator.swift in Sources */,
