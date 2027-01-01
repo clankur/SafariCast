@@ -717,7 +717,7 @@ final class CastController: ObservableObject {
         mediaStatus = CastMediaStatus(
             volumeLevel: prevVol,
             isMuted: prevMuted,
-            volumeStepInterval: switchingDevice ? 0.05 : mediaStatus.volumeStepInterval,
+            volumeStepInterval: switchingDevice ? (device.isGoogleTV ? 0.01 : 0.05) : mediaStatus.volumeStepInterval,
             volumeControlType: switchingDevice ? .unknown : mediaStatus.volumeControlType,
             hasReceivedVolume: switchingDevice ? false : mediaStatus.hasReceivedVolume
         )
@@ -1200,9 +1200,15 @@ final class CastController: ObservableObject {
         volumeSync.updateSessionState(
             isCastingActive: isActiveTVCastSession,
             isConnected: isConnected,
+            volumeProfile: selectedDevice?.volumeProfile ?? .chromecast,
+            deviceSupportsVideo: selectedDevice?.supportsVideo ?? true,
+            deviceIsSmartDisplay: selectedDevice?.isSmartDisplay ?? false,
             resetTVVolume: resetTVVolume,
             restoreDeviceVolumeOnEnd: restoreDeviceVolumeOnEnd
         )
+        mediaStatus.hasReceivedVolume = volumeSync.hasReceivedTVVolume
+        mediaStatus.volumeStepInterval = volumeSync.stepInterval
+        mediaStatus.volumeControlType = volumeSync.controlType
     }
 
     private func showVolumeHUD(level: Double, isMuted: Bool) {
