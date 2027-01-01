@@ -84,8 +84,8 @@ final class LocalMediaProxy {
         config.networkServiceType = .responsiveAV
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 45
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 60
         return URLSession(configuration: config, delegate: relayRouter, delegateQueue: nil)
     }()
 
@@ -93,7 +93,7 @@ final class LocalMediaProxy {
     private let cacheLock = NSLock()
     private var segmentCache: [String: CachedSegmentRelay] = [:]
     private var cacheOrder: [String] = []
-    private let maxCacheBytes = 32 * 1024 * 1024
+    private let maxCacheBytes = 64 * 1024 * 1024
     private let maxCacheEntries = 18
     let prefetchAheadCount = 5
 
@@ -1473,7 +1473,26 @@ final class LocalMediaProxy {
 
     private func evictCacheIfNeededLocked() {
         var totalBytes = segmentCache.values.reduce(0) { $0 + $1.approximateByteCount }
+        // Pass 1: Evict completed unattached entries first (oldest LRU) so in-flight high-bitrate prefetches aren't cancelled needlessly
         var scanIdx = 0
+        while (segmentCache.count > maxCacheEntries || totalBytes > maxCacheBytes), scanIdx < cacheOrder.count {
+            let candidateKey = cacheOrder[scanIdx]
+            guard let entry = segmentCache[candidateKey] else {
+                cacheOrder.remove(at: scanIdx)
+                continue
+            }
+            if entry.hasActiveWaiters || !entry.isFinished {
+                scanIdx += 1
+                continue
+            }
+            cacheOrder.remove(at: scanIdx)
+            if let removed = segmentCache.removeValue(forKey: candidateKey) {
+                totalBytes -= removed.approximateByteCount
+                removed.cancelPrefetchIfUnattached()
+            }
+        }
+        // Pass 2: Only cancel unattached in-flight prefetches if RAM still exceeds maxCacheBytes after all completed entries are evicted
+        scanIdx = 0
         while (segmentCache.count > maxCacheEntries || totalBytes > maxCacheBytes), scanIdx < cacheOrder.count {
             let candidateKey = cacheOrder[scanIdx]
             if let entry = segmentCache[candidateKey], entry.hasActiveWaiters {
@@ -1538,32 +1557,29 @@ final class LocalMediaProxy {
         rangeHeader: String? = nil,
         conn: NWConnection
     ) {
-        // Kick off 5-segment lookahead prefetch in the background for smooth playback
-        triggerLookaheadPrefetch(for: url, sessionId: sessionId)
-
         let key = cacheKey(sessionId: sessionId, url: url)
         var relayToStart: CachedSegmentRelay?
-        let relay: CachedSegmentRelay
 
+        // Attach the TV connection UNDER cacheLock BEFORE triggering lookahead or eviction so the requested segment
+        // is pinned with hasActiveWaiters == true and can never be evicted/cancelled mid-attach!
         cacheLock.lock()
-        if let existing = segmentCache[key], !existing.hasFailed {
-            relay = existing
-            // Touch LRU order
+        if let existing = segmentCache[key], existing.attach(connection: conn, rangeHeader: rangeHeader) {
             cacheOrder.removeAll { $0 == key }
             cacheOrder.append(key)
         } else {
             let created = makeSegmentRelay(url: url, sessionId: sessionId, kind: kind, key: key)
+            _ = created.attach(connection: conn, rangeHeader: rangeHeader)
             segmentCache[key] = created
             cacheOrder.removeAll { $0 == key }
             cacheOrder.append(key)
             evictCacheIfNeededLocked()
-            relay = created
             relayToStart = created
         }
         cacheLock.unlock()
 
-        relay.attach(connection: conn, rangeHeader: rangeHeader)
         relayToStart?.start(attemptIdx: 0, netRetryCount: 0)
+        // Kick off 5-segment lookahead prefetch in the background for smooth playback
+        triggerLookaheadPrefetch(for: url, sessionId: sessionId)
     }
 
     private func makeSegmentRelay(url: URL, sessionId: String, kind: String, key: String) -> CachedSegmentRelay {
@@ -1585,7 +1601,7 @@ final class LocalMediaProxy {
             requestBuilder: { [weak self] attemptIdx -> (URLRequest, HeaderStrategy, Bool)? in
                 guard let self, attemptIdx < snapshottedOrder.count else { return nil }
                 let strategy = snapshottedOrder[attemptIdx]
-                let req = self.makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil, timeout: 10)
+                let req = self.makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil, timeout: 25)
                 return (req, strategy, attemptIdx + 1 < snapshottedOrder.count)
             },
             onSuccessStrategy: { [weak self] strategy in
@@ -2918,7 +2934,7 @@ private enum ProxyHeaderHelper {
                     closeOnce()
                 }
             }
-            queue.asyncAfter(deadline: .now() + 15.0) {
+            queue.asyncAfter(deadline: .now() + 30.0) {
                 closeOnce()
             }
         })
@@ -2948,7 +2964,7 @@ private enum ProxyHeaderHelper {
     }
 }
 
-/// Fetches an HLS segment once over the pooled HTTP/2 session, caches it in RAM (up to 10MB),
+/// Fetches an HLS segment once over the pooled HTTP/2 session, caches it in RAM (up to 24MB),
 /// and streams live to any attached Chromecast connections (both instant cache hits and in-flight prefetches).
 private final class CachedSegmentRelay: PooledTaskHandler {
     private let lock = NSLock()
@@ -2981,13 +2997,20 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     private var didRetry = false
     private var waiters: [(conn: NWConnection, rangeHeader: String?)] = []
     private let maxDeliverableBytes = 48 * 1024 * 1024
-    private let maxCacheableBytes = 16 * 1024 * 1024
+    private let maxCacheableBytes = 24 * 1024 * 1024
 
     var hasFailed: Bool {
         lock.lock()
         let f = failed
         lock.unlock()
         return f
+    }
+
+    var isFinished: Bool {
+        lock.lock()
+        let done = isComplete
+        lock.unlock()
+        return done
     }
 
     var hasActiveWaiters: Bool {
@@ -3033,11 +3056,16 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     }
 
     func start(attemptIdx: Int, netRetryCount: Int) {
+        if hasFailed { return }
         guard let (req, strategy, canFallback) = requestBuilder(attemptIdx) else {
             failAllWaiters()
             return
         }
         lock.lock()
+        guard !failed else {
+            lock.unlock()
+            return
+        }
         let oldTaskId = activeTask?.taskIdentifier
         currentAttemptIdx = attemptIdx
         currentNetRetryCount = netRetryCount
@@ -3057,22 +3085,23 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         task.resume()
     }
 
-    func attach(connection conn: NWConnection, rangeHeader: String? = nil) {
+    @discardableResult
+    func attach(connection conn: NWConnection, rangeHeader: String? = nil) -> Bool {
         lock.lock()
         if isComplete, let hdr = headerData, let http = pendingResponse {
             let responseBytes = buildResponsePayload(http: http, defaultHeaders: hdr, fullBody: bodyData, rangeHeader: rangeHeader)
             finishConnection(conn, with: responseBytes)
             lock.unlock()
-            return
+            return true
         }
         if failed {
-            send502AndClose(conn)
             lock.unlock()
-            return
+            return false
         }
         // Wait for the atomic segment download (and optional decrypt/SPS repair) to finish before sending to TV
         waiters.append((conn: conn, rangeHeader: rangeHeader))
         lock.unlock()
+        return true
     }
 
     func cancelPrefetchIfUnattached() {
@@ -3282,7 +3311,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             }
         }
         if !canCache {
-            // Free large (>16MB) segment immediately from RAM once enqueued to the TV
+            // Free large (>24MB) segment immediately from RAM once enqueued to the TV
             bodyData.removeAll(keepingCapacity: false)
             headerData = nil
         }
@@ -3384,6 +3413,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     }
 
     private func send502AndClose(_ conn: NWConnection) {
+        log("\(kind) serving HTTP 502 to TV")
         let errResp = "HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         finishConnection(conn, with: Data(errResp.utf8))
     }

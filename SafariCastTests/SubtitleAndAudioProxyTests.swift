@@ -558,4 +558,70 @@ final class SubtitleAndAudioProxyTests: XCTestCase {
         XCTAssertFalse(rewrittenMaster.contains("&k=m3u8&"), "Child playlist URIs inside a rewritten master must use k=m3u8_raw to prevent nested masters")
         XCTAssertTrue(rewrittenMaster.contains("/playlist.m3u8?") && rewrittenMaster.contains("&k=m3u8_raw&"))
     }
+
+    func testLarge6MBFMP4SegmentStreamsCleanlyThroughCachedSegmentRelay() throws {
+        guard let upstreamHost = LocalMediaProxy.currentWiFiIPv4() else {
+            throw XCTSkip("No private LAN IPv4 interface available")
+        }
+        let payloadSize = 6 * 1024 * 1024 // 6 MB high-bitrate fMP4 segment
+        var bigBody = Data(count: payloadSize)
+        bigBody.withUnsafeMutableBytes { ptr in
+            if let base = ptr.bindMemory(to: UInt8.self).baseAddress {
+                for i in 0..<payloadSize { base[i] = UInt8(i & 0xFF) }
+            }
+        }
+
+        let srvQueue = DispatchQueue(label: "test.upstream.bigfmp4")
+        let listener = try NWListener(using: .tcp, on: .any)
+        let readyExp = expectation(description: "big fmp4 upstream ready")
+        var port: UInt16 = 0
+        listener.stateUpdateHandler = { state in
+            if case .ready = state {
+                port = listener.port?.rawValue ?? 0
+                readyExp.fulfill()
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: srvQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: \(payloadSize)\r\nConnection: close\r\n\r\n"
+                var resp = Data(hdr.utf8)
+                resp.append(bigBody)
+                conn.send(content: resp, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { _, _, isComplete, error in
+                        if isComplete || error != nil { conn.cancel() }
+                    }
+                    srvQueue.asyncAfter(deadline: .now() + 5.0) { conn.cancel() }
+                })
+            }
+        }
+        listener.start(queue: srvQueue)
+        defer { listener.cancel() }
+        wait(for: [readyExp], timeout: 3.0)
+
+        let proxy = LocalMediaProxy()
+        proxy.allowLocalNetworkStreams = true
+        XCTAssertTrue(proxy.startIfNeeded(allowLoopbackFallback: true))
+        defer { proxy.stop() }
+
+        let sid = proxy.registerSession(referer: "https://player.example/watch", userAgent: "TestUA", cookies: nil, useLoopback: true)
+        guard let proxied = proxy.proxiedURL(for: "http://\(upstreamHost):\(port)/seg-4.m4s", sessionId: sid, kind: "seg_fmp4"),
+              let segURL = URL(string: proxied) else {
+            XCTFail("Expected proxied seg_fmp4 URL")
+            return
+        }
+
+        let exp = expectation(description: "6MB seg_fmp4 received intact")
+        URLSession.shared.dataTask(with: segURL) { data, response, error in
+            XCTAssertNil(error)
+            let http = response as? HTTPURLResponse
+            XCTAssertEqual(http?.statusCode, 200)
+            XCTAssertEqual(http?.value(forHTTPHeaderField: "Content-Type"), "video/mp4")
+            XCTAssertEqual(data?.count, payloadSize)
+            XCTAssertEqual(data?.prefix(16), bigBody.prefix(16))
+            XCTAssertEqual(data?.suffix(16), bigBody.suffix(16))
+            exp.fulfill()
+        }.resume()
+        wait(for: [exp], timeout: 10.0)
+    }
 }
