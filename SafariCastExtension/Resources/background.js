@@ -11,7 +11,7 @@ const ALLOW_RULE_MAX = 19999;
 const DYNAMIC_BLOCK_RULE_MIN = 20000;
 const MAX_DYNAMIC_BLOCK_RULES = 4500;
 const FILTER_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Auto-refresh every 24 hours
-const STATIC_CORE_RULE_COUNT = 110;
+const STATIC_CORE_RULE_COUNT = 144;
 
 const FILTER_LIST_SOURCES = [
   {
@@ -34,7 +34,7 @@ const FILTER_LIST_SOURCES = [
 
 let filterUpdateInFlight = null;
 
-const AD_URL_RE = /(doubleclick\.net|googlesyndication\.com|googleadservices\.com|imasdk\.googleapis\.com|adnxs\.com|pubmatic\.com|rubiconproject\.com|spotx|springserve|fwmrm\.net|exoclick|popads|popcash|propellerads|adsterra|juicyads|hilltopads|taboola|outbrain|\/ads\/|\/preroll|\/pre-roll|\/vast|\/vpaid|ad_break|bumper)/i;
+const AD_URL_RE = /(doubleclick\.net|googlesyndication\.com|googleadservices\.com|imasdk\.googleapis\.com|adnxs\.com|pubmatic\.com|rubiconproject\.com|spotx|springserve|fwmrm\.net|exoclick|popads|popcash|popunder|propellerads|monetag|llvpn|adsterra|admaven|clickadu|juicyads|hilltopads|taboola|outbrain|\/ads\/|\/preroll|\/pre-roll|\/vast|\/vpaid|ad_break|bumper)/i;
 
 function getTabBucket(tabId) {
   let b = tabState.get(tabId);
@@ -95,7 +95,7 @@ async function syncDynamicAllowRules(pausedHosts) {
 // -------------------------------------------------------
 const SAFE_SUBRESOURCE_TYPES = ["script", "xmlhttprequest", "sub_frame", "image", "media", "other"];
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-const UNSUPPORTED_OPT_RE = /(redirect|removeparam|csp=|replace=|badfilter|generichide|genericblock|elemhide|specifichide|match-case|header=|permissions=|uritransform|denyallow|from=|to=|method=|ipaddress)/i;
+const UNSUPPORTED_OPT_RE = /(redirect|removeparam|csp=|replace=|badfilter|generichide|genericblock|elemhide|specifichide|match-case|header=|permissions=|uritransform|denyallow|to=|method=|ipaddress)/i;
 
 function parseABPLineToDNR(rawLine, nextId, seenFilters) {
   const line = rawLine.trim();
@@ -142,17 +142,26 @@ function parseABPLineToDNR(rawLine, nextId, seenFilters) {
       } else if (opt === "popup" || opt === "popunder" || opt === "document" || opt === "doc") {
         // Keep popunder/popup hosts as third-party subresource/subframe blocks so we never break direct user navigation
         domainType = "thirdParty";
-      } else if (opt.startsWith("domain=")) {
-        const doms = opt.slice(7).split("|").filter(Boolean);
+      } else if (opt.startsWith("domain=") || opt.startsWith("from=")) {
+        const doms = opt.slice(opt.indexOf("=") + 1).split("|").filter(Boolean);
         const inc = [];
         const exc = [];
+        let hadPositive = false;
+        let droppedExclusion = false;
         for (const d of doms) {
           if (d.startsWith("~")) {
             const clean = d.slice(1);
             if (DOMAIN_RE.test(clean)) exc.push(clean);
-          } else if (DOMAIN_RE.test(d)) {
-            inc.push(d);
+            else droppedExclusion = true;
+          } else {
+            hadPositive = true;
+            if (DOMAIN_RE.test(d)) inc.push(d);
           }
+        }
+        // Never widen a site-scoped rule into a global block, never drop exclusions,
+        // and never combine initiatorDomains + excludedInitiatorDomains (Safari DNR treats if/unless-domain as mutually exclusive)
+        if (droppedExclusion || (hadPositive && !inc.length) || (!inc.length && !exc.length) || (inc.length && exc.length)) {
+          return null;
         }
         if (inc.length) initiatorDomains = inc;
         if (exc.length) excludedInitiatorDomains = exc;
@@ -179,7 +188,7 @@ function parseABPLineToDNR(rawLine, nextId, seenFilters) {
     if (!DOMAIN_RE.test(hostPart)) return null;
   }
 
-  const dedupKey = `${pattern.toLowerCase()}|${domainType || ""}|${resourceTypes.join(",")}`;
+  const dedupKey = `${pattern.toLowerCase()}|${domainType || ""}|${resourceTypes.join(",")}|${(initiatorDomains || []).join(",")}|${(excludedInitiatorDomains || []).join(",")}`;
   if (seenFilters.has(dedupKey)) return null;
   seenFilters.add(dedupKey);
 
@@ -1051,8 +1060,15 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return;
 
   if (msg.type === "GET_SHIELD_STATE") {
+    const reqHost = (msg.host || "").toLowerCase();
+    let tabHost = "";
+    try {
+      if (sender && sender.tab && sender.tab.url) {
+        tabHost = new URL(sender.tab.url).hostname.toLowerCase();
+      }
+    } catch (_) {}
     return getPausedHosts().then((paused) => ({
-      enabled: !paused.includes((msg.host || "").toLowerCase())
+      enabled: !paused.includes(reqHost) && !(tabHost && paused.includes(tabHost))
     }));
   }
 

@@ -177,7 +177,15 @@
   }
 
   function getBestArtworkURL() {
-    // 1. Active <video poster="...">
+    // 1. Active <video poster="..."> (prefer active modal <dialog> first so obscured background videos don't override)
+    const modalDialog = isTopFrame ? findActiveModalDialog() : null;
+    if (modalDialog && typeof modalDialog.querySelectorAll === "function") {
+      const modalVideos = modalDialog.querySelectorAll("video[poster]");
+      for (const v of modalVideos) {
+        const u = toAbsHttpUrl(v.getAttribute("poster"));
+        if (u) return u;
+      }
+    }
     const videos = document.querySelectorAll("video[poster]");
     for (const v of videos) {
       const u = toAbsHttpUrl(v.getAttribute("poster"));
@@ -437,8 +445,11 @@
     try {
       const a = document.createElement("a");
       a.href = url;
+      a.hidden = true;
       a.style.display = "none";
-      (document.body || document.documentElement).appendChild(a);
+      // Append inside active modal <dialog> when one is open so anchor activation is never blocked by modal inertness
+      const container = findActiveModalDialog() || document.body || document.documentElement;
+      container.appendChild(a);
       a.click();
       setTimeout(() => a.remove(), 500);
     } catch (_) {
@@ -532,15 +543,138 @@
     }
   }
 
-  function findBestPlayerRect() {
-    const vw = window.innerWidth || 0;
-    const vh = window.innerHeight || 0;
-    if (!vw || !vh) return null;
+  const HOST_CSS_RESET = "all:initial !important;display:block !important;position:fixed !important;margin:0 !important;padding:0 !important;border:0 !important;min-width:0 !important;min-height:0 !important;max-width:none !important;max-height:none !important;background:transparent !important;box-shadow:none !important;opacity:1 !important;visibility:visible !important;transform:none !important;filter:none !important;backdrop-filter:none !important;-webkit-backdrop-filter:none !important;clip-path:none !important;overflow:visible !important;z-index:2147483647 !important;pointer-events:none !important;";
+  const HOST_CSS_BASE = `${HOST_CSS_RESET}top:0 !important;left:0 !important;width:0 !important;height:0 !important;`;
+  const HOST_CSS_TOP_LAYER = `${HOST_CSS_RESET}inset:0 !important;width:100% !important;height:100% !important;`;
+  const OVERLAY_BACKDROP_SUPPRESS_CSS = `
+    #safaricast-video-overlay-host::backdrop {
+      display: none !important;
+      background: transparent !important;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      pointer-events: none !important;
+    }
+  `;
 
-    // 1. Largest visible <video> in the top frame
+  let overlayHostStyleMode = "";
+  let overlayBackdropStyleEl = null;
+  const modalOpenOrder = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  let modalOpenSeq = 0;
+
+  function ensureOverlayBackdropStyle() {
+    if (overlayBackdropStyleEl && overlayBackdropStyleEl.isConnected !== false) return;
+    const container = document.head || document.documentElement;
+    if (!container || typeof document.createElement !== "function" || typeof container.appendChild !== "function") return;
+    const st = document.createElement("style");
+    st.id = "safaricast-overlay-host-style";
+    st.textContent = OVERLAY_BACKDROP_SUPPRESS_CSS;
+    container.appendChild(st);
+    overlayBackdropStyleEl = st;
+  }
+
+  function applyOverlayHostStyle(mode) {
+    if (!overlayHostEl || overlayHostStyleMode === mode) return;
+    overlayHostStyleMode = mode;
+    overlayHostEl.style.cssText = mode === "top" ? HOST_CSS_TOP_LAYER : HOST_CSS_BASE;
+  }
+
+  function pickTopmostDialog(list) {
+    if (!list || !list.length) return null;
+    if (list.length === 1) return list[0];
+    let best = list[list.length - 1];
+    let bestSeq = (modalOpenOrder && modalOpenOrder.get(best)) || 0;
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i];
+      const seq = (modalOpenOrder && modalOpenOrder.get(d)) || 0;
+      if (seq > bestSeq) {
+        bestSeq = seq;
+        best = d;
+      }
+    }
+    return best;
+  }
+
+  function findActiveModalDialog() {
+    if (!document || typeof document.querySelectorAll !== "function") return null;
+    try {
+      const modals = document.querySelectorAll("dialog:modal");
+      if (modals && modals.length > 0) {
+        return pickTopmostDialog(modals);
+      }
+      return null;
+    } catch (_) {
+      // Fallback only for engines/mocks that throw on :modal pseudo-class
+      try {
+        const openDialogs = document.querySelectorAll("dialog[open]");
+        if (openDialogs && openDialogs.length > 0) {
+          return pickTopmostDialog(openDialogs);
+        }
+      } catch (_) {}
+      return null;
+    }
+  }
+
+  function syncOverlayHostMount(shouldPromoteTopLayer = false, forceRepromote = false) {
+    if (!overlayHostEl || !document.documentElement) return;
+    const modalDialog = findActiveModalDialog();
+    const useModalMount = Boolean(modalDialog && shouldPromoteTopLayer);
+    const desiredRoot = useModalMount ? modalDialog : document.documentElement;
+    const needsMove = overlayHostEl.parentNode !== desiredRoot || overlayHostEl.isConnected === false;
+
+    if (useModalMount) {
+      ensureOverlayBackdropStyle();
+      if (needsMove && typeof desiredRoot.appendChild === "function") {
+        desiredRoot.appendChild(overlayHostEl);
+      }
+      if (typeof overlayHostEl.showPopover === "function") {
+        try {
+          if (typeof overlayHostEl.setAttribute === "function" && overlayHostEl.getAttribute("popover") !== "manual") {
+            overlayHostEl.setAttribute("popover", "manual");
+          }
+          applyOverlayHostStyle("top");
+          let isOpen = false;
+          try { isOpen = typeof overlayHostEl.matches === "function" && overlayHostEl.matches(":popover-open"); } catch (_) {}
+          if (isOpen && forceRepromote && typeof overlayHostEl.hidePopover === "function") {
+            try { overlayHostEl.hidePopover(); isOpen = false; } catch (_) {}
+          }
+          if (!isOpen) {
+            overlayHostEl.showPopover();
+          }
+          return;
+        } catch (_) {
+          // Never leave [popover] set if showPopover() failed, or UA CSS hides the host with display:none
+          try { if (typeof overlayHostEl.removeAttribute === "function") overlayHostEl.removeAttribute("popover"); } catch (_) {}
+        }
+      }
+      applyOverlayHostStyle("base");
+      return;
+    }
+
+    if (typeof overlayHostEl.hidePopover === "function") {
+      try {
+        let isOpen = false;
+        try { isOpen = typeof overlayHostEl.matches === "function" && overlayHostEl.matches(":popover-open"); } catch (_) {}
+        if (isOpen) overlayHostEl.hidePopover();
+      } catch (_) {}
+    }
+    try {
+      if (typeof overlayHostEl.hasAttribute === "function" && overlayHostEl.hasAttribute("popover")) {
+        overlayHostEl.removeAttribute("popover");
+      }
+    } catch (_) {}
+    applyOverlayHostStyle("base");
+    if (needsMove && typeof desiredRoot.appendChild === "function") {
+      desiredRoot.appendChild(overlayHostEl);
+    }
+  }
+
+  function findBestPlayerRectInRoot(root, vw, vh) {
+    if (!root || typeof root.querySelectorAll !== "function") return null;
+
+    // 1. Largest visible <video> in this root
     let bestRect = null;
     let bestArea = 0;
-    const videos = document.querySelectorAll("video");
+    const videos = root.querySelectorAll("video");
     for (let i = 0; i < videos.length && i < 20; i++) {
       const r = videos[i].getBoundingClientRect();
       if (r.width < 200 || r.height < 120) continue;
@@ -560,7 +694,7 @@
       if (f) streamFrameHost = new URL(f).hostname.toLowerCase();
     } catch (_) {}
 
-    const iframes = document.querySelectorAll("iframe");
+    const iframes = root.querySelectorAll("iframe");
     let matchedRect = null;
     let matchedArea = 0;
     for (let i = 0; i < iframes.length && i < 30; i++) {
@@ -580,6 +714,21 @@
       }
     }
     return matchedRect || bestRect;
+  }
+
+  function findBestPlayerRect() {
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (!vw || !vh) return null;
+
+    // When a modal <dialog> is open (e.g., showModal() streaming players), search inside it first
+    // so obscured background promo videos cannot steal the Cast button from the active modal player.
+    const modalDialog = findActiveModalDialog();
+    if (modalDialog) {
+      const modalRect = findBestPlayerRectInRoot(modalDialog, vw, vh);
+      if (modalRect) return modalRect;
+    }
+    return findBestPlayerRectInRoot(document, vw, vh);
   }
 
   function bumpOverlayOpacity() {
@@ -774,6 +923,7 @@
     preparedModalDeepLink = "";
     preparedModalKey = "";
     if (modalBackdropEl) modalBackdropEl.classList.remove("open");
+    syncOverlayHostMount(Boolean(overlayBtnEl && overlayBtnEl.classList.contains("visible")));
   }
 
   function openConfirmModal() {
@@ -781,6 +931,7 @@
     if (!snap) return;
     ensureOverlayMounted();
     if (!modalBackdropEl) return;
+    syncOverlayHostMount(true, true);
 
     modalOpen = true;
     modalSnapshot = snap;
@@ -841,9 +992,10 @@
 
   function ensureOverlayMounted() {
     if (overlayHostEl || !document.documentElement) return;
-    const hostEl = document.createElement("div");
+    const hostEl = document.createElement("safaricast-overlay-host");
     hostEl.id = "safaricast-video-overlay-host";
-    hostEl.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;pointer-events:none;";
+    hostEl.style.cssText = HOST_CSS_BASE;
+    overlayHostStyleMode = "base";
     const shadow = hostEl.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
@@ -1211,8 +1363,8 @@
       ev.preventDefault();
       ev.stopPropagation();
       overlayDismissedForPage = true;
-      closeConfirmModal();
       wrap.classList.remove("visible");
+      closeConfirmModal();
     });
 
     wrap.appendChild(castBtn);
@@ -1332,7 +1484,6 @@
     shadow.appendChild(style);
     shadow.appendChild(wrap);
     shadow.appendChild(backdrop);
-    document.documentElement.appendChild(hostEl);
 
     overlayHostEl = hostEl;
     overlayBtnEl = wrap;
@@ -1344,23 +1495,27 @@
     modalStatusTextEl = statusText;
     modalDeviceListEl = devList;
     modalConfirmBtnEl = confirmBtn;
+    syncOverlayHostMount(true);
   }
 
-  function updateOverlayPosition() {
+  function updateOverlayPosition(forceRepromote = false) {
     if (!isTopFrame) return;
     const inFullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
     if (inFullscreen && modalOpen) closeConfirmModal();
     if (document.hidden || inFullscreen || overlayDismissedForPage || !overlayState.topStream) {
       if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
+      syncOverlayHostMount(modalOpen, forceRepromote && modalOpen);
       return;
     }
     const rect = findBestPlayerRect();
     if (!rect) {
       if (overlayBtnEl) overlayBtnEl.classList.remove("visible");
+      syncOverlayHostMount(modalOpen, forceRepromote && modalOpen);
       return;
     }
     ensureOverlayMounted();
     if (!overlayBtnEl) return;
+    syncOverlayHostMount(true, forceRepromote);
 
     if (overlayLabelEl) {
       overlayLabelEl.textContent = "Cast";
@@ -1379,21 +1534,58 @@
   }
 
   if (isTopFrame) {
+    const onOverlayReposition = () => updateOverlayPosition(false);
     window.addEventListener("hashchange", () => {
       browser.runtime.sendMessage({ type: "SPA_NAV", url: location.href }).catch(() => {});
     }, { passive: true });
     window.addEventListener("keydown", (ev) => {
       if (modalOpen && ev.key === "Escape") {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+        else if (typeof ev.stopPropagation === "function") ev.stopPropagation();
         closeConfirmModal();
       }
-    });
-    window.addEventListener("scroll", updateOverlayPosition, { passive: true, capture: true });
-    window.addEventListener("resize", updateOverlayPosition, { passive: true });
-    document.addEventListener("fullscreenchange", updateOverlayPosition);
-    document.addEventListener("webkitfullscreenchange", updateOverlayPosition);
+    }, true);
+    document.addEventListener("cancel", (ev) => {
+      if (modalOpen) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        closeConfirmModal();
+      }
+    }, true);
+    window.addEventListener("scroll", onOverlayReposition, { passive: true, capture: true });
+    window.addEventListener("resize", onOverlayReposition, { passive: true });
+    document.addEventListener("fullscreenchange", onOverlayReposition);
+    document.addEventListener("webkitfullscreenchange", onOverlayReposition);
+    document.addEventListener("close", onOverlayReposition, true);
+    if (typeof MutationObserver === "function" && document.documentElement) {
+      try {
+        const dialogObserver = new MutationObserver((mutations) => {
+          let dialogToggled = false;
+          let dialogOpened = false;
+          for (let i = 0; i < mutations.length; i++) {
+            const target = mutations[i] && mutations[i].target;
+            if (!target || typeof target.tagName !== "string" || target.tagName.toUpperCase() !== "DIALOG") continue;
+            dialogToggled = true;
+            if (typeof target.hasAttribute === "function" && target.hasAttribute("open")) {
+              dialogOpened = true;
+              if (modalOpenOrder) modalOpenOrder.set(target, ++modalOpenSeq);
+            }
+          }
+          if (dialogToggled) updateOverlayPosition(dialogOpened);
+        });
+        dialogObserver.observe(document.documentElement, {
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["open"]
+        });
+      } catch (_) {}
+    }
     setInterval(() => {
+      if (overlayHostEl && overlayHostEl.isConnected === false) {
+        syncOverlayHostMount(modalOpen || Boolean(overlayBtnEl && overlayBtnEl.classList.contains("visible")));
+      }
       if (!document.hidden && !overlayDismissedForPage && overlayState.topStream) {
-        updateOverlayPosition();
+        updateOverlayPosition(false);
       }
     }, 3000);
     browser.runtime.sendMessage({ type: "GET_OVERLAY_STATE" }).then((st) => {

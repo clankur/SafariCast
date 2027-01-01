@@ -1814,3 +1814,853 @@ test("end-to-end extension integration: detector_main.js -> bridge.js -> backgro
   assert.equal(payload.deviceId, "tv-living");
   assert.equal(payload.deviceName, "Living Room TV");
 });
+
+function loadShieldDetectorHarness({ href = "https://www.viduki.net/1/movie/1003596", crossOriginSubframe = true } = {}) {
+  const src = fs.readFileSync(path.join(RESOURCES_DIR, "detector_main.js"), "utf8");
+  const emitted = [];
+  const winListeners = new Map();
+  const nativeCalls = {
+    windowOpen: [],
+    childWindowOpen: [],
+    anchorClick: [],
+    anchorDispatch: [],
+    formSubmit: [],
+    appendedNodes: [],
+    scriptSrcAssigned: [],
+    scriptAttrSet: [],
+  };
+
+  class FakeEventTarget {
+    dispatchEvent(ev) {
+      nativeCalls.anchorDispatch.push({ target: this, type: ev && ev.type });
+      return true;
+    }
+  }
+
+  class FakeNode extends FakeEventTarget {
+    constructor(tagName = "DIV") {
+      super();
+      this.tagName = tagName;
+      this.attributes = new Map();
+      this.children = [];
+      this.isConnected = true;
+      this.style = {
+        props: {},
+        setProperty(k, v) { this.props[k] = v; },
+      };
+      this.innerText = "";
+      this._rect = { width: 100, height: 40, top: 0, left: 0, right: 100, bottom: 40 };
+      this._computedStyle = { position: "static", zIndex: "auto", opacity: "1", backgroundColor: "rgb(0, 0, 0)", pointerEvents: "auto", display: "block", visibility: "visible" };
+      this._subNodes = [];
+    }
+    getAttribute(name) { return this.attributes.get(String(name).toLowerCase()) ?? null; }
+    hasAttribute(name) { return this.attributes.has(String(name).toLowerCase()); }
+    setAttribute(name, val) {
+      const k = String(name).toLowerCase();
+      this.attributes.set(k, String(val));
+      if (this.tagName === "SCRIPT" && k === "src") {
+        nativeCalls.scriptAttrSet.push(String(val));
+      }
+    }
+    removeAttribute(name) { this.attributes.delete(String(name).toLowerCase()); }
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx !== -1) this.parentNode.children.splice(idx, 1);
+      }
+    }
+    appendChild(child) {
+      child.parentNode = this;
+      nativeCalls.appendedNodes.push(child);
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child) {
+      child.parentNode = this;
+      nativeCalls.appendedNodes.push(child);
+      this.children.push(child);
+      return child;
+    }
+    replaceChild(newChild, oldChild) {
+      newChild.parentNode = this;
+      nativeCalls.appendedNodes.push(newChild);
+      this.children.push(newChild);
+      return oldChild;
+    }
+    insertAdjacentElement(_pos, el) {
+      el.parentNode = this;
+      nativeCalls.appendedNodes.push(el);
+      this.children.push(el);
+      return el;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === "object") n.parentNode = this;
+        nativeCalls.appendedNodes.push(n);
+        this.children.push(n);
+      }
+    }
+    prepend(...nodes) { this.append(...nodes); }
+    after(...nodes) { this.append(...nodes); }
+    before(...nodes) { this.append(...nodes); }
+    getBoundingClientRect() { return this._rect; }
+    querySelectorAll(sel) {
+      if (sel === "script") return this.children.filter((c) => c && c.tagName === "SCRIPT");
+      if (sel === "iframe") return this.children.filter((c) => c && c.tagName === "IFRAME");
+      return this._subNodes;
+    }
+    contains() { return false; }
+    closest(sel) {
+      if (sel === "a[href]" && this.tagName === "A" && (this.hasAttribute("href") || this.href)) return this;
+      return null;
+    }
+  }
+
+  class FakeElement extends FakeNode {}
+
+  class FakeHTMLAnchorElement extends FakeElement {
+    constructor(hrefVal = "", targetVal = "") {
+      super("A");
+      if (hrefVal) this.setAttribute("href", hrefVal);
+      if (targetVal) this.setAttribute("target", targetVal);
+    }
+    get href() { return this.getAttribute("href") || ""; }
+    set href(v) { this.setAttribute("href", v); }
+    get target() { return this.getAttribute("target") || ""; }
+    set target(v) { this.setAttribute("target", v); }
+    click() {
+      nativeCalls.anchorClick.push({ href: this.href, target: this.target });
+    }
+  }
+
+  class FakeHTMLFormElement extends FakeElement {
+    constructor(actionVal = "", targetVal = "") {
+      super("FORM");
+      if (actionVal) this.setAttribute("action", actionVal);
+      if (targetVal) this.setAttribute("target", targetVal);
+    }
+    get action() { return this.getAttribute("action") || ""; }
+    set action(v) { this.setAttribute("action", v); }
+    get target() { return this.getAttribute("target") || ""; }
+    set target(v) { this.setAttribute("target", v); }
+    submit() {
+      nativeCalls.formSubmit.push({ action: this.action, target: this.target });
+    }
+    requestSubmit() {
+      nativeCalls.formSubmit.push({ action: this.action, target: this.target });
+    }
+  }
+
+  class FakeHTMLScriptElement extends FakeElement {
+    constructor() {
+      super("SCRIPT");
+      this._src = "";
+    }
+  }
+  Object.defineProperty(FakeHTMLScriptElement.prototype, "src", {
+    configurable: true,
+    enumerable: true,
+    get() { return this._src; },
+    set(v) {
+      this._src = v;
+      nativeCalls.scriptSrcAssigned.push(v);
+    },
+  });
+
+  class FakeHTMLIFrameElement extends FakeElement {
+    constructor() {
+      super("IFRAME");
+      this._cw = {
+        open(url, target) {
+          nativeCalls.childWindowOpen.push({ url, target });
+          return { closed: false };
+        },
+      };
+    }
+  }
+  Object.defineProperty(FakeHTMLIFrameElement.prototype, "contentWindow", {
+    configurable: true,
+    enumerable: true,
+    get() { return this._cw; },
+  });
+
+  function FakeHTMLMediaElement() {}
+  Object.defineProperty(FakeHTMLMediaElement.prototype, "src", {
+    configurable: true,
+    get() { return this._src || ""; },
+    set(v) { this._src = v; },
+  });
+  function FakeHTMLTrackElement() {}
+  Object.defineProperty(FakeHTMLTrackElement.prototype, "src", {
+    configurable: true,
+    get() { return this._src || ""; },
+    set(v) { this._src = v; },
+  });
+
+  const bodyOverlays = [];
+  const locationObj = new URL(href);
+  const topStub = crossOriginSubframe
+    ? {
+        get location() {
+          throw new Error("SecurityError: cross-origin");
+        },
+      }
+    : null;
+
+  const windowObj = {
+    location: locationObj,
+    innerWidth: 390,
+    innerHeight: 844,
+    open(url, target) {
+      nativeCalls.windowOpen.push({ url, target });
+      return { closed: false };
+    },
+    getComputedStyle(el) {
+      return el && el._computedStyle ? el._computedStyle : { position: "static", zIndex: "auto", opacity: "1", backgroundColor: "rgb(0,0,0)" };
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(ev) {
+      if (ev && ev.type === "safaricast:candidate:v1") {
+        emitted.push(ev.detail);
+        return true;
+      }
+      for (const fn of winListeners.get(ev.type) || []) fn(ev);
+      return true;
+    },
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    XMLHttpRequest: class { open() {} send() {} addEventListener() {} },
+    fetch: async () => ({ ok: true, headers: { get: () => "text/plain" }, clone() { return this; }, text: async () => "" }),
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    TextDecoder,
+    JSON: { parse: (...args) => JSON.parse(...args), stringify: (...args) => JSON.stringify(...args) },
+    EventTarget: FakeEventTarget,
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLAnchorElement: FakeHTMLAnchorElement,
+    HTMLFormElement: FakeHTMLFormElement,
+    HTMLScriptElement: FakeHTMLScriptElement,
+    HTMLIFrameElement: FakeHTMLIFrameElement,
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLTrackElement: FakeHTMLTrackElement,
+    performance: { getEntriesByType: () => [] },
+    document: {
+      body: new FakeElement("BODY"),
+      documentElement: new FakeElement("HTML"),
+      hidden: false,
+      querySelectorAll(sel) {
+        if (sel === "a, div, ins") return bodyOverlays;
+        return [];
+      },
+      addEventListener() {},
+    },
+    setTimeout: () => 0,
+    setInterval: () => 0,
+    clearTimeout: () => {},
+    clearInterval: () => {},
+  };
+  windowObj.top = crossOriginSubframe ? topStub : windowObj;
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  windowObj.globalThis = windowObj;
+
+  const sandbox = {
+    ...windowObj,
+    URL: Object.assign(function FakeURL(...args) { return new URL(...args); }, {
+      createObjectURL: () => "blob:https://player.example/fake",
+      revokeObjectURL: () => {},
+    }),
+    URLSearchParams,
+    Uint8Array,
+    ArrayBuffer,
+    TextEncoder,
+    TextDecoder,
+    console,
+  };
+  sandbox.window.URL = sandbox.URL;
+
+  vm.runInNewContext(src, sandbox, { filename: "detector_main.js" });
+  return { sandbox, emitted, nativeCalls, bodyOverlays, winListeners };
+}
+
+test("detector_main.js shield: blocks external-embed popups, iframe.contentWindow.open, synthetic anchor/form popunders, and rotating ad scripts", () => {
+  const { sandbox, emitted, nativeCalls, bodyOverlays, winListeners } = loadShieldDetectorHarness({
+    href: "https://www.viduki.net/1/movie/1003596",
+    crossOriginSubframe: true,
+  });
+
+  // 1. window.open blocked in cross-origin embed (both third-party AND same-origin redirector)
+  assert.equal(sandbox.window.open("https://sketchy-casino.xyz/go", "_blank"), null);
+  assert.equal(sandbox.window.open("/out?to=ad", "_blank"), null);
+  assert.equal(sandbox.window.open("about:blank", "_blank"), null);
+  assert.equal(nativeCalls.windowOpen.length, 0);
+
+  // 2. about:blank iframe.contentWindow.open escape blocked
+  const blankIframe = new sandbox.HTMLIFrameElement();
+  assert.equal(blankIframe.contentWindow.open("https://monetag-pop.xyz/click", "_blank"), null);
+  assert.equal(nativeCalls.childWindowOpen.length, 0);
+
+  // 3. Synthetic <a target="_blank">.click() and dispatchEvent(click) blocked
+  const popAnchor = new sandbox.HTMLAnchorElement("https://sketchy-ads.top/offer", "_blank");
+  popAnchor.isConnected = false;
+  popAnchor.click();
+  assert.equal(popAnchor.dispatchEvent({ type: "click" }), false);
+  assert.equal(nativeCalls.anchorClick.length, 0);
+  assert.equal(nativeCalls.anchorDispatch.length, 0);
+
+  // 4. <form target="_blank">.submit() blocked, while same-tab form.submit() still works
+  const popForm = new sandbox.HTMLFormElement("https://sketchy-ads.top/go", "_blank");
+  popForm.submit();
+  assert.equal(nativeCalls.formSubmit.length, 0);
+  const okForm = new sandbox.HTMLFormElement("/search", "_self");
+  okForm.submit();
+  assert.equal(nativeCalls.formSubmit.length, 1);
+
+  // 5. Capture-phase click guard blocks third-party _blank link in embed, allows same-origin visible link
+  const clickHandlers = winListeners.get("click") || [];
+  let preventedThirdParty = false;
+  const thirdPartyLink = new sandbox.HTMLAnchorElement("https://random-ad.biz/promo", "_blank");
+  for (const fn of clickHandlers) {
+    fn({
+      type: "click",
+      isTrusted: true,
+      target: thirdPartyLink,
+      preventDefault() { preventedThirdParty = true; },
+      stopImmediatePropagation() {},
+    });
+  }
+  assert.equal(preventedThirdParty, true, "Third-party target=_blank click inside cross-origin embed must be blocked");
+
+  let preventedSameOrigin = false;
+  const sameOriginLink = new sandbox.HTMLAnchorElement("https://www.viduki.net/watch", "_blank");
+  for (const fn of clickHandlers) {
+    fn({
+      type: "click",
+      isTrusted: true,
+      target: sameOriginLink,
+      preventDefault() { preventedSameOrigin = true; },
+      stopImmediatePropagation() {},
+    });
+  }
+  assert.equal(preventedSameOrigin, false, "Visible same-origin user link inside embed must not be blocked");
+
+  // 6. Rotating Monetag / PropellerAds (data-zone + tag.min.js) & Adsterra hash-path scripts blocked before fetch
+  const mercuryScript = new sandbox.HTMLScriptElement();
+  mercuryScript.src = "https://llvpn.com/tag.min.js";
+  mercuryScript.setAttribute("data-zone", "10798788");
+  sandbox.document.body.appendChild(mercuryScript);
+
+  // Brand-new unseen rotating domain carrying data-zone (set AFTER src, caught on appendChild)
+  const futureMonetag = new sandbox.HTMLScriptElement();
+  futureMonetag.src = "https://unseen-rotator-2027.xyz/loader.js";
+  futureMonetag.setAttribute("data-zone", "9999999");
+  sandbox.document.body.appendChild(futureMonetag);
+
+  // Adsterra 3-byte hex directory hash script set via setAttribute("src", ...)
+  const adsterraScript = new sandbox.HTMLScriptElement();
+  adsterraScript.setAttribute("src", "https://rotator.example/ab/cd/ef/0123456789abcdef0123456789abcdef.js");
+
+  // Legitimate video player library MUST still load cleanly
+  const hlsScript = new sandbox.HTMLScriptElement();
+  hlsScript.src = "https://cdn.jsdelivr.net/npm/hls.js@latest";
+  sandbox.document.body.appendChild(hlsScript);
+
+  assert.equal(nativeCalls.appendedNodes.length, 1, "Only legitimate hls.js script may be appended");
+  assert.equal(nativeCalls.appendedNodes[0], hlsScript);
+  assert.equal(nativeCalls.scriptAttrSet.length, 0, "Blocked setAttribute('src', adsterra) must not pass through");
+
+  // 7. Clickjack transparent <a> overlay removed on pointerdown even before <video> mounts,
+  //    while pointer-events:none subtitle layers and faded opacity:0 player controls survive!
+  const overlayAnchor = new sandbox.HTMLAnchorElement("https://www.viduki.net/out", "_blank");
+  overlayAnchor._rect = { width: 390, height: 800, top: 0, left: 0, right: 390, bottom: 800 };
+  overlayAnchor._computedStyle = { position: "fixed", zIndex: "2147483647", opacity: "0", backgroundColor: "transparent", pointerEvents: "auto", display: "block", visibility: "visible" };
+
+  const captionLayer = new sandbox.Node("DIV");
+  captionLayer._rect = { width: 390, height: 800, top: 0, left: 0, right: 390, bottom: 800 };
+  captionLayer._computedStyle = { position: "absolute", zIndex: "1000", opacity: "1", backgroundColor: "transparent", pointerEvents: "none", display: "block", visibility: "visible" };
+
+  const fadedControls = new sandbox.Node("DIV");
+  fadedControls._rect = { width: 390, height: 800, top: 0, left: 0, right: 390, bottom: 800 };
+  fadedControls._computedStyle = { position: "absolute", zIndex: "1000", opacity: "0", backgroundColor: "rgba(0,0,0,0.4)", pointerEvents: "auto", display: "block", visibility: "visible" };
+  fadedControls._subNodes = [{ tagName: "BUTTON" }];
+
+  bodyOverlays.push(overlayAnchor, captionLayer, fadedControls);
+  for (const fn of winListeners.get("pointerdown") || []) fn({});
+  assert.equal(overlayAnchor.style.props.display, "none");
+  assert.equal(overlayAnchor.style.props["pointer-events"], "none");
+  assert.equal(captionLayer.style.props.display, undefined, "pointer-events:none caption layer must NEVER be hidden");
+  assert.equal(fadedControls.style.props.display, undefined, "Faded opacity:0 player controls with buttons must NEVER be hidden");
+
+  // 7b. Verify bypasses caught: DocumentFragment script scrub, URL-object src, insertAdjacentElement, replaceChild return value, capture-phase form submit, and inserted iframe patching
+  const urlObjScript = new sandbox.HTMLScriptElement();
+  urlObjScript.src = new URL("https://llvpn.com/tag.min.js");
+  assert.equal(urlObjScript.__safariCastBlockedScript, true, "s.src = new URL(...) must be blocked");
+
+  const frag = new sandbox.Node("#document-fragment");
+  const fragAdScript = new sandbox.HTMLScriptElement();
+  fragAdScript.src = "https://unseen-frag.xyz/x.js";
+  fragAdScript.setAttribute("data-zone", "42");
+  frag.children.push(fragAdScript);
+  fragAdScript.parentNode = frag;
+  sandbox.document.body.appendChild(frag);
+  assert.equal(frag.children.length, 0, "Blocked ad script inside DocumentFragment must be scrubbed before insertion");
+
+  const adjScript = new sandbox.HTMLScriptElement();
+  adjScript.src = "https://unseen-adj.xyz/x.js";
+  adjScript.setAttribute("data-zone", "77");
+  sandbox.document.body.insertAdjacentElement("beforeend", adjScript);
+  assert.ok(!sandbox.document.body.children.includes(adjScript), "insertAdjacentElement must block ad scripts");
+
+  const oldNode = new sandbox.Node("DIV");
+  const replaceRet = sandbox.document.body.replaceChild(adjScript, oldNode);
+  assert.equal(replaceRet, oldNode, "Blocked replaceChild must return oldChild per DOM spec");
+
+  // Capture-phase submit guard blocks <form target="_blank"> native button submit
+  let formPrevented = false;
+  const nativeSubmitForm = new sandbox.HTMLFormElement("https://evil-submit.xyz/ad", "_blank");
+  for (const fn of winListeners.get("submit") || []) {
+    fn({
+      type: "submit",
+      target: nativeSubmitForm,
+      preventDefault() { formPrevented = true; },
+      stopImmediatePropagation() {},
+    });
+  }
+  assert.equal(formPrevented, true, "Capture-phase submit listener must block target=_blank form popunder");
+
+  // Inserted iframe gets patched even without accessing iframe.contentWindow getter beforehand
+  const insertedIframe = new sandbox.HTMLIFrameElement();
+  const rawChildWin = insertedIframe._cw;
+  sandbox.document.body.appendChild(insertedIframe);
+  assert.equal(rawChildWin.open("https://frames-bypass.xyz/pop", "_blank"), null, "Appended iframe child window must be patched immediately");
+  assert.equal(nativeCalls.childWindowOpen.length, 0);
+
+  const blockReasons = new Set(emitted.filter((e) => e.kind === "shield_block").map((e) => e.reason));
+  assert.ok(blockReasons.has("popunder"));
+  assert.ok(blockReasons.has("iframe_popunder"));
+  assert.ok(blockReasons.has("anchor_popunder"));
+  assert.ok(blockReasons.has("anchor_dispatch_popunder"));
+  assert.ok(blockReasons.has("form_popunder"));
+  assert.ok(blockReasons.has("click_hijack"));
+  assert.ok(blockReasons.has("ad_script"));
+  assert.ok(blockReasons.has("clickjack_overlay"));
+
+  // 8. Disabling Shield via SET_SHIELD allows window.open again cleanly
+  sandbox.window.dispatchEvent(new sandbox.CustomEvent("safaricast:cmd:v1", { detail: { type: "SET_SHIELD", enabled: false } }));
+  assert.ok(sandbox.window.open("https://example.com/ok", "_blank"));
+  assert.equal(nativeCalls.windowOpen.length, 1);
+});
+
+test("detector_main.js shield: top-level frame preserves legitimate user links, downloads, same-origin popups, and safaricast:// deep links", () => {
+  const { sandbox, nativeCalls } = loadShieldDetectorHarness({
+    href: "https://example.org/movie/123",
+    crossOriginSubframe: false,
+  });
+
+  // Same-origin window.open works in top frame; third-party popup is blocked
+  assert.ok(sandbox.window.open("/watch-party", "_blank"));
+  assert.equal(sandbox.window.open("https://sketchy-ads.xyz/pop", "_blank"), null);
+  assert.equal(nativeCalls.windowOpen.length, 1);
+
+  // safaricast:// deep link anchor click is NEVER blocked
+  const castLink = new sandbox.HTMLAnchorElement("safaricast://cast?z=abc", "");
+  castLink.isConnected = false;
+  castLink.click();
+  assert.equal(nativeCalls.anchorClick.length, 1);
+
+  // Same-origin <a download>, blob: download, and data: download all work in top frame
+  const dlLink = new sandbox.HTMLAnchorElement("/export.json", "_blank");
+  dlLink.setAttribute("download", "export.json");
+  dlLink.click();
+  const blobDl = new sandbox.HTMLAnchorElement("blob:https://example.org/550e8400-e29b-41d4-a716-446655440000", "");
+  blobDl.setAttribute("download", "report.csv");
+  blobDl.isConnected = false;
+  blobDl.click();
+  const dataDl = new sandbox.HTMLAnchorElement("data:text/plain;charset=utf-8,hello", "");
+  dataDl.setAttribute("download", "hello.txt");
+  dataDl.isConnected = false;
+  dataDl.click();
+  assert.equal(nativeCalls.anchorClick.length, 4, "Same-origin, blob:, and data: downloads must all succeed in top frame");
+
+  // Synthetic detached third-party <a target="_blank">.click() IS blocked even in top frame
+  const popAnchor = new sandbox.HTMLAnchorElement("https://evil-pop.biz/ad", "_blank");
+  popAnchor.isConnected = false;
+  popAnchor.click();
+  assert.equal(nativeCalls.anchorClick.length, 4);
+});
+
+test("background.js + ubo_ads.json: static DNR rules cover external-embed ad hosts, compiler supports uBO from=, and GET_SHIELD_STATE checks tab host", async () => {
+  const rulesPath = path.join(RESOURCES_DIR, "rules/ubo_ads.json");
+  const rules = JSON.parse(fs.readFileSync(rulesPath, "utf8"));
+  const bgSrc = fs.readFileSync(path.join(RESOURCES_DIR, "background.js"), "utf8");
+  const countMatch = bgSrc.match(/const STATIC_CORE_RULE_COUNT = (\d+);/);
+  assert.ok(countMatch, "Expected STATIC_CORE_RULE_COUNT in background.js");
+  assert.equal(Number(countMatch[1]), rules.length, "STATIC_CORE_RULE_COUNT must match ubo_ads.json length");
+
+  const ids = new Set(rules.map((r) => r.id));
+  assert.equal(ids.size, rules.length, "All DNR rule IDs must be unique");
+  const filters = new Set(rules.map((r) => r.condition.urlFilter));
+  assert.ok(filters.has("||llvpn.com^"), "Must block viduki mercury.js Monetag domain llvpn.com");
+  assert.ok(filters.has("||fubuki-rybbit.com^"), "Must block embed tracker fubuki-rybbit.com");
+  assert.ok(filters.has("/pfe/current/tag.min.js"), "Must block Monetag tag.min.js path");
+  assert.ok(filters.has("/ntfc.php"), "Must block PropellerAds ntfc.php path");
+
+  // Exercise real parseABPLineToDNR in background.js via updateFilterLists mock
+  const installedDynamic = [];
+  const storageData = {};
+  const listeners = { onMessage: [] };
+  const sandbox = {
+    browser: {
+      storage: {
+        local: {
+          async get(k) { return { [k]: storageData[k] }; },
+          async set(obj) { Object.assign(storageData, obj); },
+        },
+      },
+      declarativeNetRequest: {
+        async getDynamicRules() { return []; },
+        async updateDynamicRules({ addRules = [] }) { installedDynamic.push(...addRules); },
+      },
+      action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
+      tabs: {
+        onRemoved: { addListener() {} },
+        onUpdated: { addListener() {} },
+        async sendMessage() {},
+      },
+      runtime: {
+        onMessage: { addListener(fn) { listeners.onMessage.push(fn); } },
+      },
+    },
+    URL,
+    URLSearchParams,
+    Map,
+    Set,
+    Date,
+    Math,
+    Promise,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    console,
+    fetch: async () => ({
+      ok: true,
+      text: async () => [
+        "||poprotator.xyz^$script,3p,from=viduki.net|vidrock.to",
+        "||scopedwild.xyz^$script,from=vidrock.*",
+        "||mixedwild.xyz^$script,from=vidrock.*|~good.com",
+        "||droppedexc.xyz^$script,from=~safe.*|~other.com",
+        "||safariinvalid.xyz^$script,from=example.com|~sub.example.com",
+        "||globalbad.xyz^$popup",
+      ].join("\n"),
+    }),
+  };
+  vm.runInNewContext(bgSrc, sandbox, { filename: "background.js" });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const fromRule = installedDynamic.find((r) => r.condition.urlFilter === "||poprotator.xyz^");
+  assert.ok(fromRule, "Modern uBO from= rule must compile into DNR initiatorDomains");
+  assert.deepEqual(Array.from(fromRule.condition.initiatorDomains), ["viduki.net", "vidrock.to"]);
+  assert.equal(fromRule.condition.domainType, "thirdParty");
+
+  assert.equal(installedDynamic.find((r) => r.condition.urlFilter === "||scopedwild.xyz^"), undefined, "Wildcard-only from= rule must be dropped");
+  assert.equal(installedDynamic.find((r) => r.condition.urlFilter === "||mixedwild.xyz^"), undefined, "Mixed wildcard positive + negation from= must be dropped rather than widening to global block");
+  assert.equal(installedDynamic.find((r) => r.condition.urlFilter === "||droppedexc.xyz^"), undefined, "Rule with dropped wildcard exclusion must be dropped");
+  assert.equal(installedDynamic.find((r) => r.condition.urlFilter === "||safariinvalid.xyz^"), undefined, "Rule combining initiatorDomains + excludedInitiatorDomains must be dropped for Safari DNR compatibility");
+
+  const popupRule = installedDynamic.find((r) => r.condition.urlFilter === "||globalbad.xyz^");
+  assert.ok(popupRule, "$popup rule must compile as thirdParty subresource block");
+  assert.equal(popupRule.condition.domainType, "thirdParty");
+
+  // GET_SHIELD_STATE: enabled by default on external embed, respects pausing parent tab host
+  const callMsg = async (msg, sender) => {
+    for (const fn of listeners.onMessage) {
+      const res = fn(msg, sender);
+      if (res !== undefined) return await res;
+    }
+    return undefined;
+  };
+  const defState = await callMsg(
+    { type: "GET_SHIELD_STATE", host: "www.viduki.net" },
+    { tab: { id: 1, url: "https://1waves.gd/movies/1003596?streaming=true" }, frameId: 5 }
+  );
+  assert.equal(defState.enabled, true);
+
+  await callMsg({ type: "TOGGLE_SHIELD", host: "1waves.gd", tabId: 1 }, {});
+  const pausedEmbed = await callMsg(
+    { type: "GET_SHIELD_STATE", host: "www.viduki.net" },
+    { tab: { id: 1, url: "https://1waves.gd/movies/1003596?streaming=true" }, frameId: 5 }
+  );
+  assert.equal(pausedEmbed.enabled, false, "Pausing Shield on parent host must also pause its subframes");
+});
+
+test("bridge.js: mounts Cast button inside active modal <dialog> with Top Layer popover, prefers modal iframe over background video, and rescues host on dialog close", async () => {
+  const src = fs.readFileSync(path.join(RESOURCES_DIR, "bridge.js"), "utf8");
+  const messageListeners = [];
+  const docListeners = [];
+  const winListeners = [];
+  const intervals = [];
+  let mutationCb = null;
+  const docElement = new FakeElement("html");
+  const docBody = new FakeElement("body");
+  docElement.appendChild(docBody);
+
+  // Track popover lifecycle & deep-link anchor parents
+  let throwOnShowPopover = false;
+  let showPopoverCalls = 0;
+  let hidePopoverCalls = 0;
+  const deepLinkAnchors = [];
+  const createElement = (tag) => {
+    const el = new FakeElement(tag);
+    el._popoverOpen = false;
+    el.isConnected = true;
+    const origAppend = el.appendChild.bind(el);
+    el.appendChild = (child) => {
+      if (child.parentNode && child.parentNode !== el && Array.isArray(child.parentNode.children)) {
+        const idx = child.parentNode.children.indexOf(child);
+        if (idx !== -1) child.parentNode.children.splice(idx, 1);
+        child._popoverOpen = false; // Spec: moving an open popover in DOM closes it
+      }
+      child.parentNode = el;
+      child.isConnected = true;
+      return origAppend(child);
+    };
+    el.hasAttribute = (k) => el.attributes.has(k);
+    el.removeAttribute = (k) => el.attributes.delete(k);
+    el.matches = (sel) => sel === ":popover-open" && el._popoverOpen;
+    el.showPopover = () => {
+      showPopoverCalls += 1;
+      if (throwOnShowPopover) throw new Error("InvalidStateError");
+      el._popoverOpen = true;
+    };
+    el.hidePopover = () => {
+      hidePopoverCalls += 1;
+      el._popoverOpen = false;
+    };
+    if (String(tag).toLowerCase() === "a") {
+      const baseClick = el.click.bind(el);
+      el.click = () => {
+        if (el.href && el.href.startsWith("safaricast://")) {
+          deepLinkAnchors.push({ href: el.href, parent: el.parentNode, hidden: el.hidden });
+        }
+        baseClick();
+      };
+    }
+    return el;
+  };
+
+  const patchContainer = (container) => {
+    const baseAppend = container.appendChild.bind(container);
+    container.appendChild = (child) => {
+      if (child.parentNode && child.parentNode !== container && Array.isArray(child.parentNode.children)) {
+        const idx = child.parentNode.children.indexOf(child);
+        if (idx !== -1) child.parentNode.children.splice(idx, 1);
+        child._popoverOpen = false;
+      }
+      child.parentNode = container;
+      child.isConnected = true;
+      return baseAppend(child);
+    };
+    container.hasAttribute = (k) => container.attributes.has(k);
+  };
+  patchContainer(docElement);
+  patchContainer(docBody);
+
+  // Obscured background promo <video> outside modal <dialog> (like 1waves.gd's festival video)
+  const bgPromoVideo = {
+    getBoundingClientRect: () => ({ top: 420, left: 10, right: 380, bottom: 700, width: 370, height: 280 }),
+  };
+
+  // Active player <iframe> inside <dialog id="streaming">
+  const modalIframe = {
+    getAttribute: (k) => (k === "src" ? "https://www.viduki.net/1/movie/1003596" : ""),
+    getBoundingClientRect: () => ({ top: 24, left: 16, right: 374, bottom: 226, width: 358, height: 202 }),
+  };
+
+  const streamingDialog = new FakeElement("dialog", "streaming");
+  streamingDialog.setAttribute("open", "");
+  patchContainer(streamingDialog);
+  streamingDialog.querySelectorAll = (sel) => (sel === "iframe" ? [modalIframe] : []);
+
+  const earlierDialog = new FakeElement("dialog", "earlier-in-dom");
+  patchContainer(earlierDialog);
+  earlierDialog.querySelectorAll = (sel) => (sel === "iframe" ? [modalIframe] : []);
+
+  let activeModals = [streamingDialog];
+
+  const browser = {
+    runtime: {
+      onMessage: { addListener: (fn) => messageListeners.push(fn) },
+      async sendMessage(msg) {
+        if (msg.type === "GET_SHIELD_STATE") return { enabled: true };
+        if (msg.type === "GET_OVERLAY_STATE") {
+          return {
+            type: "OVERLAY_STATE",
+            topStream: {
+              url: "https://cdn.viduki.net/movie/master.m3u8",
+              referer: "https://www.viduki.net/1/movie/1003596",
+              title: "Avengers: Doomsday",
+              format: "HLS",
+              resolution: "1080p",
+              duration: 9000,
+              contentType: "application/x-mpegurl",
+            },
+            subtitles: [],
+            embeddedSegments: [],
+            chapterTrackUrl: "",
+            device: null,
+          };
+        }
+        if (msg.type === "GET_CAST_DEVICES" || msg.type === "DISCOVER_DEVICES") {
+          return { devices: [{ id: "tv-1", name: "Living Room TV", model: "Google TV" }], lastDevice: { id: "tv-1", name: "Living Room TV" }, error: "" };
+        }
+        if (msg.type === "SAVE_LAST_DEVICE") return { ok: true };
+        return {};
+      },
+    },
+  };
+
+  const windowObj = {
+    innerWidth: 390,
+    innerHeight: 844,
+    location: new URL("https://1waves.gd/movies/1003596-avengers-doomsday?streaming=true"),
+    addEventListener(type, fn, opts) { winListeners.push({ type, fn, opts }); },
+    dispatchEvent() {},
+    CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+  };
+  windowObj.top = windowObj;
+  windowObj.window = windowObj;
+
+  const sandbox = {
+    browser,
+    window: windowObj,
+    location: windowObj.location,
+    navigator: { userAgent: "TestSafari" },
+    MutationObserver: class {
+      constructor(cb) { mutationCb = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    document: {
+      title: "Avengers: Doomsday",
+      cookie: "",
+      hidden: false,
+      documentElement: docElement,
+      head: docElement,
+      body: docBody,
+      createElement,
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel === "dialog:modal") return activeModals;
+        if (sel === "video") return [bgPromoVideo];
+        if (sel === "iframe") return [modalIframe];
+        return [];
+      },
+      addEventListener(type, fn, opts) { docListeners.push({ type, fn, opts }); },
+    },
+    CustomEvent: windowObj.CustomEvent,
+    URL,
+    TextEncoder,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: (fn) => { intervals.push(fn); return 0; },
+    console,
+  };
+
+  vm.runInNewContext(src, sandbox, { filename: "bridge.js" });
+  await flushMicrotasks(15);
+
+  // Verify capture-phase registration for non-bubbling dialog "close" and "cancel" events
+  assert.ok(docListeners.some((l) => l.type === "close" && l.opts === true), "dialog close listener MUST use capture phase");
+  assert.ok(docListeners.some((l) => l.type === "cancel" && l.opts === true), "dialog cancel listener MUST use capture phase");
+
+  // 1. Host uses autonomous custom tag, injects ::backdrop suppression style, mounts INSIDE <dialog id="streaming">, and opens popover
+  const backdropStyle = docElement.children.find((c) => c.id === "safaricast-overlay-host-style");
+  assert.ok(backdropStyle && backdropStyle.textContent.includes("#safaricast-video-overlay-host::backdrop"), "Must suppress light-DOM ::backdrop on overlay host");
+
+  const hostEl = streamingDialog.children.find((c) => c.id === "safaricast-video-overlay-host");
+  assert.ok(hostEl, "Overlay host must be mounted inside the active modal <dialog>");
+  assert.equal(hostEl.tagName, "SAFARICAST-OVERLAY-HOST", "Host tag must not match site dialog > div selectors");
+  assert.equal(hostEl.getAttribute("popover"), "manual");
+  assert.equal(hostEl._popoverOpen, true, "showPopover() must promote host into Top Layer above modal <dialog>");
+  assert.ok(hostEl.style.cssText.includes("all:initial !important"), "Host must reset inherited/site CSS via all:initial !important");
+
+  // 2. Cast button must position over modalIframe (top=24 -> 36px), NOT obscured bgPromoVideo (top=420 -> 432px)
+  const wrap = hostEl._shadow.querySelector(".sc-wrap");
+  assert.ok(wrap.classList.contains("visible"), "Floating Cast button must be visible");
+  assert.equal(wrap.style.top, "36px", "Cast button must anchor to modal iframe, not background promo video");
+  assert.equal(wrap.style.left, "28px");
+
+  // 3. Out-of-DOM-order modal dialogs: earlierDialog is BEFORE streamingDialog in DOM, but opened SECOND -> must mount into earlierDialog!
+  earlierDialog.setAttribute("open", "");
+  activeModals = [earlierDialog, streamingDialog]; // DOM order puts earlierDialog first
+  mutationCb([{ target: earlierDialog }]);
+  assert.equal(hostEl.parentNode, earlierDialog, "Host must mount into most recently opened modal dialog even when earlier in DOM order");
+  assert.equal(hostEl._popoverOpen, true);
+
+  // 4. Re-opening dialog without close event (open attribute re-added) forces hide+show re-promotion above dialog
+  const beforeShow = showPopoverCalls;
+  const beforeHide = hidePopoverCalls;
+  mutationCb([{ target: earlierDialog }]);
+  assert.ok(hidePopoverCalls > beforeHide && showPopoverCalls > beforeShow, "Re-opened dialog must re-promote popover to Top Layer");
+
+  // 5. Clicking Cast opens confirmation modal (re-promoting popover) and confirming appends <a href="safaricast://"> INSIDE active modal dialog (non-inert)
+  const beforeModalShow = showPopoverCalls;
+  hostEl._shadow.querySelector(".sc-cast-btn").click();
+  await flushMicrotasks(20);
+  assert.ok(showPopoverCalls > beforeModalShow, "openConfirmModal must re-promote popover above any site popovers");
+  hostEl._shadow.querySelector(".sc-btn-confirm").click();
+  await flushMicrotasks(10);
+  assert.equal(deepLinkAnchors.length, 1);
+  assert.equal(deepLinkAnchors[0].parent, earlierDialog, "Deep-link anchor must append inside active modal <dialog> so modal inertness never blocks activation");
+  assert.equal(deepLinkAnchors[0].hidden, true, "Deep-link anchor must have hidden=true to avoid Tailwind space-y selectors");
+
+  // 6. Dismissing via close button (×) tears down popover and moves host back to documentElement
+  hostEl._shadow.querySelector(".sc-close").click();
+  assert.equal(hostEl.parentNode, docElement, "Dismissing Cast pill must rescue host back to documentElement");
+  assert.equal(hostEl.hasAttribute("popover"), false);
+  assert.equal(hostEl._popoverOpen, false);
+
+  // 7. Reset via SPA_RESET + re-show, then close all modal dialogs via capture-phase close event
+  for (const fn of messageListeners) fn({ type: "SPA_RESET" });
+  activeModals = [streamingDialog];
+  for (const fn of messageListeners) {
+    fn({
+      type: "OVERLAY_STATE",
+      topStream: {
+        url: "https://cdn.viduki.net/movie/master.m3u8",
+        referer: "https://www.viduki.net/1/movie/1003596",
+        title: "Avengers: Doomsday",
+        format: "HLS",
+      },
+      subtitles: [],
+    });
+  }
+  assert.equal(hostEl.parentNode, streamingDialog);
+  activeModals = [];
+  for (const l of docListeners.filter((x) => x.type === "close")) l.fn({});
+  assert.equal(hostEl.parentNode, docElement, "Host must return to documentElement once modal closes");
+  assert.equal(hostEl.hasAttribute("popover"), false);
+  assert.equal(hostEl._popoverOpen, false);
+
+  // 8. Defensive fallback: if showPopover() throws, remove [popover] and retain all:initial !important reset
+  throwOnShowPopover = true;
+  activeModals = [streamingDialog];
+  for (const fn of messageListeners) fn({ type: "RESCAN" });
+  assert.equal(hostEl.parentNode, streamingDialog, "Host must still mount inside modal <dialog> when showPopover throws");
+  assert.equal(hostEl.hasAttribute("popover"), false, "Failed showPopover must remove [popover] so host never gets display:none");
+  assert.ok(hostEl.style.cssText.includes("all:initial !important"), "Fallback HOST_CSS_BASE must keep all:initial !important");
+
+  // 9. Unmounted/detached <dialog> is rescued unconditionally on interval tick even if dismissed
+  hostEl.isConnected = false;
+  activeModals = [];
+  for (const fn of intervals) fn();
+  assert.equal(hostEl.parentNode, docElement, "Detached host inside unmounted React <dialog> must be rescued back to documentElement");
+});

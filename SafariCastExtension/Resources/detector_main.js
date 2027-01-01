@@ -119,60 +119,696 @@
   });
 
   // -------------------------------------------------------
-  // uBO-style Anti-Popunder & Invisible Clickjack Killer
+  // uBO-style Anti-Popunder, Ad-Script & Clickjack Killer
   // -------------------------------------------------------
+  const isTopFrame = (() => {
+    try { return window === window.top; } catch (_) { return false; }
+  })();
+  const isCrossOriginSubframe = (() => {
+    if (isTopFrame) return false;
+    try {
+      return !window.top || !window.top.location || window.top.location.origin !== location.origin;
+    } catch (_) {
+      return true;
+    }
+  })();
+
+  function recordShieldBlock(reason, url = "") {
+    shieldBlockCount += 1;
+    emit({ kind: "shield_block", reason, url, count: shieldBlockCount });
+  }
+
+  function classifyNavigationUrl(raw) {
+    const u = raw != null ? String(raw).trim() : "";
+    if (!u || u === "about:blank" || /^javascript:/i.test(u)) {
+      return { raw: u, isBlankOrPseudo: true, isSafeScheme: false, isSameOrigin: false, isBlob: false, isData: false, href: u };
+    }
+    if (/^data:/i.test(u)) {
+      return { raw: u, isBlankOrPseudo: true, isSafeScheme: false, isSameOrigin: false, isBlob: false, isData: true, href: u };
+    }
+    if (/^blob:/i.test(u)) {
+      let blobSameOrigin = false;
+      try {
+        const inner = new URL(u.slice(5));
+        blobSameOrigin = inner.origin === location.origin;
+      } catch (_) {}
+      return { raw: u, isBlankOrPseudo: false, isSafeScheme: false, isSameOrigin: blobSameOrigin, isBlob: true, isData: false, href: u };
+    }
+    if (/^safaricast:/i.test(u)) {
+      return { raw: u, isBlankOrPseudo: false, isSafeScheme: true, isSameOrigin: true, isBlob: false, isData: false, href: u };
+    }
+    try {
+      const parsed = new URL(u, location.href);
+      const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
+      return {
+        raw: u,
+        isBlankOrPseudo: false,
+        isSafeScheme: !isHttp && /^(mailto|tel|sms):/i.test(parsed.protocol),
+        isSameOrigin: isHttp && parsed.origin === location.origin,
+        isBlob: false,
+        isData: false,
+        href: parsed.href
+      };
+    } catch (_) {
+      return { raw: u, isBlankOrPseudo: true, isSafeScheme: false, isSameOrigin: false, isBlob: false, isData: false, href: u };
+    }
+  }
+
+  function getEffectiveTarget(el) {
+    const rawTarget = (el && typeof el.getAttribute === "function" ? el.getAttribute("target") : "") || (el && el.target) || "";
+    const trimmed = String(rawTarget).trim().toLowerCase();
+    if (trimmed) return trimmed;
+    try {
+      if (document && typeof document.querySelector === "function") {
+        const baseEl = document.querySelector("base[target]");
+        if (baseEl && typeof baseEl.getAttribute === "function") {
+          return String(baseEl.getAttribute("target") || "").trim().toLowerCase();
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function shouldBlockWindowOpen(url) {
+    if (!shieldEnabled) return false;
+    const info = classifyNavigationUrl(url);
+    if (info.isSafeScheme) return false;
+    // Third-party embedded video players have no legitimate reason to pop open new tabs
+    if (isCrossOriginSubframe) return true;
+    return info.isBlankOrPseudo || !info.isSameOrigin;
+  }
+
+  function looksLikeClickjackElement(el, isAnchor = false) {
+    if (!el || typeof el.getBoundingClientRect !== "function" || typeof window.getComputedStyle !== "function") {
+      return { isZeroSized: false, isTransparentOverlay: false };
+    }
+    try {
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      const rect = el.getBoundingClientRect();
+      const isZeroSized = rect.width <= 2 || rect.height <= 2;
+      const st = window.getComputedStyle(el);
+      if (!st || st.pointerEvents === "none" || st.display === "none" || st.visibility === "hidden") {
+        return { isZeroSized, isTransparentOverlay: false };
+      }
+      if (st.position !== "fixed" && st.position !== "absolute") {
+        return { isZeroSized, isTransparentOverlay: false };
+      }
+      const z = parseInt(st.zIndex, 10);
+      const minZ = isAnchor ? 10 : 999;
+      const targetAttr = isAnchor ? getEffectiveTarget(el) : "";
+      const hasHighZ = (Number.isFinite(z) && z >= minZ) || (isAnchor && st.position === "fixed" && targetAttr === "_blank");
+      if (!hasHighZ) return { isZeroSized, isTransparentOverlay: false };
+
+      const minW = isAnchor ? vw * 0.45 : vw * 0.55;
+      const minH = isAnchor ? vh * 0.35 : vh * 0.4;
+      const coversLargeArea = rect.width >= minW && rect.height >= minH;
+      if (!coversLargeArea) return { isZeroSized, isTransparentOverlay: false };
+
+      const opacity = parseFloat(st.opacity);
+      const bg = st.backgroundColor || "";
+      const text = typeof el.innerText === "string" ? el.innerText.trim() : "";
+      const hasInteractiveChild = typeof el.querySelectorAll === "function" &&
+        el.querySelectorAll("video, button, input, svg, img").length > 0;
+      const isEmptyLeaf = text.length === 0 && !hasInteractiveChild;
+      // Never hide faded-out player control bars or closed modals that contain text/buttons/icons
+      const looksInvisible =
+        (Number.isFinite(opacity) && opacity <= 0.05 && (isAnchor || isEmptyLeaf)) ||
+        ((bg === "rgba(0, 0, 0, 0)" || bg === "transparent" || bg === "") && isEmptyLeaf);
+
+      return { isZeroSized, isTransparentOverlay: looksInvisible };
+    } catch (_) {
+      return { isZeroSized: false, isTransparentOverlay: false };
+    }
+  }
+
+  function shouldBlockAnchorNavigation(anchor, isSynthetic) {
+    if (!shieldEnabled || !anchor) return false;
+    const rawHref = (typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : "") || anchor.href || "";
+    if (!rawHref) return false;
+    const info = classifyNavigationUrl(rawHref);
+    if (info.isSafeScheme) return false;
+    const target = getEffectiveTarget(anchor);
+    const isNewTabOrEscape = target === "_blank" || target === "_top" || target === "_parent" || (target !== "" && target !== "_self");
+    const hasDownload = typeof anchor.hasAttribute === "function" && anchor.hasAttribute("download");
+    // Preserve standard top-level web app downloads (blob:, data:, same-origin, or non-popup download links)
+    if (hasDownload && !isCrossOriginSubframe && (info.isSameOrigin || info.isBlob || info.isData || !isNewTabOrEscape)) {
+      return false;
+    }
+
+    const isDetached = anchor.isConnected === false;
+    const { isZeroSized, isTransparentOverlay } = isDetached
+      ? { isZeroSized: false, isTransparentOverlay: false }
+      : looksLikeClickjackElement(anchor, true);
+
+    if (isCrossOriginSubframe) {
+      if (isSynthetic) {
+        return isNewTabOrEscape || !info.isSameOrigin || isDetached || info.isBlankOrPseudo;
+      }
+      if (isTransparentOverlay || isZeroSized) return true;
+      return isNewTabOrEscape && (!info.isSameOrigin || info.isBlankOrPseudo);
+    }
+
+    if (isSynthetic) {
+      return (!info.isSameOrigin || info.isBlankOrPseudo) &&
+        (isNewTabOrEscape || isDetached || isZeroSized || isTransparentOverlay);
+    }
+    return isTransparentOverlay && (isNewTabOrEscape || !info.isSameOrigin);
+  }
+
+  function shouldBlockFormSubmit(form) {
+    if (!shieldEnabled || !form) return false;
+    const target = getEffectiveTarget(form);
+    const isNewTabOrEscape = target === "_blank" || target === "_top" || target === "_parent" || (target !== "" && target !== "_self");
+    if (!isNewTabOrEscape) return false;
+    if (isCrossOriginSubframe) return true;
+    const rawAction = (typeof form.getAttribute === "function" ? form.getAttribute("action") : "") || form.action || "";
+    const info = classifyNavigationUrl(rawAction);
+    if (info.isSafeScheme) return false;
+    return !info.isSameOrigin || info.isBlankOrPseudo || form.isConnected === false;
+  }
+
+  // Known rotating popunder / streaming-embed ad hosts & unmistakable loader signatures
+  const AD_SCRIPT_HOST_RE = /(?:^|\.)(?:llvpn\.com|alwingulla\.com|groleegni\.net|quge5\.com|nap5k\.com|gizokraijaw\.net|3nbf4\.com|5gvci\.com|libtl\.com|al5sm\.com|aclib\.net|monetag\.com|propellerads\.com|propellerclick\.com|adsterra\.com|effectivegatecpm\.com|profitablegatecpm\.com|highperformanceformat\.com|topcreativeformat\.com|highrevenuegate\.com|toprevenuegate\.com|effectiveperformanceformat\.com|revenuecpmgate\.com|profitabledisplaynetwork\.com|clickadu\.com|clickaine\.com|hilltopads\.(?:net|com)|popads\.net|popcash\.net|popmyads\.com|popunder\.net|admaven\.com|ad-maven\.com|adcash\.com|acscdn\.com|exoclick\.com|exosrv\.com|realsrv\.com|pemsrv\.com|magsrv\.com|tsyndicate\.com|juicyads\.com|trafficstars\.com|trafficjunky\.net|adspyglass\.com|onclickalgo\.com|onclickmax\.com|onclickperformance\.com|galaksion\.com|twinrdengine\.com|pubfuture\.com|adskeeper\.com|in-page-push\.com|izooto\.com|pushame\.com|pushwhy\.com|dtscout\.com|clksite\.com|betteradsystem\.com|fubuki-rybbit\.com|umommy\.cyou)$/i;
+  const AD_SCRIPT_PATH_RE = /(?:^|\/)(?:pfe\/current\/)?tag\.min\.js(?:[?#]|$)|\/(?:invoke|popunder|popads|popcash)\.js(?:[?#]|$)|\/(?:ntfc|inpage)\.php(?:[?#]|$)|\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{20,}\.js(?:[?#]|$)/i;
+
+  function shouldBlockAdScriptUrl(rawSrc, hasAdAttr = false) {
+    if (!shieldEnabled || rawSrc == null) return false;
+    const str = String(rawSrc).trim();
+    if (!str) return false;
+    let parsed = null;
+    try { parsed = new URL(str, location.href); } catch (_) { return false; }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const isThirdParty = parsed.origin !== location.origin;
+    const host = parsed.hostname.toLowerCase();
+    const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+    if (AD_SCRIPT_HOST_RE.test(host)) return true;
+    if (isThirdParty && hasAdAttr) return true;
+    if (isThirdParty && AD_SCRIPT_PATH_RE.test(pathAndQuery)) return true;
+    return false;
+  }
+
+  function hasAdScriptAttrs(node) {
+    if (!node || typeof node.hasAttribute !== "function") return false;
+    return node.hasAttribute("data-zone") ||
+      node.hasAttribute("data-cl-spot") ||
+      node.hasAttribute("data-adel") ||
+      node.hasAttribute("data-ad-client");
+  }
+
+  function shouldBlockAdScriptNode(node) {
+    if (!shieldEnabled || !node || typeof node !== "object") return false;
+    if (node.__safariCastBlockedScript) return true;
+    const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+    if (tag !== "SCRIPT") return false;
+    const rawSrc = (typeof node.getAttribute === "function" ? node.getAttribute("src") : "") || node.src || "";
+    return shouldBlockAdScriptUrl(rawSrc, hasAdScriptAttrs(node));
+  }
+
+  function neutralizeBlockedScriptNode(node) {
+    if (node && node.__safariCastBlockedScript) return node;
+    const rawSrc = (typeof node.getAttribute === "function" ? node.getAttribute("src") : "") || node.src || "";
+    try { node.__safariCastBlockedScript = true; } catch (_) {}
+    try { if (typeof node.removeAttribute === "function") node.removeAttribute("src"); } catch (_) {}
+    recordShieldBlock("ad_script", String(rawSrc || ""));
+    return node;
+  }
+
+  function hasChildElements(node) {
+    if (!node || typeof node !== "object") return false;
+    if (typeof node.childElementCount === "number") return node.childElementCount > 0;
+    if (node.firstElementChild !== undefined) return node.firstElementChild !== null;
+    return Array.isArray(node.children) && node.children.length > 0;
+  }
+
+  function scrubAdScriptsInSubtree(node) {
+    if (!shieldEnabled || !node || typeof node !== "object") return false;
+    if (shouldBlockAdScriptNode(node)) {
+      neutralizeBlockedScriptNode(node);
+      return true;
+    }
+    if (hasChildElements(node) && typeof node.querySelectorAll === "function") {
+      try {
+        const scripts = node.querySelectorAll("script");
+        for (let i = 0; i < scripts.length; i++) {
+          const s = scripts[i];
+          if (shouldBlockAdScriptNode(s)) {
+            neutralizeBlockedScriptNode(s);
+            if (typeof s.remove === "function") s.remove();
+            else if (s.parentNode && typeof s.parentNode.removeChild === "function") s.parentNode.removeChild(s);
+          }
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function collectIframesBeforeInsert(node) {
+    if (!shieldEnabled || !node || typeof node !== "object") return null;
+    try {
+      const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      if (tag === "IFRAME") return [node];
+      if (hasChildElements(node) && typeof node.querySelectorAll === "function") {
+        const list = node.querySelectorAll("iframe");
+        if (list && list.length) return Array.from(list);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function patchCollectedIframes(list) {
+    if (!list || !list.length) return;
+    for (let i = 0; i < list.length; i++) {
+      try {
+        const cw = list[i].contentWindow;
+        if (cw) patchChildWindow(cw);
+      } catch (_) {}
+    }
+  }
+
+  function findClosestAnchorFromElement(el) {
+    if (!el || typeof el !== "object") return null;
+    if (typeof el.tagName === "string" && el.tagName.toUpperCase() === "A") return el;
+    if (typeof el.closest === "function") return el.closest("a[href]");
+    return null;
+  }
+
   if (origWindowOpen) {
     try {
       window.open = function (url, target, features) {
-        if (shieldEnabled) {
-          const u = typeof url === "string" ? url.trim() : "";
-          const isSameOrigin = (() => {
-            try {
-              return !u || new URL(u, location.href).origin === location.origin;
-            } catch (_) {
-              return false;
-            }
-          })();
-          // Block third-party pop-unders and blank popup traps often bound to Play clicks
-          if (!isSameOrigin || u === "" || u === "about:blank") {
-            shieldBlockCount += 1;
-            emit({ kind: "shield_block", reason: "popunder", url: u, count: shieldBlockCount });
-            return null;
-          }
+        if (shouldBlockWindowOpen(url)) {
+          recordShieldBlock("popunder", url != null ? String(url).trim() : "");
+          return null;
         }
         return origWindowOpen(url, target, features);
       };
     } catch (_) {}
   }
 
+  // Block synthetic <a target="_blank">.click(), HTMLElement.prototype.click.call(a), and dispatchEvent(click)
+  if (typeof HTMLElement !== "undefined" && HTMLElement.prototype && typeof HTMLElement.prototype.click === "function") {
+    try {
+      const origHtmlElClick = HTMLElement.prototype.click;
+      HTMLElement.prototype.click = function () {
+        const anchor = findClosestAnchorFromElement(this);
+        if (anchor && shouldBlockAnchorNavigation(anchor, true)) {
+          recordShieldBlock("anchor_popunder", anchor.href || "");
+          return;
+        }
+        return origHtmlElClick.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+  if (typeof HTMLAnchorElement !== "undefined" && HTMLAnchorElement.prototype && typeof HTMLAnchorElement.prototype.click === "function") {
+    try {
+      const origAnchorClick = HTMLAnchorElement.prototype.click;
+      if (typeof HTMLElement === "undefined" || !HTMLElement.prototype || origAnchorClick !== HTMLElement.prototype.click) {
+        HTMLAnchorElement.prototype.click = function () {
+          if (shouldBlockAnchorNavigation(this, true)) {
+            recordShieldBlock("anchor_popunder", this.href || "");
+            return;
+          }
+          return origAnchorClick.apply(this, arguments);
+        };
+      }
+    } catch (_) {}
+  }
+
+  if (typeof EventTarget !== "undefined" && EventTarget.prototype && typeof EventTarget.prototype.dispatchEvent === "function") {
+    try {
+      const origDispatchEvent = EventTarget.prototype.dispatchEvent;
+      EventTarget.prototype.dispatchEvent = function (ev) {
+        if (
+          shieldEnabled &&
+          ev &&
+          (ev.type === "click" || ev.type === "auxclick") &&
+          this &&
+          typeof this.tagName === "string" &&
+          this.tagName.toUpperCase() === "A" &&
+          shouldBlockAnchorNavigation(this, true)
+        ) {
+          recordShieldBlock("anchor_dispatch_popunder", this.href || "");
+          return false;
+        }
+        return origDispatchEvent.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+
+  // Block <form target="_blank">.submit() / requestSubmit() popunder bypasses
+  if (typeof HTMLFormElement !== "undefined" && HTMLFormElement.prototype) {
+    if (typeof HTMLFormElement.prototype.submit === "function") {
+      try {
+        const origFormSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function () {
+          if (shouldBlockFormSubmit(this)) {
+            recordShieldBlock("form_popunder", this.action || "");
+            return;
+          }
+          return origFormSubmit.apply(this, arguments);
+        };
+      } catch (_) {}
+    }
+    if (typeof HTMLFormElement.prototype.requestSubmit === "function") {
+      try {
+        const origFormRequestSubmit = HTMLFormElement.prototype.requestSubmit;
+        HTMLFormElement.prototype.requestSubmit = function () {
+          if (shouldBlockFormSubmit(this)) {
+            recordShieldBlock("form_popunder", this.action || "");
+            return;
+          }
+          return origFormRequestSubmit.apply(this, arguments);
+        };
+      } catch (_) {}
+    }
+  }
+
+  // Block about:blank / srcdoc iframe.contentWindow.open() and window.frames[i].open() escapes
+  function patchChildWindow(cw) {
+    if (!cw || cw === window) return;
+    try {
+      if (cw.__safariCastShieldPatched) return;
+      cw.__safariCastShieldPatched = true;
+      if (typeof cw.open === "function") {
+        const childOrigOpen = cw.open.bind(cw);
+        cw.open = function (url, target, features) {
+          if (shouldBlockWindowOpen(url)) {
+            recordShieldBlock("iframe_popunder", url != null ? String(url).trim() : "");
+            return null;
+          }
+          return childOrigOpen(url, target, features);
+        };
+      }
+      if (cw.HTMLElement && cw.HTMLElement.prototype && typeof cw.HTMLElement.prototype.click === "function") {
+        const childOrigHtmlClick = cw.HTMLElement.prototype.click;
+        cw.HTMLElement.prototype.click = function () {
+          const anchor = findClosestAnchorFromElement(this);
+          if (anchor && shouldBlockAnchorNavigation(anchor, true)) {
+            recordShieldBlock("iframe_anchor_popunder", anchor.href || "");
+            return;
+          }
+          return childOrigHtmlClick.apply(this, arguments);
+        };
+      }
+      if (cw.HTMLAnchorElement && cw.HTMLAnchorElement.prototype && typeof cw.HTMLAnchorElement.prototype.click === "function") {
+        const childOrigClick = cw.HTMLAnchorElement.prototype.click;
+        if (!cw.HTMLElement || !cw.HTMLElement.prototype || childOrigClick !== cw.HTMLElement.prototype.click) {
+          cw.HTMLAnchorElement.prototype.click = function () {
+            if (shouldBlockAnchorNavigation(this, true)) {
+              recordShieldBlock("iframe_anchor_popunder", this.href || "");
+              return;
+            }
+            return childOrigClick.apply(this, arguments);
+          };
+        }
+      }
+      if (cw.EventTarget && cw.EventTarget.prototype && typeof cw.EventTarget.prototype.dispatchEvent === "function") {
+        const childOrigDispatch = cw.EventTarget.prototype.dispatchEvent;
+        cw.EventTarget.prototype.dispatchEvent = function (ev) {
+          if (
+            shieldEnabled &&
+            ev &&
+            (ev.type === "click" || ev.type === "auxclick") &&
+            this &&
+            typeof this.tagName === "string" &&
+            this.tagName.toUpperCase() === "A" &&
+            shouldBlockAnchorNavigation(this, true)
+          ) {
+            recordShieldBlock("iframe_anchor_popunder", this.href || "");
+            return false;
+          }
+          return childOrigDispatch.apply(this, arguments);
+        };
+      }
+      if (cw.HTMLFormElement && cw.HTMLFormElement.prototype) {
+        if (typeof cw.HTMLFormElement.prototype.submit === "function") {
+          const childOrigSubmit = cw.HTMLFormElement.prototype.submit;
+          cw.HTMLFormElement.prototype.submit = function () {
+            if (shouldBlockFormSubmit(this)) {
+              recordShieldBlock("iframe_form_popunder", this.action || "");
+              return;
+            }
+            return childOrigSubmit.apply(this, arguments);
+          };
+        }
+        if (typeof cw.HTMLFormElement.prototype.requestSubmit === "function") {
+          const childOrigReqSubmit = cw.HTMLFormElement.prototype.requestSubmit;
+          cw.HTMLFormElement.prototype.requestSubmit = function () {
+            if (shouldBlockFormSubmit(this)) {
+              recordShieldBlock("iframe_form_popunder", this.action || "");
+              return;
+            }
+            return childOrigReqSubmit.apply(this, arguments);
+          };
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (typeof HTMLIFrameElement !== "undefined" && HTMLIFrameElement.prototype) {
+    try {
+      const cwDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow");
+      if (cwDesc && cwDesc.get && cwDesc.configurable !== false) {
+        Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+          configurable: true,
+          enumerable: cwDesc.enumerable,
+          get: function () {
+            const cw = cwDesc.get.call(this);
+            if (cw) patchChildWindow(cw);
+            return cw;
+          }
+        });
+      }
+      const cdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentDocument");
+      if (cdDesc && cdDesc.get && cdDesc.configurable !== false) {
+        Object.defineProperty(HTMLIFrameElement.prototype, "contentDocument", {
+          configurable: true,
+          enumerable: cdDesc.enumerable,
+          get: function () {
+            const doc = cdDesc.get.call(this);
+            try { if (doc && doc.defaultView) patchChildWindow(doc.defaultView); } catch (_) {}
+            return doc;
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  // Block dynamic injection of rotating popunder/ad <script> tags before the browser fetches them
+  if (typeof HTMLScriptElement !== "undefined" && HTMLScriptElement.prototype) {
+    try {
+      const scriptSrcDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src");
+      if (scriptSrcDesc && scriptSrcDesc.set && scriptSrcDesc.configurable !== false) {
+        Object.defineProperty(HTMLScriptElement.prototype, "src", {
+          configurable: true,
+          enumerable: scriptSrcDesc.enumerable,
+          get: scriptSrcDesc.get,
+          set: function (val) {
+            const strVal = val != null ? String(val) : "";
+            if (strVal && shouldBlockAdScriptUrl(strVal, hasAdScriptAttrs(this))) {
+              try { this.__safariCastBlockedScript = true; } catch (_) {}
+              recordShieldBlock("ad_script", strVal);
+              return;
+            }
+            return scriptSrcDesc.set.call(this, val);
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  if (typeof Element !== "undefined" && Element.prototype && typeof Element.prototype.setAttribute === "function") {
+    try {
+      const origSetAttribute = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function (name, value) {
+        if (
+          shieldEnabled &&
+          typeof name === "string" &&
+          name.toLowerCase() === "src" &&
+          typeof this.tagName === "string" &&
+          this.tagName.toUpperCase() === "SCRIPT" &&
+          shouldBlockAdScriptUrl(String(value || ""), hasAdScriptAttrs(this))
+        ) {
+          try { this.__safariCastBlockedScript = true; } catch (_) {}
+          recordShieldBlock("ad_script", String(value || ""));
+          return;
+        }
+        return origSetAttribute.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+
+  if (typeof Node !== "undefined" && Node.prototype) {
+    if (typeof Node.prototype.appendChild === "function") {
+      try {
+        const origAppendChild = Node.prototype.appendChild;
+        Node.prototype.appendChild = function (child) {
+          if (scrubAdScriptsInSubtree(child)) return child;
+          const iframes = collectIframesBeforeInsert(child);
+          const res = origAppendChild.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+    if (typeof Node.prototype.insertBefore === "function") {
+      try {
+        const origInsertBefore = Node.prototype.insertBefore;
+        Node.prototype.insertBefore = function (child) {
+          if (scrubAdScriptsInSubtree(child)) return child;
+          const iframes = collectIframesBeforeInsert(child);
+          const res = origInsertBefore.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+    if (typeof Node.prototype.replaceChild === "function") {
+      try {
+        const origReplaceChild = Node.prototype.replaceChild;
+        Node.prototype.replaceChild = function (newChild, oldChild) {
+          if (scrubAdScriptsInSubtree(newChild)) return oldChild;
+          const iframes = collectIframesBeforeInsert(newChild);
+          const res = origReplaceChild.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+  }
+
+  if (typeof Element !== "undefined" && Element.prototype) {
+    if (typeof Element.prototype.insertAdjacentElement === "function") {
+      try {
+        const origInsertAdj = Element.prototype.insertAdjacentElement;
+        Element.prototype.insertAdjacentElement = function (position, el) {
+          if (scrubAdScriptsInSubtree(el)) return el;
+          const iframes = collectIframesBeforeInsert(el);
+          const res = origInsertAdj.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+    for (const methodName of ["append", "prepend", "after", "before"]) {
+      if (typeof Element.prototype[methodName] !== "function") continue;
+      try {
+        const origMethod = Element.prototype[methodName];
+        Element.prototype[methodName] = function () {
+          if (!shieldEnabled) return origMethod.apply(this, arguments);
+          const filtered = [];
+          const iframes = [];
+          for (let i = 0; i < arguments.length; i++) {
+            const arg = arguments[i];
+            if (scrubAdScriptsInSubtree(arg)) continue;
+            const found = collectIframesBeforeInsert(arg);
+            if (found) iframes.push(...found);
+            filtered.push(arg);
+          }
+          if (!filtered.length) return;
+          const res = origMethod.apply(this, filtered);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+  }
+
+  // Capture-phase click/auxclick/submit guards against clickjack overlay links & external-embed tab hijacks
+  function findAnchorFromEvent(ev) {
+    if (!ev) return null;
+    if (typeof ev.composedPath === "function") {
+      try {
+        const path = ev.composedPath();
+        for (let i = 0; i < path.length; i++) {
+          const n = path[i];
+          if (n && typeof n.tagName === "string" && n.tagName.toUpperCase() === "A") {
+            const rawHref = (typeof n.getAttribute === "function" ? n.getAttribute("href") : "") || n.href || "";
+            if (rawHref) return n;
+          }
+        }
+      } catch (_) {}
+    }
+    let target = ev.target;
+    if (target && target.nodeType === 3) target = target.parentElement;
+    return findClosestAnchorFromElement(target);
+  }
+
+  function guardClickNavigation(ev) {
+    if (!shieldEnabled || !ev) return;
+    const anchor = findAnchorFromEvent(ev);
+    if (!anchor) return;
+    if (shouldBlockAnchorNavigation(anchor, ev.isTrusted === false)) {
+      ev.preventDefault();
+      if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+      else if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      recordShieldBlock("click_hijack", anchor.href || "");
+    }
+  }
+  window.addEventListener("click", guardClickNavigation, true);
+  window.addEventListener("auxclick", guardClickNavigation, true);
+
+  function guardFormSubmit(ev) {
+    if (!shieldEnabled || !ev || !ev.target) return;
+    const form = (typeof ev.target.tagName === "string" && ev.target.tagName.toUpperCase() === "FORM")
+      ? ev.target
+      : (typeof ev.target.closest === "function" ? ev.target.closest("form") : null);
+    if (!form) return;
+    if (shouldBlockFormSubmit(form)) {
+      ev.preventDefault();
+      if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+      else if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      recordShieldBlock("form_popunder", form.action || "");
+    }
+  }
+  window.addEventListener("submit", guardFormSubmit, true);
+
+  let lastPointerSweepAt = 0;
+  function sweepOverlayBeforeTap() {
+    if (!shieldEnabled || !isCrossOriginSubframe) return;
+    const now = Date.now();
+    if (now - lastPointerSweepAt < 500) return;
+    lastPointerSweepAt = now;
+    removeClickjackOverlays();
+  }
+  window.addEventListener("pointerdown", sweepOverlayBeforeTap, true);
+  window.addEventListener("touchstart", sweepOverlayBeforeTap, true);
+
+  function hasPlayerSizedIframe(iframes) {
+    for (let i = 0; i < iframes.length && i < 30; i++) {
+      try {
+        const r = iframes[i].getBoundingClientRect();
+        if (r && r.width >= 240 && r.height >= 140) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
   function removeClickjackOverlays() {
     if (!shieldEnabled || !document.body) return;
     const videos = document.querySelectorAll("video");
-    if (!videos.length) return;
-    const vw = window.innerWidth || 1;
-    const vh = window.innerHeight || 1;
+    const iframes = document.querySelectorAll("iframe");
+    if (!videos.length && !isCrossOriginSubframe && !hasPlayerSizedIframe(iframes)) return;
 
     const candidates = document.querySelectorAll("a, div, ins");
     for (let i = 0; i < candidates.length && i < 250; i++) {
       const el = candidates[i];
-      if (el.contains(videos[0]) || el.tagName === "VIDEO") continue;
-      const st = window.getComputedStyle(el);
-      if (st.position !== "fixed" && st.position !== "absolute") continue;
-      const z = parseInt(st.zIndex, 10);
-      if (!Number.isFinite(z) || z < 999) continue;
-      const rect = el.getBoundingClientRect();
-      const coversLargeArea = rect.width >= vw * 0.55 && rect.height >= vh * 0.4;
-      const looksInvisible =
-        parseFloat(st.opacity) <= 0.05 ||
-        ((st.backgroundColor === "rgba(0, 0, 0, 0)" || st.backgroundColor === "transparent") &&
-          el.innerText.trim().length === 0 &&
-          el.querySelectorAll("video, button, input, svg").length === 0);
+      if (!el || el.id === "safaricast-video-overlay-host" || el.tagName === "VIDEO") continue;
+      let containsMedia = false;
+      for (let j = 0; j < videos.length && !containsMedia; j++) {
+        if (typeof el.contains === "function" && el.contains(videos[j])) containsMedia = true;
+      }
+      for (let j = 0; j < iframes.length && !containsMedia; j++) {
+        if (typeof el.contains === "function" && el.contains(iframes[j])) containsMedia = true;
+      }
+      if (containsMedia) continue;
 
-      if (coversLargeArea && looksInvisible) {
+      const isAnchor = el.tagName === "A";
+      const { isTransparentOverlay } = looksLikeClickjackElement(el, isAnchor);
+      if (isTransparentOverlay) {
         el.style.setProperty("pointer-events", "none", "important");
         el.style.setProperty("display", "none", "important");
-        shieldBlockCount += 1;
-        emit({ kind: "shield_block", reason: "clickjack_overlay", count: shieldBlockCount });
+        recordShieldBlock("clickjack_overlay");
       }
     }
   }
@@ -2171,6 +2807,10 @@
   document.addEventListener("DOMContentLoaded", () => {
     scanDOMVideos(true);
     scanPerformanceResources();
+    if (isCrossOriginSubframe) {
+      setTimeout(() => removeClickjackOverlays(), 800);
+      setTimeout(() => removeClickjackOverlays(), 2500);
+    }
   });
   setInterval(() => scanDOMVideos(false), 6000);
 })();
