@@ -12,10 +12,12 @@ import Security
 /// - Converts .srt -> .vtt on the fly and injects permissive CORS headers
 final class LocalMediaProxy {
     enum HeaderStrategy: Int, CaseIterable {
-        case full = 0            // Referer + Origin + Cookie + UA
-        case noOrigin = 1        // Referer + Cookie + UA
-        case refererOnly = 2     // Referer + UA
-        case bareUA = 3          // UA only
+        case full = 0                // Full Referer + Origin + Cookie + UA
+        case originReferer = 1       // Origin-only Referer (strict-origin-when-cross-origin) + Origin + UA
+        case originRefererOnly = 2   // Origin-only Referer + UA (matches native <video src> cross-origin)
+        case noOrigin = 3            // Full Referer + Cookie + UA
+        case refererOnly = 4         // Full Referer + UA
+        case bareUA = 5              // UA only
     }
 
     struct SegmentEncryption {
@@ -837,17 +839,68 @@ final class LocalMediaProxy {
         }
     }
 
-    private func currentStrategy(for sid: String) -> HeaderStrategy {
-        stateLock.lock()
-        let s = sessions[sid]?.winningStrategy ?? .full
-        stateLock.unlock()
-        return s
-    }
-
     private func setWinningStrategy(_ strategy: HeaderStrategy, for sid: String) {
         stateLock.lock()
         sessions[sid]?.winningStrategy = strategy
         stateLock.unlock()
+    }
+
+    private func headerTuple(for strategy: HeaderStrategy, session: SessionConfig?, allowCookies: Bool) -> (referer: String?, origin: String?, cookie: String?) {
+        let fullRef = (session?.referer?.isEmpty == false) ? session?.referer : nil
+        let orig = (session?.origin?.isEmpty == false) ? session?.origin : nil
+        let origRef = orig.map { "\($0)/" }
+        let ck = (allowCookies && session?.cookies?.isEmpty == false) ? session?.cookies : nil
+
+        switch strategy {
+        case .full:
+            return (fullRef, orig, ck)
+        case .originReferer:
+            return (origRef, orig, nil)
+        case .originRefererOnly:
+            return (origRef, nil, nil)
+        case .noOrigin:
+            return (fullRef, nil, ck)
+        case .refererOnly:
+            return (fullRef, nil, nil)
+        case .bareUA:
+            return (nil, nil, nil)
+        }
+    }
+
+    private func strategyOrder(for sessionId: String, targetURL: URL) -> [HeaderStrategy] {
+        stateLock.lock()
+        let session = sessions[sessionId]
+        stateLock.unlock()
+
+        let baseStrategy = session?.winningStrategy ?? .full
+        let allowCookies = Self.shouldSendCookies(
+            to: targetURL,
+            cookieDomain: session?.cookieDomain,
+            allowPrivateLAN: allowLocalNetworkStreams
+        )
+
+        var candidates: [HeaderStrategy] = [baseStrategy]
+        for s in HeaderStrategy.allCases where s != baseStrategy { candidates.append(s) }
+
+        // Deduplicate strategies that produce identical effective (Referer, Origin, Cookie) headers
+        var seen = Set<String>()
+        var order: [HeaderStrategy] = []
+        for s in candidates {
+            let t = headerTuple(for: s, session: session, allowCookies: allowCookies)
+            let sig = "\(t.referer ?? "")|\(t.origin ?? "")|\(t.cookie ?? "")"
+            if seen.insert(sig).inserted {
+                order.append(s)
+            }
+        }
+        return order.isEmpty ? [.bareUA] : order
+    }
+
+    func strategyOrderForTesting(sessionId: String, url: URL) -> [HeaderStrategy] {
+        strategyOrder(for: sessionId, targetURL: url)
+    }
+
+    func makeRequestForTesting(url: URL, sessionId: String, strategy: HeaderStrategy) -> URLRequest {
+        makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil)
     }
 
     private func makeRequest(url: URL, method: String, sessionId: String, strategy: HeaderStrategy, range: String?, timeout: TimeInterval = 12) -> URLRequest {
@@ -872,27 +925,16 @@ final class LocalMediaProxy {
             allowPrivateLAN: allowLocalNetworkStreams
         )
 
-        switch strategy {
-        case .full:
-            if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
-            if let orig = session?.origin, !orig.isEmpty { request.setValue(orig, forHTTPHeaderField: "Origin") }
-            if allowCookies, let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
-        case .noOrigin:
-            if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
-            if allowCookies, let ck = session?.cookies, !ck.isEmpty { request.setValue(ck, forHTTPHeaderField: "Cookie") }
-        case .refererOnly:
-            if let ref = session?.referer, !ref.isEmpty { request.setValue(ref, forHTTPHeaderField: "Referer") }
-        case .bareUA:
-            break
-        }
+        let headers = headerTuple(for: strategy, session: session, allowCookies: allowCookies)
+        if let ref = headers.referer { request.setValue(ref, forHTTPHeaderField: "Referer") }
+        if let orig = headers.origin { request.setValue(orig, forHTTPHeaderField: "Origin") }
+        if let ck = headers.cookie { request.setValue(ck, forHTTPHeaderField: "Cookie") }
         return request
     }
 
     /// Tries header strategies in order starting from the session's winning strategy so strict CDNs don't 403.
-    private func proxyPlaylistWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection) {
-        let baseStrategy = currentStrategy(for: sessionId)
-        var order: [HeaderStrategy] = [baseStrategy]
-        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+    private func proxyPlaylistWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection, strategies: [HeaderStrategy]? = nil) {
+        let order = strategies ?? strategyOrder(for: sessionId, targetURL: url)
 
         guard attemptIdx < order.count else {
             sendSimple(conn: conn, status: "502 Bad Gateway", body: "All upstream playlist header strategies failed")
@@ -907,7 +949,7 @@ final class LocalMediaProxy {
             if let http = response as? HTTPURLResponse {
                 if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
                     self.log("m3u8 HTTP \(http.statusCode) with \(strategy) -> retrying \(order[attemptIdx + 1])")
-                    self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn)
+                    self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn, strategies: order)
                     return
                 }
                 guard http.statusCode >= 200 && http.statusCode < 300,
@@ -925,7 +967,7 @@ final class LocalMediaProxy {
                     let preview = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)
                     if attemptIdx + 1 < order.count {
                         self.log("m3u8 non-EXTM3U (\(preview)) -> retrying \(order[attemptIdx + 1])")
-                        self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn)
+                        self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn, strategies: order)
                         return
                     }
                     self.log("m3u8 invalid body (\(data.count)B): \(preview)")
@@ -1018,7 +1060,7 @@ final class LocalMediaProxy {
         var strippedAnyAESKey = false
         var emittedPassthroughKey = false
         var discoveredSegments: [(url: String, kind: String)] = []
-        var discoveredKeys: [String] = []
+        var discoveredAuxTags: [(url: String, kind: String)] = []
         var discoveredAESKeyURLs: [String] = []
         var discoveredSegmentEncryption: [String: SegmentEncryption] = [:]
 
@@ -1228,7 +1270,7 @@ final class LocalMediaProxy {
                    let proxied = self.proxiedURL(for: resolvedURL.absoluteString, sessionId: sessionId, kind: tagKind) {
                     if (tagKind == "key" || tagKind == "map"),
                        Self.isAllowedUpstreamURL(resolvedURL, allowPrivateLAN: allowLocalNetworkStreams) {
-                        discoveredKeys.append(resolvedURL.absoluteString)
+                        discoveredAuxTags.append((url: resolvedURL.absoluteString, kind: tagKind))
                     }
                     if let swiftRange = Range(uriRange, in: mutable) {
                         mutable.replaceSubrange(swiftRange, with: proxied)
@@ -1266,9 +1308,9 @@ final class LocalMediaProxy {
                     fetchEncryptionKey(url: keyURL, sessionId: sessionId) { _ in }
                 }
             }
-            for keyStr in discoveredKeys.prefix(2) {
-                if let keyURL = URL(string: keyStr) {
-                    startPrefetchIfNeeded(url: keyURL, sessionId: sessionId, kind: "key")
+            for aux in discoveredAuxTags.prefix(2) {
+                if let auxURL = URL(string: aux.url) {
+                    startPrefetchIfNeeded(url: auxURL, sessionId: sessionId, kind: aux.kind)
                 }
             }
             for item in discoveredSegments.prefix(2) {
@@ -1281,10 +1323,8 @@ final class LocalMediaProxy {
         return out.joined(separator: "\n")
     }
 
-    private func proxySubtitleWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection) {
-        let baseStrategy = currentStrategy(for: sessionId)
-        var order: [HeaderStrategy] = [baseStrategy]
-        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+    private func proxySubtitleWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection, strategies: [HeaderStrategy]? = nil) {
+        let order = strategies ?? strategyOrder(for: sessionId, targetURL: url)
 
         guard attemptIdx < order.count else {
             sendSimple(conn: conn, status: "502 Bad Gateway", body: "Subtitle fetch failed")
@@ -1297,7 +1337,7 @@ final class LocalMediaProxy {
             guard let self else { return }
             if let http = response as? HTTPURLResponse {
                 if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
-                    self.proxySubtitleWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn)
+                    self.proxySubtitleWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn, strategies: order)
                     return
                 }
                 guard http.statusCode >= 200 && http.statusCode < 300,
@@ -1479,6 +1519,8 @@ final class LocalMediaProxy {
             }
             : nil
 
+        let snapshottedOrder = strategyOrder(for: sessionId, targetURL: url)
+
         return CachedSegmentRelay(
             url: url,
             kind: kind,
@@ -1486,17 +1528,16 @@ final class LocalMediaProxy {
             router: relayRouter,
             session: relaySession,
             requestBuilder: { [weak self] attemptIdx -> (URLRequest, HeaderStrategy, Bool)? in
-                guard let self else { return nil }
-                let baseStrategy = self.currentStrategy(for: sessionId)
-                var order: [HeaderStrategy] = [baseStrategy]
-                for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
-                guard attemptIdx < order.count else { return nil }
-                let strategy = order[attemptIdx]
+                guard let self, attemptIdx < snapshottedOrder.count else { return nil }
+                let strategy = snapshottedOrder[attemptIdx]
                 let req = self.makeRequest(url: url, method: "GET", sessionId: sessionId, strategy: strategy, range: nil, timeout: 10)
-                return (req, strategy, attemptIdx + 1 < order.count)
+                return (req, strategy, attemptIdx + 1 < snapshottedOrder.count)
             },
             onSuccessStrategy: { [weak self] strategy in
                 self?.setWinningStrategy(strategy, for: sessionId)
+            },
+            onAuthFailure: { [weak self] statusCode in
+                self?.notifyAuthFailure(sessionId: sessionId, statusCode: statusCode)
             },
             segmentTransformer: transformer,
             onCacheFailed: { [weak self] failedRelay in
@@ -1561,16 +1602,15 @@ final class LocalMediaProxy {
         sessionId: String,
         pendingKey: String,
         attemptIdx: Int,
-        netRetry: Int
+        netRetry: Int,
+        strategies: [HeaderStrategy]? = nil
     ) {
         guard Self.isAllowedUpstreamURL(url, allowPrivateLAN: allowLocalNetworkStreams) else {
             completeKeyFetch(nil, url: url, sessionId: sessionId, pendingKey: pendingKey)
             return
         }
 
-        let baseStrategy = currentStrategy(for: sessionId)
-        var order: [HeaderStrategy] = [baseStrategy]
-        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+        let order = strategies ?? strategyOrder(for: sessionId, targetURL: url)
 
         guard attemptIdx < order.count else {
             log("AES-128 key fetch failed for \(url.lastPathComponent)")
@@ -1584,12 +1624,12 @@ final class LocalMediaProxy {
             guard let self else { return }
             if let http = response as? HTTPURLResponse {
                 if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
-                    self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx + 1, netRetry: 0)
+                    self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx + 1, netRetry: 0, strategies: order)
                     return
                 }
                 if (http.statusCode == 429 || (http.statusCode >= 500 && http.statusCode <= 504)) && netRetry < 2 {
                     self.queue.asyncAfter(deadline: .now() + 0.25) {
-                        self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx, netRetry: netRetry + 1)
+                        self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx, netRetry: netRetry + 1, strategies: order)
                     }
                     return
                 }
@@ -1603,7 +1643,7 @@ final class LocalMediaProxy {
             } else {
                 if netRetry < 2 {
                     self.queue.asyncAfter(deadline: .now() + 0.25) {
-                        self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx, netRetry: netRetry + 1)
+                        self.fetchEncryptionKeyWithFallback(url: url, sessionId: sessionId, pendingKey: pendingKey, attemptIdx: attemptIdx, netRetry: netRetry + 1, strategies: order)
                     }
                     return
                 }
@@ -1772,7 +1812,8 @@ final class LocalMediaProxy {
         netRetry: Int,
         sessionId: String,
         playlistIdx: Int,
-        probeKey: String
+        probeKey: String,
+        strategies: [HeaderStrategy]? = nil
     ) {
         guard candidateIdx < candidates.count else {
             completeSpsProbe(nil, sessionId: sessionId, playlistIdx: playlistIdx, probeKey: probeKey)
@@ -1792,9 +1833,7 @@ final class LocalMediaProxy {
             return
         }
 
-        let baseStrategy = currentStrategy(for: sessionId)
-        var order: [HeaderStrategy] = [baseStrategy]
-        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+        let order = strategies ?? strategyOrder(for: sessionId, targetURL: candidate.url)
 
         guard attemptIdx < order.count else {
             probeSpsCandidate(
@@ -1834,7 +1873,8 @@ final class LocalMediaProxy {
                         netRetry: 0,
                         sessionId: sessionId,
                         playlistIdx: playlistIdx,
-                        probeKey: probeKey
+                        probeKey: probeKey,
+                        strategies: order
                     )
                     return
                 }
@@ -1847,7 +1887,8 @@ final class LocalMediaProxy {
                             netRetry: netRetry + 1,
                             sessionId: sessionId,
                             playlistIdx: playlistIdx,
-                            probeKey: probeKey
+                            probeKey: probeKey,
+                            strategies: order
                         )
                     }
                     return
@@ -1890,7 +1931,8 @@ final class LocalMediaProxy {
                             netRetry: netRetry + 1,
                             sessionId: sessionId,
                             playlistIdx: playlistIdx,
-                            probeKey: probeKey
+                            probeKey: probeKey,
+                            strategies: order
                         )
                     }
                     return
@@ -1908,11 +1950,10 @@ final class LocalMediaProxy {
         kind: String,
         range: String?,
         attemptIdx: Int,
-        conn: NWConnection
+        conn: NWConnection,
+        strategies: [HeaderStrategy]? = nil
     ) {
-        let baseStrategy = currentStrategy(for: sessionId)
-        var order: [HeaderStrategy] = [baseStrategy]
-        for s in HeaderStrategy.allCases where s != baseStrategy { order.append(s) }
+        let order = strategies ?? strategyOrder(for: sessionId, targetURL: url)
 
         guard attemptIdx < order.count else {
             sendSimple(conn: conn, status: "502 Bad Gateway", body: "All upstream segment header strategies failed")
@@ -1941,8 +1982,12 @@ final class LocalMediaProxy {
                     kind: kind,
                     range: range,
                     attemptIdx: attemptIdx + 1,
-                    conn: conn
+                    conn: conn,
+                    strategies: order
                 )
+            },
+            onAuthFailure: { [weak self] statusCode in
+                self?.notifyAuthFailure(sessionId: sessionId, statusCode: statusCode)
             },
             log: { [weak self] msg in
                 self?.log(msg)
@@ -2859,6 +2904,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
     private let session: URLSession
     private let requestBuilder: (Int) -> (URLRequest, LocalMediaProxy.HeaderStrategy, Bool)?
     private let onSuccessStrategy: (LocalMediaProxy.HeaderStrategy) -> Void
+    private let onAuthFailure: ((Int) -> Void)?
     private let segmentTransformer: ((Data, @escaping (Data?) -> Void) -> Void)?
     private let onCacheFailed: (CachedSegmentRelay) -> Void
     private let onCacheCompleted: () -> Void
@@ -2911,6 +2957,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         session: URLSession,
         requestBuilder: @escaping (Int) -> (URLRequest, LocalMediaProxy.HeaderStrategy, Bool)?,
         onSuccessStrategy: @escaping (LocalMediaProxy.HeaderStrategy) -> Void,
+        onAuthFailure: ((Int) -> Void)? = nil,
         segmentTransformer: ((Data, @escaping (Data?) -> Void) -> Void)? = nil,
         onCacheFailed: @escaping (CachedSegmentRelay) -> Void,
         onCacheCompleted: @escaping () -> Void,
@@ -2923,6 +2970,7 @@ private final class CachedSegmentRelay: PooledTaskHandler {
         self.session = session
         self.requestBuilder = requestBuilder
         self.onSuccessStrategy = onSuccessStrategy
+        self.onAuthFailure = onAuthFailure
         self.segmentTransformer = segmentTransformer
         self.onCacheFailed = onCacheFailed
         self.onCacheCompleted = onCacheCompleted
@@ -3028,6 +3076,9 @@ private final class CachedSegmentRelay: PooledTaskHandler {
             onSuccessStrategy(strategy)
         } else if http.statusCode >= 400 {
             log("\(kind) upstream HTTP \(http.statusCode)")
+            if http.statusCode == 401 || http.statusCode == 403 {
+                onAuthFailure?(http.statusCode)
+            }
         }
         completionHandler(.allow)
     }
@@ -3291,6 +3342,7 @@ private final class StreamingRelayHandler: PooledTaskHandler {
     let queue: DispatchQueue
     let onSuccessStrategy: () -> Void
     let onRetryFallback: (Int) -> Void
+    let onAuthFailure: ((Int) -> Void)?
     let log: (String) -> Void
 
     private var sentHeaders = false
@@ -3305,6 +3357,7 @@ private final class StreamingRelayHandler: PooledTaskHandler {
         queue: DispatchQueue,
         onSuccessStrategy: @escaping () -> Void,
         onRetryFallback: @escaping (Int) -> Void,
+        onAuthFailure: ((Int) -> Void)? = nil,
         log: @escaping (String) -> Void
     ) {
         self.connection = connection
@@ -3313,6 +3366,7 @@ private final class StreamingRelayHandler: PooledTaskHandler {
         self.queue = queue
         self.onSuccessStrategy = onSuccessStrategy
         self.onRetryFallback = onRetryFallback
+        self.onAuthFailure = onAuthFailure
         self.log = log
     }
 
@@ -3332,6 +3386,9 @@ private final class StreamingRelayHandler: PooledTaskHandler {
             onSuccessStrategy()
         } else if http.statusCode >= 400 {
             log("\(kind) upstream HTTP \(http.statusCode)")
+            if http.statusCode == 401 || http.statusCode == 403 {
+                onAuthFailure?(http.statusCode)
+            }
         }
         pendingResponse = http
         if task.originalRequest?.httpMethod == "HEAD" {

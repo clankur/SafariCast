@@ -43,8 +43,14 @@
   const masterVideoUrls = new Set();
   const plaintextManifestUrls = new Set();
   const prefetchedAudioUrls = new Set();
+  const prefetchedVideoManifestUrls = new Set();
+  const seenNetworkPlaylistUrls = new Set();
   const capturedAudioUrls = new Set();
   const inFlightPrefetchAudioUrls = new Set();
+  // Feature-length 2.5–4h VOD .m3u8 playlists (1,500–3,500 segments) are commonly 200–500 KB uncompressed,
+  // but compress via deflate-raw to ~5–12 KB inside safaricast://?z=...
+  const MAX_PLAYLIST_TEXT_BYTES = 600000;
+  const MAX_INLINE_VOD_MANIFEST_BYTES = 550000;
   const pendingEncryptedAudioMap = new Map();
   const pendingEncryptedQueue = [];
   const recentEncryptedPayloads = [];
@@ -95,6 +101,8 @@
       masterVideoUrls.clear();
       plaintextManifestUrls.clear();
       prefetchedAudioUrls.clear();
+      prefetchedVideoManifestUrls.clear();
+      seenNetworkPlaylistUrls.clear();
       capturedAudioUrls.clear();
       inFlightPrefetchAudioUrls.clear();
       pendingEncryptedAudioMap.clear();
@@ -886,6 +894,9 @@
     const isMaster = text.includes("#EXT-X-STREAM-INF");
     const isMedia = text.includes("#EXTINF");
     let maxHeight = 0;
+    let bestChildHeight = -1;
+    let bestChildBandwidth = -1;
+    let bestChildUrl = "";
     let duration = 0;
     const childUrls = [];
     let isAudioOnly = false;
@@ -922,10 +933,10 @@
         if (m) mapUri = m[1];
       } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
-        if (resMatch) {
-          const h = parseInt(resMatch[2], 10);
-          if (h > maxHeight) maxHeight = h;
-        }
+        const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+        const h = resMatch ? parseInt(resMatch[2], 10) : 0;
+        const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+        if (h > maxHeight) maxHeight = h;
         // Next non-comment line is the child variant URL
         for (let j = i + 1; j < lines.length; j++) {
           const next = lines[j].trim();
@@ -933,7 +944,14 @@
             const abs = (() => {
               try { return new URL(next, effectiveBaseUrl).href; } catch (_) { return null; }
             })();
-            if (abs) childUrls.push(abs);
+            if (abs) {
+              childUrls.push(abs);
+              if (h > bestChildHeight || (h === bestChildHeight && bw > bestChildBandwidth)) {
+                bestChildHeight = h;
+                bestChildBandwidth = bw;
+                bestChildUrl = abs;
+              }
+            }
             break;
           }
         }
@@ -1014,13 +1032,15 @@
       isMedia,
       isAudioOnly,
       maxHeight,
+      bestChildUrl,
+      bestChildHeight: bestChildHeight > 0 ? bestChildHeight : 0,
       duration: duration > 0 ? Math.round(duration) : 0,
       childUrls
     };
   }
 
   function emitDecryptedAudio(audUrl, text, opts = {}) {
-    if (!audUrl || !text || typeof text !== "string" || text.length < 20 || text.length > 250000) return false;
+    if (!audUrl || !text || typeof text !== "string" || text.length < 20 || text.length > MAX_PLAYLIST_TEXT_BYTES) return false;
     if (text.indexOf("#EXTM3U") === -1 || text.indexOf("#EXTINF:") === -1) return false;
     const canon = canonicalMediaUrl(audUrl);
     if (canon) {
@@ -1693,7 +1713,7 @@
         return;
       }
       const text = res.text;
-      if (text && text.length <= 180000 && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+      if (text && text.length <= MAX_INLINE_VOD_MANIFEST_BYTES && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
         emitDecryptedAudio(audUrl, text, { prefetched: true, decrypted: false, plaintextDirect: true });
       } else {
         // Non-#EXTM3U payload on HTTP 200 means this audio playlist is encrypted:
@@ -2037,7 +2057,7 @@
 
   function hasEphemeralTokenURL(url) {
     if (!url || typeof url !== "string") return false;
-    return /[?&](?:token|sig|signature|expires|exp|auth|key)=|eyJ[A-Za-z0-9_-]{10,}/i.test(url);
+    return /[?&](?:token|sig|signature|expires|exp|auth|key|md5|hash|hmac|hdnts|policy|st|verify)=|[?&][a-z]=[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}/i.test(url);
   }
 
   function hasPathTokenURL(url) {
@@ -2048,6 +2068,74 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function shouldInlineVODManifest(url, text, parsed) {
+    if (!parsed || !parsed.isMedia || parsed.isMaster) return false;
+    if (!text || typeof text !== "string" || text.length > MAX_INLINE_VOD_MANIFEST_BYTES) return false;
+    // Only inline VOD media playlists (#EXT-X-ENDLIST); inlining live sliding-window playlists freezes live streams!
+    if (!/#EXT-X-ENDLIST\b/i.test(text)) return false;
+    return hasEphemeralTokenURL(url) || hasPathTokenURL(url);
+  }
+
+  // On iPhone Safari, native <video src="...m3u8"> bypasses JS fetch/XHR so manifest metadata,
+  // multi-language audio tracks, subtitles, and tokenized inline playlists are never seen unless prefetched once.
+  function prefetchNativeVideoManifest(rawUrl, hintHeight = 0) {
+    if (!origFetch || !rawUrl || typeof rawUrl !== "string") return;
+    const canon = canonicalMediaUrl(rawUrl);
+    if (!canon || plaintextManifestUrls.has(canon) || seenNetworkPlaylistUrls.has(canon) || prefetchedVideoManifestUrls.has(canon) || prefetchedVideoManifestUrls.size >= 8) return;
+    prefetchedVideoManifestUrls.add(canon);
+
+    const doFetch = (opts) => origFetch(rawUrl, opts).then((resp) => {
+      if (!resp) return { ok: false, status: 0, url: rawUrl, text: "" };
+      if (!resp.ok) return { ok: false, status: resp.status, url: resp.url || rawUrl, text: "" };
+      const cl = parseInt((resp.headers && resp.headers.get && resp.headers.get("content-length")) || "0", 10);
+      if (cl && cl > MAX_PLAYLIST_TEXT_BYTES) {
+        try { resp.body && typeof resp.body.cancel === "function" && resp.body.cancel(); } catch (_) {}
+        return { ok: false, status: 200, url: resp.url || rawUrl, text: "" };
+      }
+      if (typeof resp.text !== "function") return { ok: false, status: resp.status, url: resp.url || rawUrl, text: "" };
+      return resp.text().then((text) => ({ ok: true, status: resp.status, url: resp.url || rawUrl, text: text || "" }));
+    });
+
+    doFetch(undefined).then((res) => {
+      if (!res.ok && (res.status === 401 || res.status === 403)) {
+        return doFetch({ credentials: "include" });
+      }
+      return res;
+    }).then((res) => {
+      if (!res || !res.ok || !res.text || res.text.length > MAX_PLAYLIST_TEXT_BYTES) return;
+      const trimmed = res.text.trimStart();
+      if (!trimmed.startsWith("#EXTM3U")) return;
+      const finalUrl = res.url || rawUrl;
+      const parsed = parseM3U8(res.text, finalUrl);
+      if (!parsed) return;
+      plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
+      plaintextManifestUrls.add(canon);
+      if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
+        emitDecryptedAudio(finalUrl, res.text, { prefetched: true, decrypted: false, plaintextDirect: true });
+        return;
+      }
+      const shouldInline = shouldInlineVODManifest(finalUrl, res.text, parsed);
+      reportCandidate(finalUrl, {
+        contentType: "application/x-mpegurl",
+        source: "fetch",
+        inlineManifest: shouldInline ? res.text : "",
+        height: parsed.maxHeight || hintHeight || 0,
+        ...parsed
+      });
+      // For native iPhone <video src="...master.m3u8?token=...">, also prefetch the highest-quality child variant
+      // so tokenized/IP-locked VOD media playlists can be inlined from Safari's browser session.
+      if (parsed.isMaster) {
+        const bestChild = parsed.bestChildUrl || (parsed.childUrls && parsed.childUrls[0]) || "";
+        if (bestChild && (
+          hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl) ||
+          hasEphemeralTokenURL(bestChild) || hasPathTokenURL(bestChild)
+        )) {
+          prefetchNativeVideoManifest(bestChild, parsed.bestChildHeight || parsed.maxHeight || 0);
+        }
+      }
+    }).catch(() => {});
   }
 
   function reportCandidate(rawUrl, meta = {}) {
@@ -2088,6 +2176,13 @@
     if (!looksMedia) return;
 
     seenUrls.add(url);
+    const isNativeVideoHLS =
+      (meta.source === "video_src" || meta.source === "dom_video" || meta.source === "perf") &&
+      !meta.inlineManifest &&
+      (/\.m3u8(\?|$)/i.test(url) || ct.includes("mpegurl"));
+    if (isNativeVideoHLS) {
+      prefetchNativeVideoManifest(url);
+    }
     emit({
       kind: "video",
       url,
@@ -2113,7 +2208,7 @@
   }
 
   function handleDecryptedManifest(text, explicitBaseUrl = "") {
-    if (!text || text.length < 20 || text.length > 250000) return;
+    if (!text || text.length < 20 || text.length > MAX_PLAYLIST_TEXT_BYTES) return;
     if (text.indexOf("#EXTM3U") === -1) return;
     if (text.indexOf("#EXT-X-STREAM-INF") === -1 && text.indexOf("#EXTINF:") === -1) return;
 
@@ -2412,10 +2507,14 @@
   if (origFetch) {
     ourFetchWrapper = function (input, init) {
       const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+      const reqMethod = String((init && init.method) || (input && typeof input === "object" && input.method) || "GET").toUpperCase();
+      const isProbeMethod = reqMethod === "HEAD" || reqMethod === "OPTIONS";
       const absReq = toAbsURL(reqUrl);
       const isOwnPrefetchReq = absReq ? matchesUrlSet(inFlightPrefetchAudioUrls, absReq) : false;
-      if (absReq && !isOwnPrefetchReq && (/\.m3u8(\?|$)/i.test(absReq) || matchesUrlSet(masterAudioUrls, absReq) || matchesUrlSet(masterVideoUrls, absReq))) {
+      if (absReq && !isOwnPrefetchReq && !isProbeMethod && (/\.m3u8(\?|$)/i.test(absReq) || matchesUrlSet(masterAudioUrls, absReq) || matchesUrlSet(masterVideoUrls, absReq))) {
         lastMediaRequestUrl = absReq;
+        const canonReq = canonicalMediaUrl(absReq);
+        if (canonReq) seenNetworkPlaylistUrls.add(canonReq);
       }
       const p = origFetch(input, init).then((resp) => {
         try {
@@ -2465,9 +2564,11 @@
             } catch (_) {}
           }
 
-          if (isLikelyPlaylistURL) {
+          if (isLikelyPlaylistURL && !isProbeMethod) {
+            const canonFinal = canonicalMediaUrl(finalUrl);
+            if (canonFinal && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonFinal);
             const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
-            if (!cl || cl <= 300000) {
+            if (!cl || cl <= MAX_PLAYLIST_TEXT_BYTES) {
               const cloned = resp.clone();
               const readPlaylistBody = typeof cloned.arrayBuffer === "function"
                 ? cloned.arrayBuffer().then((buf) => {
@@ -2479,15 +2580,15 @@
                     text: text || ""
                   }));
               readPlaylistBody.then(({ bytes, text }) => {
-                if (bytes && bytes.length > 300000) return;
-                if (text && text.length > 300000) return;
+                if (bytes && bytes.length > MAX_PLAYLIST_TEXT_BYTES) return;
+                if (text && text.length > MAX_PLAYLIST_TEXT_BYTES) return;
                 const parsed = text ? parseM3U8(text, finalUrl) : null;
                 if (parsed) {
                   plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
                   if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                     emitDecryptedAudio(finalUrl, text, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
                   } else if (!isOwnPrefetch) {
-                    const shouldInline = parsed.isMedia && !parsed.isMaster && (hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl)) && text.length <= 160000;
+                    const shouldInline = shouldInlineVODManifest(finalUrl, text, parsed);
                     reportCandidate(finalUrl, {
                       contentType: "application/x-mpegurl",
                       source: "fetch",
@@ -2519,17 +2620,20 @@
             // Disguised/extensionless HLS video segments (2-10 MB each) often lack Content-Length over CORS
             // and calling resp.clone().text() on every segment causes WebKit Jetsam tab reloads.
             const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
-            if (!cl || cl <= 250000) {
+            if (!cl || cl <= MAX_PLAYLIST_TEXT_BYTES) {
               resp.clone().text().then((text) => {
-                if (!text || text.length > 250000) return;
+                if (!text || text.length > MAX_PLAYLIST_TEXT_BYTES) return;
                 const trimmed = text.trimStart();
                 if (trimmed.startsWith("#EXTM3U")) {
+                  const canonSniff = canonicalMediaUrl(finalUrl);
+                  if (canonSniff && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonSniff);
                   const parsed = parseM3U8(text, finalUrl);
                   if (parsed) {
+                    plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
                     if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                       emitDecryptedAudio(finalUrl, text, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
                     } else if (!isOwnPrefetch) {
-                      const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
+                      const shouldInline = shouldInlineVODManifest(finalUrl, text, parsed);
                       reportCandidate(finalUrl, {
                         contentType: "application/x-mpegurl",
                         source: "fetch_sniff",
@@ -2538,9 +2642,9 @@
                       });
                     }
                   }
-                } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+                } else if (text.length <= 250000 && (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]"))) {
                   reportSubtitle(finalUrl, "", "", "fetch", text);
-                } else {
+                } else if (text.length <= 250000) {
                   extractSubtitlesFromJSON(text, finalUrl);
                 }
               }).catch(() => {});
@@ -2556,9 +2660,13 @@
 
   ourXHROpen = function (method, url) {
     this.__scUrl = typeof url === "string" ? url : "";
+    this.__scMethod = String(method || "GET").toUpperCase();
+    const isProbeMethod = this.__scMethod === "HEAD" || this.__scMethod === "OPTIONS";
     const abs = toAbsURL(this.__scUrl);
-    if (abs && !matchesUrlSet(inFlightPrefetchAudioUrls, abs) && (/\.m3u8(\?|$)/i.test(abs) || matchesUrlSet(masterAudioUrls, abs) || matchesUrlSet(masterVideoUrls, abs))) {
+    if (abs && !isProbeMethod && !matchesUrlSet(inFlightPrefetchAudioUrls, abs) && (/\.m3u8(\?|$)/i.test(abs) || matchesUrlSet(masterAudioUrls, abs) || matchesUrlSet(masterVideoUrls, abs))) {
       lastMediaRequestUrl = abs;
+      const canonAbs = canonicalMediaUrl(abs);
+      if (canonAbs) seenNetworkPlaylistUrls.add(canonAbs);
     }
     return origXHROpen.apply(this, arguments);
   };
@@ -2576,19 +2684,22 @@
         let respBytes = null;
         // Mobile Safari / hls.js frequently loads plaintext .m3u8 via responseType="arraybuffer";
         // decode via origTextDecode before assuming the manifest is encrypted!
-        if (!respText && this.responseType === "arraybuffer" && this.response instanceof ArrayBuffer && this.response.byteLength > 0 && this.response.byteLength <= 300000) {
+        if (!respText && this.responseType === "arraybuffer" && this.response instanceof ArrayBuffer && this.response.byteLength > 0 && this.response.byteLength <= MAX_PLAYLIST_TEXT_BYTES) {
           respBytes = new Uint8Array(this.response).slice();
           respText = decodeUtf8Bytes(respBytes);
         }
+        const isProbeMethod = this.__scMethod === "HEAD" || this.__scMethod === "OPTIONS";
         const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
-        if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist) {
+        if (!isProbeMethod && (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist)) {
+          const canonXhr = canonicalMediaUrl(finalUrl);
+          if (canonXhr && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonXhr);
           const parsed = respText ? parseM3U8(respText, finalUrl) : null;
           if (parsed) {
             plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
             if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
               emitDecryptedAudio(finalUrl, respText, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
             } else if (!isOwnPrefetch) {
-              const shouldInline = parsed.isMedia && !parsed.isMaster && (hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl)) && respText.length <= 160000;
+              const shouldInline = shouldInlineVODManifest(finalUrl, respText, parsed);
               reportCandidate(finalUrl, {
                 contentType: "application/x-mpegurl",
                 source: "xhr",
@@ -2610,15 +2721,18 @@
           }
         } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
           reportCandidate(finalUrl, { contentType: ct, source: "xhr" });
-        } else if (respText.length > 0 && respText.length < 300000) {
+        } else if (respText.length > 0 && respText.length <= MAX_PLAYLIST_TEXT_BYTES) {
           const trimmed = respText.trimStart();
           if (trimmed.startsWith("#EXTM3U")) {
+            const canonXhrSniff = canonicalMediaUrl(finalUrl);
+            if (canonXhrSniff && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonXhrSniff);
             const parsed = parseM3U8(respText, finalUrl);
             if (parsed) {
+              plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
               if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                 emitDecryptedAudio(finalUrl, respText, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
               } else if (!isOwnPrefetch) {
-                const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && respText.length <= 160000;
+                const shouldInline = shouldInlineVODManifest(finalUrl, respText, parsed);
                 reportCandidate(finalUrl, {
                   contentType: "application/x-mpegurl",
                   source: "xhr_sniff",
@@ -2627,9 +2741,9 @@
                 });
               }
             }
-          } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+          } else if (respText.length < 300000 && (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]"))) {
             reportSubtitle(finalUrl, "", "", "xhr", respText);
-          } else if (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+          } else if (respText.length < 300000 && (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("["))) {
             extractSubtitlesFromJSON(respText, finalUrl);
           }
         }

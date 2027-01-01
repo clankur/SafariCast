@@ -335,7 +335,7 @@ struct CastPayload: Codable, Hashable {
 
     static func decodeDeflateBase64URL(_ encoded: String) -> CastPayload? {
         guard let compressed = decodeRawBase64URL(encoded), !compressed.isEmpty else { return nil }
-        let maxOutputSize = 1024 * 1024 // 1 MB max safety cap
+        let maxOutputSize = 4 * 1024 * 1024 // 4 MB max safety cap (supports 3-4h multi-dub VOD inline manifests)
         var dst = Data(count: maxOutputSize)
         let decodedSize = compressed.withUnsafeBytes { srcPtr -> Int in
             guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
@@ -351,7 +351,7 @@ struct CastPayload: Codable, Hashable {
                 )
             }
         }
-        guard decodedSize > 0 else { return nil }
+        guard decodedSize > 0, decodedSize < maxOutputSize else { return nil }
         dst.count = decodedSize
         return try? JSONDecoder().decode(CastPayload.self, from: dst)
     }

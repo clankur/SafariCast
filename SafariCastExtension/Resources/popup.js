@@ -75,12 +75,20 @@ async function encodePayloadParam(obj) {
       })();
 
       const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("compress timeout")), 800)
+        setTimeout(() => reject(new Error("compress timeout")), 1500)
       );
       return await Promise.race([compressPromise, timeoutPromise]);
     } catch (_) {}
   }
-  return `p=${base64URLEncodeUTF8(jsonStr)}`;
+  let fallbackJson = jsonStr;
+  if (fallbackJson.length > 60000 && obj && typeof obj === "object") {
+    const stripped = { ...obj, inlineManifest: null, inlineAudioManifest: null };
+    if (Array.isArray(stripped.audioTracks)) {
+      stripped.audioTracks = stripped.audioTracks.map((t) => (t && typeof t === "object" ? { ...t, inlineManifest: null } : t));
+    }
+    fallbackJson = JSON.stringify(stripped);
+  }
+  return `p=${base64URLEncodeUTF8(fallbackJson)}`;
 }
 
 function showToast(msg, durationMs = 2600) {

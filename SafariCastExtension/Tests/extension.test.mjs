@@ -2664,3 +2664,347 @@ test("bridge.js: mounts Cast button inside active modal <dialog> with Top Layer 
   for (const fn of intervals) fn();
   assert.equal(hostEl.parentNode, docElement, "Detached host inside unmounted React <dialog> must be rescued back to documentElement");
 });
+
+test("detector_main.js: native iPhone <video src='...m3u8'> prefetches and inlines tokenized media manifests and extracts duration", async () => {
+  const playlistBody = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:6",
+    "#EXTINF:6.0,",
+    "seg_001.ts?s=abc",
+    "#EXTINF:6.0,",
+    "seg_002.ts?s=abc",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  const fetchedUrls = [];
+  const { sandbox, emitted } = loadDetectorHarness({
+    href: "https://embed.example/movie/123",
+    fetchImpl: async (url) => {
+      fetchedUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/vnd.apple.mpegurl" : null) },
+        text: async () => playlistBody,
+      };
+    },
+  });
+
+  const tokenizedUrl = "https://cdn.example/vd/ck1SRnVJWTR0RkVUTUFUal96YjdUQTpGQU1BTnVo/index-1080p.m3u8?s=s1.1798854132.4.ZoN8yvvEWb_KLP3KOWQwwT";
+  const video = new sandbox.HTMLVideoElement();
+  video.src = tokenizedUrl;
+  // Second assignment of the same URL must be deduplicated (no duplicate prefetch)
+  video.src = tokenizedUrl;
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(fetchedUrls.length, 1, "Native <video src='.m3u8'> must prefetch manifest exactly once");
+  const prefetchedEvt = emitted.find((e) => e.kind === "video" && e.source === "fetch" && e.inlineManifest);
+  assert.ok(prefetchedEvt, "Tokenized native iPhone HLS playlist must emit inlineManifest");
+  assert.equal(prefetchedEvt.inlineManifest, playlistBody);
+  assert.equal(prefetchedEvt.duration, 12);
+  assert.equal(prefetchedEvt.isMedia, true);
+
+  // Live HLS media playlist (no #EXT-X-ENDLIST) must retry 403 with credentials and MUST NOT emit inlineManifest
+  const liveBody = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-MEDIA-SEQUENCE:401",
+    "#EXTINF:4.0,",
+    "live_401.ts?s=xyz",
+    "#EXTINF:4.0,",
+    "live_402.ts?s=xyz",
+  ].join("\n");
+  const liveAttempts = [];
+  const { sandbox: liveSandbox, emitted: liveEmitted } = loadDetectorHarness({
+    href: "https://live.example/channel/1",
+    fetchImpl: async (url, opts) => {
+      liveAttempts.push({ url, credentials: opts && opts.credentials });
+      if (!opts || opts.credentials !== "include") {
+        return { ok: false, status: 403, url, headers: { get: () => null }, text: async () => "Forbidden" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: { get: () => "application/vnd.apple.mpegurl" },
+        text: async () => liveBody,
+      };
+    },
+  });
+  const liveVideo = new liveSandbox.HTMLVideoElement();
+  liveVideo.src = "https://cdn.live.example/ch1/index.m3u8?token=abcdefgh1234567890";
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(liveAttempts.length, 2, "403 must retry once with credentials:'include'");
+  assert.equal(liveAttempts[1].credentials, "include");
+  const liveEvt = liveEmitted.find((e) => e.kind === "video" && e.source === "fetch");
+  assert.ok(liveEvt, "Live playlist metadata must still be emitted");
+  assert.equal(liveEvt.inlineManifest, "", "Live HLS playlist without #EXT-X-ENDLIST must NEVER be inlined statically");
+  assert.equal(liveEvt.duration, 8);
+});
+
+test("detector_main.js: feature-length 240KB fMP4 VOD manifest is prefetched/inlined and fetch+perf does not double-fetch", async () => {
+  // Build a realistic ~240 KB 2.5-hour fMP4 VOD playlist (1,500 6s segments + #EXT-X-MAP)
+  const longToken = "ck1SRnVJWTR0RkVUTUFUal96YjdUQTpGQU1BTnVoTlpVM2ZJTWFqeXhZMVRHNFRUbjdZcFJSOG8wY0FNLXM5emMw";
+  const lines = [
+    "#EXTM3U",
+    "#EXT-X-TARGETDURATION:6",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+    "#EXT-X-VERSION:6",
+    "#EXT-X-MEDIA-SEQUENCE:1",
+    `#EXT-X-MAP:URI="https://segments.example/vd/${longToken}/init-1080p.mp4"`,
+  ];
+  for (let i = 1; i <= 1500; i++) {
+    lines.push("#EXTINF:6.000,");
+    lines.push(`https://segments.example/vd/${longToken}/seg-${i}-s1080p-v1-a1.m4s`);
+  }
+  lines.push("#EXT-X-ENDLIST");
+  const largeVodManifest = lines.join("\n");
+  assert.ok(largeVodManifest.length > 220000 && largeVodManifest.length < 300000, `Fixture should be ~240KB, got ${largeVodManifest.length}`);
+
+  // 1. Native <video src> with 240KB VOD fMP4 playlist -> must prefetch and emit full inlineManifest
+  const nativeFetched = [];
+  const { sandbox: s1, emitted: e1 } = loadDetectorHarness({
+    href: "https://player.example/movie/999",
+    fetchImpl: async (url) => {
+      nativeFetched.push(url);
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/vnd.apple.mpegurl" : String(largeVodManifest.length)) },
+        text: async () => largeVodManifest,
+      };
+    },
+  });
+  const tokenizedUrl = "https://manifest.example/vd/tokenpath1234567890abcdef123456/index-1080p.m3u8?s=s1.1798855109.4.hFbUl2V9ymdKQ05RFSnRZz";
+  const v = new s1.HTMLVideoElement();
+  v.src = tokenizedUrl;
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(nativeFetched.length, 1);
+  const inlineEvt = e1.find((x) => x.kind === "video" && x.inlineManifest && x.inlineManifest.length === largeVodManifest.length);
+  assert.ok(inlineEvt, "240KB feature-length VOD .m3u8 must be inlined (not dropped by old 160KB cap)");
+  assert.equal(inlineEvt.duration, 9000);
+
+  // 2. When page JS starts fetching a manifest via window.fetch(), an in-flight 'perf' entry must NOT double-fetch,
+  // while a HEAD probe must NOT block prefetchNativeVideoManifest!
+  let rawGetCalls = 0;
+  let resolveInFlightFetch = null;
+  const { sandbox: s2, emitted: e2 } = loadDetectorHarness({
+    href: "https://player.example/movie/999",
+    fetchImpl: async (url, init) => {
+      const m = String((init && init.method) || "GET").toUpperCase();
+      if (m === "HEAD") {
+        return { ok: true, status: 200, url, headers: { get: () => "application/vnd.apple.mpegurl" }, text: async () => "" };
+      }
+      rawGetCalls += 1;
+      if (rawGetCalls === 1) {
+        await new Promise((r) => { resolveInFlightFetch = r; });
+      }
+      const bodyBuf = new TextEncoder().encode(largeVodManifest).buffer;
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/vnd.apple.mpegurl" : null) },
+        clone() {
+          return {
+            arrayBuffer: async () => bodyBuf.slice(0),
+            text: async () => largeVodManifest,
+          };
+        },
+        text: async () => largeVodManifest,
+      };
+    },
+  });
+  const fetchPromise = s2.window.fetch(tokenizedUrl);
+  // While fetch is still in-flight (plaintextManifestUrls not yet populated), video.src must be skipped via seenNetworkPlaylistUrls
+  const v2 = new s2.HTMLVideoElement();
+  v2.src = tokenizedUrl;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(rawGetCalls, 1, "In-flight window.fetch() must prevent duplicate prefetch via seenNetworkPlaylistUrls");
+  resolveInFlightFetch();
+  await fetchPromise;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(e2.some((x) => x.kind === "video" && x.source === "fetch" && x.inlineManifest === largeVodManifest));
+
+  // A HEAD probe on a distinct URL must NOT block subsequent native <video src> prefetch
+  const headUrl = "https://manifest.example/vd/tokenpath1234567890abcdef123456/other-1080p.m3u8?s=s1.1798855109.4.OtherToken12345678";
+  await s2.window.fetch(headUrl, { method: "HEAD" });
+  const vHead = new s2.HTMLVideoElement();
+  vHead.src = headUrl;
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(rawGetCalls, 2, "HEAD probe must NOT block native <video src> GET prefetch");
+});
+
+test("detector_main.js + background.js: native master.m3u8 prefetches best child, preserves isMedia/source across dom_video, and absolutizes subdirectory child URIs", async () => {
+  const masterUrl = "https://cdn.example/vod/master.m3u8?token=abc1234567890def";
+  const child480Url = "https://cdn.example/vod/480p/index.m3u8?token=abc1234567890def";
+  const child1080Url = "https://cdn.example/vod/1080p/index.m3u8?token=abc1234567890def";
+  const masterBody = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480",
+    "480p/index.m3u8?token=abc1234567890def",
+    "#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080",
+    "1080p/index.m3u8?token=abc1234567890def",
+  ].join("\n");
+  const child1080Body = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:6",
+    "#EXT-X-TARGETDURATION:6",
+    '#EXT-X-MAP:URI="init.mp4"',
+    "#EXTINF:6.0,",
+    "seg-1.m4s",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+  const child480Body = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:6",
+    "#EXT-X-TARGETDURATION:6",
+    '#EXT-X-MAP:URI="init480.mp4"',
+    "#EXTINF:6.0,",
+    "seg480-1.m4s",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  const fetched = [];
+  const { sandbox, emitted } = loadDetectorHarness({
+    href: "https://player.example/watch/1",
+    fetchImpl: async (url) => {
+      fetched.push(url);
+      const body = url === masterUrl ? masterBody : child1080Body;
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: { get: () => "application/vnd.apple.mpegurl" },
+        text: async () => body,
+      };
+    },
+  });
+  const v = new sandbox.HTMLVideoElement();
+  v.src = masterUrl;
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.deepEqual(fetched, [masterUrl, child1080Url], "Native master.m3u8 must prefetch highest-resolution child variant (1080p)");
+  const childEvt = emitted.find((e) => e.kind === "video" && e.url === child1080Url && e.inlineManifest);
+  assert.ok(childEvt, "1080p child variant must emit inlineManifest");
+  assert.equal(childEvt.height, 1080);
+
+  // Feed master + 1080p child + subsequent passive dom_video + lower-res 480p child into real background.js
+  const { send } = loadBackgroundHarness();
+  const sender = { tab: { id: 88 }, frameId: 0 };
+  const masterEvt = emitted.find((e) => e.kind === "video" && e.url === masterUrl && e.isMaster);
+  await send({ type: "VIDEO_CANDIDATE", candidate: { ...masterEvt, frameUrl: "https://player.example/watch/1", referer: "https://player.example/watch/1" } }, sender);
+  await send({ type: "VIDEO_CANDIDATE", candidate: { ...childEvt, frameUrl: "https://player.example/watch/1", referer: "https://player.example/watch/1" } }, sender);
+  // Simulate loadedmetadata / 6s scanDOMVideos emitting passive dom_video with isMedia: false & inlineManifest: ""
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: child1080Url, source: "dom_video", isMedia: false, isMaster: false, inlineManifest: "", frameUrl: "https://player.example/watch/1", referer: "https://player.example/watch/1" },
+  }, sender);
+  // Also simulate a 480p child arriving later — must NOT overwrite 1080p inlineManifest on master!
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: child480Url, source: "fetch", isMedia: true, isMaster: false, height: 480, inlineManifest: child480Body, frameUrl: "https://player.example/watch/1", referer: "https://player.example/watch/1" },
+  }, sender);
+
+  const res = await send({ type: "GET_TAB_STREAMS", tabId: 88 }, sender);
+  const topMaster = res.streams.find((s) => s.url === masterUrl);
+  assert.ok(topMaster, "Expected master stream in ranked list");
+  assert.ok(topMaster.inlineManifest.includes('URI="https://cdn.example/vod/1080p/init.mp4"'), "Propagated inlineManifest must absolutize #EXT-X-MAP relative URI against child URL");
+  assert.ok(topMaster.inlineManifest.includes("https://cdn.example/vod/1080p/seg-1.m4s"), "Propagated inlineManifest must absolutize segment URI against child URL");
+  assert.ok(!topMaster.inlineManifest.includes("seg480-1.m4s"), "Lower-res 480p child must NOT overwrite 1080p inlineManifest on master");
+});
+
+test("popup.js: large 240KB inlineManifest compresses to tiny z= deep link and strips cleanly if CompressionStream is unavailable", async () => {
+  const src = fs.readFileSync(path.join(RESOURCES_DIR, "popup.js"), "utf8");
+  const longToken = "ck1SRnVJWTR0RkVUTUFUal96YjdUQTpGQU1BTnVoTlpVM2ZJTWFqeXhZMVRHNFRUbjdZcFJSOG8wY0FNLXM5emMw";
+  const lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:6", "#EXT-X-PLAYLIST-TYPE:VOD"];
+  for (let i = 1; i <= 1500; i++) {
+    lines.push("#EXTINF:6.000,");
+    lines.push(`https://segments.example/vd/${longToken}/seg-${i}-s1080p-v1-a1.m4s`);
+  }
+  lines.push("#EXT-X-ENDLIST");
+  const bigManifest = lines.join("\n");
+  assert.ok(bigManifest.length > 220000, `Expected >220KB manifest, got ${bigManifest.length}`);
+
+  async function runEncode(withCompression) {
+    const sentTabMessages = [];
+    const elements = new Map();
+    const getOrCreate = (id) => {
+      if (!elements.has(id)) elements.set(id, new FakeElement("div", id));
+      return elements.get(id);
+    };
+    const sandbox = {
+      browser: {
+        tabs: {
+          query: async () => [{ id: 5, url: "https://site.example/watch" }],
+          sendMessage: async (_tid, msg) => { sentTabMessages.push(msg); return { opened: true }; },
+        },
+        runtime: {
+          sendMessage: async (msg) => {
+            if (msg.type === "DISCOVER_DEVICES") {
+              return { devices: [{ id: "tv-1", name: "TV", model: "Chromecast" }], lastDevice: { id: "tv-1", name: "TV" } };
+            }
+            if (msg.type === "GET_TAB_STREAMS") {
+              return {
+                shieldEnabled: true, shieldBlocked: 0, hiddenAdCount: 0,
+                subtitles: [], embeddedSegments: [], chapterTrackUrl: "",
+                streams: [{
+                  url: "https://manifest.example/index.m3u8?s=s1.1798855109.4.hFbUl2V9ymdKQ05RFSnRZz",
+                  title: "Feature Film",
+                  format: "HLS",
+                  resolution: "1080p",
+                  duration: 9000,
+                  host: "manifest.example",
+                  contentType: "application/x-mpegurl",
+                  inlineManifest: bigManifest,
+                }],
+              };
+            }
+            return { ok: true };
+          },
+        },
+      },
+      document: {
+        getElementById: (id) => getOrCreate(id),
+        createElement: (tag) => new FakeElement(tag),
+      },
+      window: { close: () => {} },
+      navigator: { clipboard: { writeText: async () => {} } },
+      URL,
+      TextEncoder,
+      btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+      setTimeout,
+      clearTimeout,
+      console,
+      ...(withCompression ? { CompressionStream } : {}),
+    };
+    vm.runInNewContext(src, sandbox, { filename: "popup.js" });
+    await new Promise((r) => setTimeout(r, 40));
+    elements.get("heroCastBtn").click();
+    await new Promise((r) => setTimeout(r, 30));
+    const openMsg = sentTabMessages.find((m) => m.type === "OPEN_SAFARICAST");
+    assert.ok(openMsg, "Expected OPEN_SAFARICAST message");
+    return openMsg.url;
+  }
+
+  // With CompressionStream: z= deep link must stay tiny (< 12 KB) and preserve full 240 KB inlineManifest
+  const compressedUrl = await runEncode(true);
+  assert.ok(compressedUrl.includes("?z="), "Expected deflate-raw z= deep link");
+  assert.ok(compressedUrl.length < 12000, `Compressed deep link must be compact, got ${compressedUrl.length} chars`);
+  const zParam = new URL(compressedUrl).searchParams.get("z");
+  assert.ok(zParam, "Expected z query param");
+  const zBuf = Buffer.from(zParam.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  const decodedCompressed = JSON.parse(zlib.inflateRawSync(zBuf).toString("utf8"));
+  assert.equal(decodedCompressed.inlineManifest.length, bigManifest.length);
+
+  // Without CompressionStream: uncompressed p= fallback must strip >60KB inlineManifest to avoid broken oversized URL
+  const fallbackUrl = await runEncode(false);
+  assert.ok(fallbackUrl.includes("?p="), "Expected uncompressed p= fallback when CompressionStream is absent");
+  assert.ok(fallbackUrl.length < 4000, `Fallback URL must stay small, got ${fallbackUrl.length} chars`);
+  const decodedFallback = decodeDeepLinkPayload(fallbackUrl);
+  assert.equal(decodedFallback.inlineManifest, null);
+});

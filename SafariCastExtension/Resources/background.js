@@ -452,25 +452,26 @@ function scoreAndRankTab(bucket) {
   }
 
   // Build map of child variant URLs belonging to HLS master playlists
-  const childToMaster = new Map();
-  for (const c of rawList) {
-    if (c.isMaster && Array.isArray(c.childUrls)) {
-      for (const childUrl of c.childUrls) {
-        childToMaster.set(childUrl, c);
-      }
-    }
-  }
-
-  // Propagate duration, resolution, and token-captured inline media manifests from child playlists up to their master
-  for (const c of rawList) {
-    const master = childToMaster.get(c.url);
-    if (master) {
-      if (c.duration > master.duration) master.duration = c.duration;
-      if (c.height > master.height) master.height = c.height;
-      if (c.inlineManifest && c.isMedia && (!master.inlineManifest || master.isMaster)) {
-        master.inlineManifest = c.inlineManifest;
-        master.isMedia = true;
-      }
+  function absolutizeManifestUris(manifest, baseUrl) {
+    if (!manifest || !baseUrl) return manifest;
+    try {
+      const resolveUri = (raw) => {
+        if (!raw || /^https?:\/\//i.test(raw)) return raw;
+        try { return new URL(raw, baseUrl).href; } catch (_) { return raw; }
+      };
+      return manifest.split(/\r?\n/).map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith("#")) {
+          if (trimmed.includes('URI="')) {
+            return line.replace(/URI="([^"]+)"/g, (_m, u) => `URI="${resolveUri(u)}"`);
+          }
+          return line;
+        }
+        return resolveUri(trimmed);
+      }).join("\n");
+    } catch (_) {
+      return manifest;
     }
   }
 
@@ -496,6 +497,37 @@ function scoreAndRankTab(bucket) {
     if (merged.duration > longestDuration) longestDuration = merged.duration;
     return merged;
   });
+
+  // Propagate duration, resolution, and highest-quality token-captured inline media manifest
+  // from child playlists up to their master (without mutating live bucket.videos entries)
+  const childToMaster = new Map();
+  const masterBestInlineHeight = new Map();
+  for (const c of enriched) {
+    if (c.isMaster && Array.isArray(c.childUrls)) {
+      for (const childUrl of c.childUrls) {
+        childToMaster.set(childUrl, c);
+      }
+    }
+  }
+  for (const c of enriched) {
+    const master = childToMaster.get(c.url);
+    if (master) {
+      if (c.duration > master.duration) {
+        master.duration = c.duration;
+        if (master.duration > longestDuration) longestDuration = master.duration;
+      }
+      if (c.height > master.height) master.height = c.height;
+      if (c.inlineManifest && c.isMedia) {
+        const prevBestH = masterBestInlineHeight.has(master) ? masterBestInlineHeight.get(master) : -1;
+        const candH = c.height || 0;
+        if (!master.inlineManifest || candH >= prevBestH) {
+          masterBestInlineHeight.set(master, candH);
+          master.inlineManifest = absolutizeManifestUris(c.inlineManifest, c.url);
+          master.isMedia = true;
+        }
+      }
+    }
+  }
 
   // Drop hard decorative loops (tiny muted loop) and audio-only noise unless nothing else exists
   let hiddenAdCount = 0;
@@ -1164,9 +1196,12 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     const freshLoadAt = !prevFresh
       ? nowTs
       : (isPassivePoll ? prevFresh : Math.max(prevFresh, nowTs));
+    const sourceRank = (s) => (s === "decrypted_m3u8" || s === "fetch_decoded" ? 3 : (s === "fetch" || s === "xhr" || s === "fetch_sniff" || s === "xhr_sniff" ? 2 : 1));
+    const bestSource = (prev.source && sourceRank(prev.source) > sourceRank(c.source)) ? prev.source : c.source;
     bucket.videos.set(c.url, {
       ...prev,
       ...c,
+      source: bestSource,
       frameId,
       observedAt: Math.max(prev.observedAt || 0, nowTs),
       freshLoadAt,
@@ -1175,6 +1210,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       width: Math.max(prev.width || 0, c.width || 0),
       visibleArea: Math.max(prev.visibleArea || 0, c.visibleArea || 0),
       isMaster: !!(prev.isMaster || c.isMaster),
+      isMedia: !!(prev.isMedia || c.isMedia),
       isEncryptedManifest: !!(c.isEncryptedManifest && !c.inlineManifest && !prev.inlineManifest),
       inlineManifest: c.inlineManifest || prev.inlineManifest || "",
       childUrls: (c.childUrls && c.childUrls.length) ? c.childUrls : (prev.childUrls || []),

@@ -58,6 +58,7 @@ final class CastController: ObservableObject {
     private let proxy = LocalMediaProxy()
     private let keepAlive = BackgroundKeepAlive()
     private var activeCastProxySessionId: String?
+    private var lastCastProxyAuthFailure: (sessionId: String, statusCode: Int)?
     private var volumeHUDDismissWorkItem: DispatchWorkItem?
 
     private let lastDeviceKey = "SafariCast.lastDeviceId"
@@ -197,7 +198,12 @@ final class CastController: ObservableObject {
 
         proxy.onUpstreamAuthFailure = { [weak self] sid, statusCode in
             Task { @MainActor in
-                self?.sharePlay.handleProxyAuthFailure(sessionId: sid, statusCode: statusCode)
+                guard let self else { return }
+                self.sharePlay.handleProxyAuthFailure(sessionId: sid, statusCode: statusCode)
+                if self.activeCastProxySessionId == sid, self.lastCastProxyAuthFailure?.sessionId != sid {
+                    self.lastCastProxyAuthFailure = (sid, statusCode)
+                    self.appendLog("[Cast] Upstream HTTP \(statusCode) — stream is IP-locked or expired (check Safari iCloud Private Relay / Show IP Address)")
+                }
             }
         }
 
@@ -520,6 +526,11 @@ final class CastController: ObservableObject {
                         self.keepAlive.stop()
                         self.refreshVolumeSyncSessionState(restoreDeviceVolumeOnEnd: true)
                         self.dismissVolumeHUD()
+                    } else if status.idleReason == "ERROR",
+                              let auth = self.lastCastProxyAuthFailure,
+                              auth.sessionId == self.activeCastProxySessionId {
+                        self.hasUnconfirmedLoad = false
+                        self.errorMessage = "Stream blocked with HTTP \(auth.statusCode) (IP-locked or expired). If iCloud Private Relay is on in Safari, tap AA → Show IP Address, reload, and re-cast."
                     }
                 }
             }
@@ -538,7 +549,11 @@ final class CastController: ObservableObject {
                     self.castCurrentPayload(payload)
                 } else {
                     self.hasUnconfirmedLoad = false
-                    self.errorMessage = "TV failed to play stream (\(reason)). Try retrying or picking another stream in Safari."
+                    if let auth = self.lastCastProxyAuthFailure, auth.sessionId == self.activeCastProxySessionId {
+                        self.errorMessage = "Stream blocked with HTTP \(auth.statusCode) (IP-locked or expired). If iCloud Private Relay is on in Safari, tap AA → Show IP Address, reload, and re-cast."
+                    } else {
+                        self.errorMessage = "TV failed to play stream (\(reason)). Try retrying or picking another stream in Safari."
+                    }
                 }
             }
         }
@@ -1012,6 +1027,7 @@ final class CastController: ObservableObject {
                 audioTracks: proxyAudioTracks
             )
             activeCastProxySessionId = sid
+            lastCastProxyAuthFailure = nil
             let hasInlineAudio = (payload.inlineAudioManifest?.isEmpty == false) ||
                 proxyAudioTracks.contains(where: { $0.inlineManifest?.isEmpty == false })
 
@@ -1044,6 +1060,8 @@ final class CastController: ObservableObject {
                 }
             }
         } else {
+            activeCastProxySessionId = nil
+            lastCastProxyAuthFailure = nil
             finalURL = payload.url
             if !isAudioOnlyReceiver, let subs = payload.subtitles, !subs.isEmpty {
                 let rankedSubs = SubtitleTrack.rankedForEnglishDefault(subs)
@@ -1056,6 +1074,7 @@ final class CastController: ObservableObject {
                         inlineBaseURL: payload.url
                     )
                     activeCastProxySessionId = sid
+                    lastCastProxyAuthFailure = nil
                     for (i, sub) in rankedSubs.enumerated() {
                         let subURL = proxy.proxiedURL(for: sub.url, sessionId: sid, kind: "vtt") ?? sub.url
                         resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: subURL, label: sub.label, language: sub.language ?? "und"))
@@ -1299,6 +1318,7 @@ final class CastController: ObservableObject {
         reconnectTask?.cancel()
         reconnectTask = nil
         activeCastProxySessionId = nil
+        lastCastProxyAuthFailure = nil
         skipEngine.resetSession()
         autoRecoveryCount = 2 // Prevent idle-error auto-recovery from restarting after an explicit stop
         keepAlive.stop()
