@@ -338,6 +338,35 @@
       return;
     }
 
+    if (detail.kind === "quality_variants" && Array.isArray(detail.variants)) {
+      browser.runtime.sendMessage({
+        type: "QUALITY_VARIANTS",
+        group: {
+          anchorUrl: detail.anchorUrl || "",
+          variants: detail.variants,
+          frameUrl: location.href
+        }
+      }).catch(() => {});
+      return;
+    }
+
+    if (detail.kind === "quality_manifest" && detail.url && detail.inlineManifest) {
+      browser.runtime.sendMessage({
+        type: "QUALITY_MANIFEST",
+        manifest: {
+          url: detail.url,
+          finalUrl: detail.finalUrl || detail.url,
+          label: detail.label || "",
+          width: detail.width || 0,
+          height: detail.height || 0,
+          duration: detail.duration || 0,
+          inlineManifest: detail.inlineManifest,
+          frameUrl: location.href
+        }
+      }).catch(() => {});
+      return;
+    }
+
     if (detail.kind === "frame_playback") {
       browser.runtime.sendMessage({
         type: "FRAME_PLAYBACK",
@@ -443,6 +472,9 @@
       if (Array.isArray(stripped.audioTracks)) {
         stripped.audioTracks = stripped.audioTracks.map((t) => (t && typeof t === "object" ? { ...t, inlineManifest: null } : t));
       }
+      if (Array.isArray(stripped.qualityTracks)) {
+        stripped.qualityTracks = stripped.qualityTracks.map((q) => (q && typeof q === "object" ? { ...q, inlineManifest: null } : q));
+      }
       fallbackJson = JSON.stringify(stripped);
     }
     return `p=${bytesToBase64URL(new TextEncoder().encode(fallbackJson))}`;
@@ -497,7 +529,10 @@
     const audioSig = Array.isArray(s.audioTracks)
       ? s.audioTracks.map((t) => `${t ? t.url : ""}:${t ? t.label : ""}:${(t && t.inlineManifest) ? t.inlineManifest.length : 0}`).join(",")
       : "";
-    return `${s.url}|${snap.title}|${snap.artwork}|${devId}|${subSig}|${snap.embeddedSegments.length}|${snap.chapterTrackUrl}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioSig}`;
+    const qualSig = Array.isArray(s.qualityTracks)
+      ? s.qualityTracks.map((q) => `${q ? q.url : ""}:${q ? q.label : ""}:${(q && q.inlineManifest) ? q.inlineManifest.length : 0}`).join(",")
+      : "";
+    return `${s.url}|${snap.title}|${snap.artwork}|${s.resolution || ""}|${devId}|${subSig}|${snap.embeddedSegments.length}|${snap.chapterTrackUrl}|${(s.inlineManifest || "").length}|${(s.inlineAudioManifest || "").length}|${audioSig}|${qualSig}`;
   }
 
   async function buildModalDeepLink(snap, device) {
@@ -512,6 +547,7 @@
       cookies: s.cookies,
       subtitles: snap.subtitles,
       audioTracks: Array.isArray(s.audioTracks) && s.audioTracks.length ? s.audioTracks.slice(0, 6) : null,
+      qualityTracks: Array.isArray(s.qualityTracks) && s.qualityTracks.length > 1 ? s.qualityTracks.slice(0, 6) : null,
       duration: s.duration || null,
       resolution: s.resolution || null,
       deviceId: device ? device.id : null,

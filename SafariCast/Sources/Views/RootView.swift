@@ -10,6 +10,7 @@ struct RootView: View {
     @State private var scrubPosition: Double = 0
     @State private var showSubtitleSheet: Bool = false
     @State private var showAudioSheet: Bool = false
+    @State private var showQualitySheet: Bool = false
     @State private var showSkipSheet: Bool = false
     @State private var showSetupSheet: Bool = false
     @State private var showSettingsSheet: Bool = false
@@ -35,7 +36,7 @@ struct RootView: View {
     }
 
     private var hasModalSheetOpen: Bool {
-        showCastLinkSheet || showSettingsSheet || showSubtitleSheet || showAudioSheet || showSkipSheet || showSetupSheet || sharePlay.shareSheetActivity != nil
+        showCastLinkSheet || showSettingsSheet || showSubtitleSheet || showAudioSheet || showQualitySheet || showSkipSheet || showSetupSheet || sharePlay.shareSheetActivity != nil
     }
 
     private func presentPendingConfirmationIfReady() {
@@ -63,6 +64,7 @@ struct RootView: View {
             showSettingsSheet = false
             showSubtitleSheet = false
             showAudioSheet = false
+            showQualitySheet = false
             showSkipSheet = false
             showSetupSheet = false
             sharePlay.shareSheetActivity = nil
@@ -237,6 +239,9 @@ struct RootView: View {
                 }
                 .sheet(isPresented: $showAudioSheet, onDismiss: presentPendingConfirmationIfReady) {
                     AudioTrackPickerSheet(controller: controller)
+                }
+                .sheet(isPresented: $showQualitySheet, onDismiss: presentPendingConfirmationIfReady) {
+                    QualityPickerSheet(controller: controller)
                 }
                 .sheet(item: $sharePlay.shareSheetActivity, onDismiss: presentPendingConfirmationIfReady) { activity in
                     GroupActivitySharingSheet(activity: activity)
@@ -698,6 +703,29 @@ struct RootView: View {
                     .fixedSize()
 
                 if !sharePlay.isLocalModeActive {
+                    let qualityTracks = payload.qualityTracks ?? []
+                    if qualityTracks.count > 1 {
+                        Button {
+                            showQualitySheet = true
+                        } label: {
+                            let curBase = payload.url.components(separatedBy: "#").first ?? payload.url
+                            let activeLabel = qualityTracks.first(where: { ($0.url.components(separatedBy: "#").first ?? $0.url) == curBase })?.label
+                                ?? payload.resolution
+                                ?? "Quality"
+                            HStack(spacing: 6) {
+                                Image(systemName: "slider.horizontal.3")
+                                Text(activeLabel)
+                                    .lineLimit(1)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                    }
+
                     let audioTracks = controller.mediaStatus.audioTracks
                     if audioTracks.count > 1 {
                         Button {
@@ -1539,6 +1567,67 @@ struct SubtitlePickerSheet: View {
                 }
             }
             .navigationTitle("Subtitles")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct QualityPickerSheet: View {
+    @ObservedObject var controller: CastController
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let tracks = controller.currentPayload?.qualityTracks ?? []
+                let activeBase = (controller.currentPayload?.url ?? "").components(separatedBy: "#").first ?? ""
+                if tracks.isEmpty {
+                    Text("This stream exposes a single quality.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                        let trackBase = track.url.components(separatedBy: "#").first ?? track.url
+                        let isActive = trackBase == activeBase
+                        Button {
+                            controller.selectQualityTrack(track)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(track.label)
+                                            .fontWeight(isActive ? .semibold : .regular)
+                                        if idx == 0 {
+                                            Text("Highest")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                                        }
+                                    }
+                                    if let detail = track.detailText {
+                                        Text(detail)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if isActive {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Video Quality")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }

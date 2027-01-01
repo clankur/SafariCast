@@ -86,6 +86,9 @@ async function encodePayloadParam(obj) {
     if (Array.isArray(stripped.audioTracks)) {
       stripped.audioTracks = stripped.audioTracks.map((t) => (t && typeof t === "object" ? { ...t, inlineManifest: null } : t));
     }
+    if (Array.isArray(stripped.qualityTracks)) {
+      stripped.qualityTracks = stripped.qualityTracks.map((q) => (q && typeof q === "object" ? { ...q, inlineManifest: null } : q));
+    }
     fallbackJson = JSON.stringify(stripped);
   }
   return `p=${base64URLEncodeUTF8(fallbackJson)}`;
@@ -117,7 +120,10 @@ function deepLinkCacheKey(stream, device) {
   const audioSig = Array.isArray(stream.audioTracks)
     ? stream.audioTracks.map((t) => `${t ? t.url : ""}:${t ? t.label : ""}:${(t && t.inlineManifest) ? t.inlineManifest.length : 0}`).join(",")
     : "";
-  return `${stream.url}|${stream.title}|${devId}|${subSig}|${currentEmbeddedSegments.length}|${currentChapterTrackUrl}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}|${audioSig}`;
+  const qualSig = Array.isArray(stream.qualityTracks)
+    ? stream.qualityTracks.map((q) => `${q ? q.url : ""}:${q ? q.label : ""}:${(q && q.inlineManifest) ? q.inlineManifest.length : 0}`).join(",")
+    : "";
+  return `${stream.url}|${stream.title}|${stream.resolution || ""}|${devId}|${subSig}|${currentEmbeddedSegments.length}|${currentChapterTrackUrl}|${(stream.inlineManifest || "").length}|${(stream.inlineAudioManifest || "").length}|${audioSig}|${qualSig}`;
 }
 
 async function buildDeepLink(stream, device) {
@@ -140,6 +146,7 @@ async function buildDeepLink(stream, device) {
     cookies: stream.cookies,
     subtitles: currentSubtitles.slice(0, 12),
     audioTracks: Array.isArray(stream.audioTracks) && stream.audioTracks.length ? stream.audioTracks.slice(0, 6) : null,
+    qualityTracks: Array.isArray(stream.qualityTracks) && stream.qualityTracks.length > 1 ? stream.qualityTracks.slice(0, 6) : null,
     duration: stream.duration || null,
     resolution: stream.resolution || null,
     deviceId: device ? device.id : null,

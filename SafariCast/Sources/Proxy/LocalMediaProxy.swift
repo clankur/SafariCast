@@ -432,7 +432,7 @@ final class LocalMediaProxy {
         let encoded = Self.base64URLEncode(Data(upstreamURL.utf8))
         let path: String
         switch kind {
-        case "m3u8": path = "/playlist.m3u8"
+        case "m3u8", "m3u8_raw": path = "/playlist.m3u8"
         case "seg_ts", "seg_ts_br": path = "/segment.ts"
         case "seg_fmp4": path = "/segment.m4s"
         case "key": path = "/key.bin"
@@ -483,6 +483,58 @@ final class LocalMediaProxy {
             }
             self.readHTTPRequest(conn: conn, buffer: acc)
         }
+    }
+
+    private func buildSynthesizedAudioMediaLines(for session: SessionConfig, sid: String, proxyBase: String) -> [String] {
+        var mediaLines: [String] = []
+        if !session.audioTracks.isEmpty {
+            var usedNames = Set<String>()
+            for (idx, trk) in session.audioTracks.enumerated() {
+                let norm = Self.normalizeAudioTrackMeta(label: trk.label, language: trk.language, index: idx)
+                var finalName = norm.name
+                if usedNames.contains(finalName.lowercased()) {
+                    finalName = "\(norm.name) (\(idx + 1))"
+                }
+                usedNames.insert(finalName.lowercased())
+                let safeName = finalName.replacingOccurrences(of: "\"", with: "")
+                let safeLang = norm.language.replacingOccurrences(of: "\"", with: "")
+                let uri: String
+                if let im = trk.inlineManifest, !im.isEmpty {
+                    uri = "\(proxyBase)/inline_audio.m3u8?s=\(sid)&i=\(idx)"
+                } else if let p = proxiedURL(for: trk.url, sessionId: sid, kind: "m3u8_raw") {
+                    uri = p
+                } else {
+                    continue
+                }
+                let defFlag = mediaLines.isEmpty ? "YES" : "NO"
+                // Set AUTOSELECT only on the default track so Chromecast/Google TV (en-US locale)
+                // doesn't override a Japanese DEFAULT=YES track with English Dub automatically!
+                mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"\(safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=\(defFlag),URI=\"\(uri)\"")
+            }
+        }
+        let hasSeparateAudio = (session.inlineAudioManifest?.isEmpty == false) || (session.audioPlaylistURL?.isEmpty == false) || !session.audioTracks.isEmpty
+        if mediaLines.isEmpty && hasSeparateAudio {
+            let audioURI: String
+            if session.inlineAudioManifest?.isEmpty == false {
+                audioURI = "\(proxyBase)/inline_audio.m3u8?s=\(sid)"
+            } else if let extAudio = session.audioPlaylistURL,
+                      let proxiedAudio = proxiedURL(for: extAudio, sessionId: sid, kind: "m3u8_raw") {
+                audioURI = proxiedAudio
+            } else {
+                audioURI = ""
+            }
+            if !audioURI.isEmpty {
+                mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"Audio\",LANGUAGE=\"und\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioURI)\"")
+            }
+        }
+        return mediaLines
+    }
+
+    private func isAudioTrackURL(_ url: URL, in session: SessionConfig) -> Bool {
+        let canon = Self.canonicalMediaURL(url.absoluteString)
+        if let aud = session.audioPlaylistURL, Self.canonicalMediaURL(aud) == canon { return true }
+        if let audBase = session.inlineAudioBaseURL?.absoluteString, Self.canonicalMediaURL(audBase) == canon { return true }
+        return session.audioTracks.contains { Self.canonicalMediaURL($0.url) == canon }
     }
 
     private func dispatchHTTPRequest(headerData: Data, conn: NWConnection) {
@@ -669,46 +721,7 @@ final class LocalMediaProxy {
                 let hasSeparateAudio = (session.inlineAudioManifest?.isEmpty == false) || (session.audioPlaylistURL?.isEmpty == false) || !session.audioTracks.isEmpty
                 let hasLocalSubs = session.useLoopback && !session.subtitles.isEmpty
                 if (hasSeparateAudio || hasLocalSubs), !manifest.contains("#EXT-X-STREAM-INF"), let proxyBase = sessionBaseURLString(for: sid) {
-                    var mediaLines: [String] = []
-                    if !session.audioTracks.isEmpty {
-                        var usedNames = Set<String>()
-                        for (idx, trk) in session.audioTracks.enumerated() {
-                            let norm = Self.normalizeAudioTrackMeta(label: trk.label, language: trk.language, index: idx)
-                            var finalName = norm.name
-                            if usedNames.contains(finalName.lowercased()) {
-                                finalName = "\(norm.name) (\(idx + 1))"
-                            }
-                            usedNames.insert(finalName.lowercased())
-                            let safeName = finalName.replacingOccurrences(of: "\"", with: "")
-                            let safeLang = norm.language.replacingOccurrences(of: "\"", with: "")
-                            let uri: String
-                            if let im = trk.inlineManifest, !im.isEmpty {
-                                uri = "\(proxyBase)/inline_audio.m3u8?s=\(sid)&i=\(idx)"
-                            } else if let p = proxiedURL(for: trk.url, sessionId: sid, kind: "m3u8") {
-                                uri = p
-                            } else {
-                                continue
-                            }
-                            let defFlag = mediaLines.isEmpty ? "YES" : "NO"
-                            // Set AUTOSELECT only on the default track so Chromecast/Google TV (en-US locale)
-                            // doesn't override a Japanese DEFAULT=YES track with English Dub automatically!
-                            mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"\(safeName)\",LANGUAGE=\"\(safeLang)\",DEFAULT=\(defFlag),AUTOSELECT=\(defFlag),URI=\"\(uri)\"")
-                        }
-                    }
-                    if mediaLines.isEmpty && hasSeparateAudio {
-                        let audioURI: String
-                        if session.inlineAudioManifest?.isEmpty == false {
-                            audioURI = "\(proxyBase)/inline_audio.m3u8?s=\(sid)"
-                        } else if let extAudio = session.audioPlaylistURL,
-                                  let proxiedAudio = proxiedURL(for: extAudio, sessionId: sid, kind: "m3u8") {
-                            audioURI = proxiedAudio
-                        } else {
-                            audioURI = ""
-                        }
-                        if !audioURI.isEmpty {
-                            mediaLines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sc-audio\",NAME=\"Audio\",LANGUAGE=\"und\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioURI)\"")
-                        }
-                    }
+                    let mediaLines = buildSynthesizedAudioMediaLines(for: session, sid: sid, proxyBase: proxyBase)
                     let subLines = hasLocalSubs ? Self.subtitleMediaLines(for: session, sid: sid, proxyBase: proxyBase) : []
                     let videoURI = "\(proxyBase)/inline_video.m3u8?s=\(sid)"
                     if !mediaLines.isEmpty || !subLines.isEmpty {
@@ -784,7 +797,7 @@ final class LocalMediaProxy {
         let pathLower = comps.path.lowercased()
         let urlLower = uString.lowercased()
         let isExplicitBinary = (kind == "seg_ts" || kind == "seg_ts_br" || kind == "seg_fmp4" || kind == "key" || kind == "map")
-        let isPlaylist = !isExplicitBinary && ((kind == "m3u8") || pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8"))
+        let isPlaylist = !isExplicitBinary && ((kind == "m3u8") || (kind == "m3u8_raw") || pathLower.hasSuffix(".m3u8") || urlLower.contains(".m3u8"))
         let isSubtitle = !isExplicitBinary && !isPlaylist && ((kind == "vtt") || pathLower.hasSuffix(".vtt") || urlLower.contains(".srt") || urlLower.contains(".vtt") || urlLower.contains(".ass") || urlLower.contains(".ssa"))
 
         let rangeHeader = reqHeaders["range"]
@@ -802,7 +815,7 @@ final class LocalMediaProxy {
                 ].joined(separator: "\r\n")
                 sendAndClose(conn: conn, data: Data(resp.utf8))
             } else {
-                proxyPlaylistWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn)
+                proxyPlaylistWithFallback(url: upstreamURL, sessionId: sid, attemptIdx: 0, conn: conn, allowSynthesizedMaster: kind != "m3u8_raw")
             }
         } else if isSubtitle {
             if method == "HEAD" {
@@ -933,7 +946,7 @@ final class LocalMediaProxy {
     }
 
     /// Tries header strategies in order starting from the session's winning strategy so strict CDNs don't 403.
-    private func proxyPlaylistWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection, strategies: [HeaderStrategy]? = nil) {
+    private func proxyPlaylistWithFallback(url: URL, sessionId: String, attemptIdx: Int, conn: NWConnection, strategies: [HeaderStrategy]? = nil, allowSynthesizedMaster: Bool = true) {
         let order = strategies ?? strategyOrder(for: sessionId, targetURL: url)
 
         guard attemptIdx < order.count else {
@@ -949,7 +962,7 @@ final class LocalMediaProxy {
             if let http = response as? HTTPURLResponse {
                 if (http.statusCode == 403 || http.statusCode == 401 || http.statusCode == 400) && attemptIdx + 1 < order.count {
                     self.log("m3u8 HTTP \(http.statusCode) with \(strategy) -> retrying \(order[attemptIdx + 1])")
-                    self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn, strategies: order)
+                    self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn, strategies: order, allowSynthesizedMaster: allowSynthesizedMaster)
                     return
                 }
                 guard http.statusCode >= 200 && http.statusCode < 300,
@@ -967,7 +980,7 @@ final class LocalMediaProxy {
                     let preview = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)
                     if attemptIdx + 1 < order.count {
                         self.log("m3u8 non-EXTM3U (\(preview)) -> retrying \(order[attemptIdx + 1])")
-                        self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn, strategies: order)
+                        self.proxyPlaylistWithFallback(url: url, sessionId: sessionId, attemptIdx: attemptIdx + 1, conn: conn, strategies: order, allowSynthesizedMaster: allowSynthesizedMaster)
                         return
                     }
                     self.log("m3u8 invalid body (\(data.count)B): \(preview)")
@@ -980,6 +993,48 @@ final class LocalMediaProxy {
                 let isMaster = text.contains("#EXT-X-STREAM-INF")
                 let segCount = text.components(separatedBy: "#EXTINF:").count - 1
                 let hasKey = text.contains("#EXT-X-KEY:")
+
+                // If a non-inline child video playlist is requested on a session with separate audio tracks
+                // (e.g. after switching quality on a non-tokenized HLS master), wrap it in a synthesized master
+                // so all separate #EXT-X-MEDIA:TYPE=AUDIO tracks stay intact!
+                if !isMaster && allowSynthesizedMaster {
+                    self.stateLock.lock()
+                    let sess = self.sessions[sessionId]
+                    self.stateLock.unlock()
+                    if let sess,
+                       !self.isAudioTrackURL(baseURL, in: sess),
+                       let proxyBase = self.sessionBaseURLString(for: sessionId) {
+                        let mediaLines = self.buildSynthesizedAudioMediaLines(for: sess, sid: sessionId, proxyBase: proxyBase)
+                        if !mediaLines.isEmpty,
+                           let rawVideoURI = self.proxiedURL(for: baseURL.absoluteString, sessionId: sessionId, kind: "m3u8_raw") {
+                            var synthLines = ["#EXTM3U", "#EXT-X-VERSION:6"]
+                            if text.contains("#EXT-X-INDEPENDENT-SEGMENTS") {
+                                synthLines.append("#EXT-X-INDEPENDENT-SEGMENTS")
+                            }
+                            synthLines.append(contentsOf: mediaLines)
+                            synthLines.append("#EXT-X-STREAM-INF:BANDWIDTH=4500000,AUDIO=\"sc-audio\"")
+                            synthLines.append(rawVideoURI)
+                            let synthBody = Data(synthLines.joined(separator: "\n").utf8)
+                            self.log("Served synthesized master for media m3u8 (\(mediaLines.count) audio track(s))")
+                            let headers = [
+                                "HTTP/1.1 200 OK",
+                                "Content-Type: application/vnd.apple.mpegurl; charset=utf-8",
+                                "Content-Length: \(synthBody.count)",
+                                "Access-Control-Allow-Origin: *",
+                                "Access-Control-Allow-Headers: *",
+                                "Access-Control-Expose-Headers: *",
+                                "Cache-Control: no-cache",
+                                "Connection: close",
+                                "", ""
+                            ].joined(separator: "\r\n")
+                            var payload = Data(headers.utf8)
+                            payload.append(synthBody)
+                            self.sendAndClose(conn: conn, data: payload)
+                            return
+                        }
+                    }
+                }
+
                 let rewritten = self.rewriteM3U8(text, baseURL: baseURL, sessionId: sessionId)
                 self.log("Served \(isMaster ? "master" : "media") m3u8 (\(http.statusCode), \(strategy), \(rewritten.count)B, segs=\(segCount), key=\(hasKey))")
 
@@ -1178,7 +1233,7 @@ final class LocalMediaProxy {
                            }) {
                             replacementURI = "\(proxyBase)/inline_audio.m3u8?s=\(sessionId)&i=\(matchIdx)"
                         } else {
-                            replacementURI = self.proxiedURL(for: resolved, sessionId: sessionId, kind: "m3u8")
+                            replacementURI = self.proxiedURL(for: resolved, sessionId: sessionId, kind: "m3u8_raw")
                         }
                         if let replacementURI {
                             mutable = Self.upsertHLSAttribute("URI", value: replacementURI, quoted: true, in: mutable)
@@ -1195,7 +1250,7 @@ final class LocalMediaProxy {
                     if let rawURI = Self.extractHLSAttribute("URI", from: mutable),
                        let resolved = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL.absoluteString {
                         let lower = resolved.lowercased()
-                        let subKind = (lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains(".ssa")) ? "vtt" : "m3u8"
+                        let subKind = (lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains(".ssa")) ? "vtt" : "m3u8_raw"
                         if let proxied = self.proxiedURL(for: resolved, sessionId: sessionId, kind: subKind) {
                             mutable = Self.upsertHLSAttribute("URI", value: proxied, quoted: true, in: mutable)
                         }
@@ -1210,7 +1265,7 @@ final class LocalMediaProxy {
                 let lineKind: String
                 let tsSegmentKind = usesByteRange ? "seg_ts_br" : "seg_ts"
                 if expectVariantPlaylist {
-                    lineKind = "m3u8"
+                    lineKind = "m3u8_raw"
                     expectVariantPlaylist = false
                 } else if expectMediaSegment {
                     let pathOnly = lineLower.components(separatedBy: "?").first ?? lineLower
@@ -1221,7 +1276,7 @@ final class LocalMediaProxy {
                     }
                     expectMediaSegment = false
                 } else if lineLower.contains(".m3u8") {
-                    lineKind = "m3u8"
+                    lineKind = "m3u8_raw"
                 } else {
                     lineKind = usesFMP4 ? "seg_fmp4" : tsSegmentKind
                 }
@@ -1252,7 +1307,7 @@ final class LocalMediaProxy {
             } else if trimmed.hasPrefix("#EXT-X-MAP:") {
                 tagKind = "map"
             } else if trimmed.hasPrefix("#EXT-X-MEDIA:") || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") {
-                tagKind = "m3u8"
+                tagKind = "m3u8_raw"
             } else {
                 tagKind = "media"
             }

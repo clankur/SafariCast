@@ -1293,6 +1293,39 @@ final class CastController: ObservableObject {
         client.setActiveTracks(ids, style: style)
     }
 
+    func selectQualityTrack(_ track: VideoQualityTrack) {
+        guard let payload = currentPayload else { return }
+        let curBase = payload.url.components(separatedBy: "#").first ?? payload.url
+        let newBase = track.url.components(separatedBy: "#").first ?? track.url
+        guard curBase != newBase else { return }
+
+        let updated = payload.withSelectedQuality(track)
+        if let blockedHost = privateLANHostIfBlocked(in: updated) {
+            blockedLocalNetworkHost = blockedHost
+            errorMessage = "Blocked local network stream (\(blockedHost)). Enable Allow Local Network Streams in Settings if intended."
+            return
+        }
+
+        let resumeAt = max(0, max(mediaStatus.currentTime, lastKnownPlaybackTime))
+        currentPayload = updated
+        useLocalProxy = updated.shouldUseProxyByDefault
+        hasRetriedWithProxy = false
+        errorMessage = nil
+        appendLog("[Cast] Switching quality -> \(track.label) at \(Int(resumeAt))s (inline=\(updated.inlineManifest?.count ?? 0)B)")
+
+        if isConnected && client.hasActiveConnection {
+            castCurrentPayload(updated, startTime: resumeAt, isAutoResume: false)
+        } else if let device = selectedDevice {
+            pendingStartTime = resumeAt
+            pendingAutoResumed = false
+            pendingAutoCastAfterConnect = true
+            statusBanner = "Switching to \(track.label)..."
+            statusBannerIsSuccess = false
+            showRestartInBanner = false
+            client.connect(to: device)
+        }
+    }
+
     func setSubtitleStyle(_ preset: SubtitleStylePreset, fontScale: Double? = nil) {
         subtitleStylePreset = preset
         UserDefaults.standard.set(preset.rawValue, forKey: subtitleStyleKey)
@@ -1500,9 +1533,10 @@ final class CastController: ObservableObject {
     }
 
     private func saveToHistory(_ payload: CastPayload) {
-        let key = Self.historyDedupKey(for: payload)
+        let lightPayload = payload.strippedInlineManifestsForPersistence()
+        let key = Self.historyDedupKey(for: lightPayload)
         history.removeAll { Self.historyDedupKey(for: $0.payload) == key }
-        history.insert(CastHistoryItem(payload: payload, timestamp: Date()), at: 0)
+        history.insert(CastHistoryItem(payload: lightPayload, timestamp: Date()), at: 0)
         if history.count > 12 { history = Array(history.prefix(12)) }
         persistHistory()
     }

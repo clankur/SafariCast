@@ -146,6 +146,7 @@ function loadDetectorHarness({ href = "https://player.example/e/episode-2", fetc
   });
   function FakeHTMLVideoElement() {}
   FakeHTMLVideoElement.prototype = Object.create(FakeHTMLMediaElement.prototype);
+  FakeHTMLVideoElement.prototype.querySelectorAll = function () { return []; };
   function FakeHTMLSourceElement() {}
   Object.defineProperty(FakeHTMLSourceElement.prototype, "src", {
     configurable: true,
@@ -162,13 +163,20 @@ function loadDetectorHarness({ href = "https://player.example/e/episode-2", fetc
   FakeElement.prototype.setAttribute = function () {};
 
   const locationObj = new URL(href);
+  const windowListeners = new Map();
   const windowObj = {
     location: locationObj,
     top: null,
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
     dispatchEvent(ev) {
       if (ev && ev.type === "safaricast:candidate:v1") {
         emitted.push(ev.detail);
+      }
+      if (ev && ev.type && windowListeners.has(ev.type)) {
+        for (const fn of windowListeners.get(ev.type)) fn(ev);
       }
     },
     CustomEvent: class CustomEvent {
@@ -2888,7 +2896,9 @@ test("detector_main.js + background.js: native master.m3u8 prefetches best child
   v.src = masterUrl;
   await new Promise((r) => setTimeout(r, 30));
 
-  assert.deepEqual(fetched, [masterUrl, child1080Url], "Native master.m3u8 must prefetch highest-resolution child variant (1080p)");
+  assert.equal(fetched[0], masterUrl);
+  assert.equal(fetched[1], child1080Url, "Native master.m3u8 must prefetch highest-resolution child variant (1080p) first");
+  assert.equal(new Set(fetched).size, fetched.length, "Must never double-fetch any variant URL");
   const childEvt = emitted.find((e) => e.kind === "video" && e.url === child1080Url && e.inlineManifest);
   assert.ok(childEvt, "1080p child variant must emit inlineManifest");
   assert.equal(childEvt.height, 1080);
@@ -3007,4 +3017,243 @@ test("popup.js: large 240KB inlineManifest compresses to tiny z= deep link and s
   assert.ok(fallbackUrl.length < 4000, `Fallback URL must stay small, got ${fallbackUrl.length} chars`);
   const decodedFallback = decodeDeepLinkPayload(fallbackUrl);
   assert.equal(decodedFallback.inlineManifest, null);
+});
+
+test("detector_main.js + background.js: cinemascope 1920x804 is 1080p (never 480p/720p), CSS rect never fakes resolution, and 4K switch beats 1080p", async () => {
+  // 1. Verify detector_main.js never falls back to CSS rect.height (e.g. 500px mobile viewport) when videoHeight is 0
+  const url1080 = "https://cdn.example/vd/tok1234567890abcdef123456/index-s1080p-v1-a1.m3u8?s=s1.1798856487.4.uLJS6A9MA5oYBTUXQlksTs";
+  const url2160 = "https://cdn.example/vd/tok1234567890abcdef123456/index-s2160p-v1-a1.m3u8?s=s1.1798856487.4.uLJS6A9MA5oYBTUXQlksTs";
+  const vodBody = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nhttps://seg.example/seg-1.m4s\n#EXT-X-ENDLIST";
+
+  const { sandbox, emitted } = loadDetectorHarness({
+    href: "https://player.example/movie/100",
+    fetchImpl: async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      headers: { get: () => "application/vnd.apple.mpegurl" },
+      text: async () => vodBody,
+    }),
+  });
+  const video = new sandbox.HTMLVideoElement();
+  video.src = url1080;
+  video.currentSrc = url1080;
+  video.videoWidth = 0;
+  video.videoHeight = 0;
+  video.getBoundingClientRect = () => ({ width: 390, height: 520, top: 0, left: 0, right: 390, bottom: 520 });
+  sandbox.document.querySelectorAll = (sel) => (sel === "video" ? [video] : []);
+  // Fire loadedmetadata before videoHeight is populated (CSS rect is 390x520)
+  sandbox.window.dispatchEvent(new sandbox.CustomEvent("safaricast:cmd:v1", { detail: { type: "RESCAN" } }));
+  await new Promise((r) => setTimeout(r, 25));
+
+  const domEvt = emitted.find((e) => e.kind === "video" && e.source === "dom_video" && e.url === url1080);
+  assert.ok(domEvt, "Expected dom_video event");
+  assert.equal(domEvt.height, 0, "CSS rect.height (520) must NEVER be reported as video height");
+  assert.equal(domEvt.width, 0, "CSS rect.width (390) must NEVER be reported as video width");
+
+  // 2. Feed into background.js and verify URL fallback -> 1080p (never 480p!), then cinemascope 1920x804 -> 1080p, then 2160p switch -> 4K
+  const { send } = loadBackgroundHarness();
+  const sender = { tab: { id: 91 }, frameId: 0 };
+  const fetchEvt = emitted.find((e) => e.kind === "video" && e.source === "fetch" && e.url === url1080);
+  await send({ type: "VIDEO_CANDIDATE", candidate: { ...fetchEvt, frameUrl: "https://player.example/movie/100", referer: "https://player.example/movie/100" } }, sender);
+  await send({ type: "VIDEO_CANDIDATE", candidate: { ...domEvt, frameUrl: "https://player.example/movie/100", referer: "https://player.example/movie/100" } }, sender);
+
+  let res = await send({ type: "GET_TAB_STREAMS", tabId: 91 }, sender);
+  assert.equal(res.streams[0].resolution, "1080p", "1080p URL with 0 decoded dims must label as 1080p, not 480p");
+
+  // Now loadedmetadata reports actual cinemascope 1920x804 dimensions
+  await send({
+    type: "FRAME_PLAYBACK",
+    playback: { frameUrl: "https://player.example/movie/100", isPlaying: true, width: 1920, height: 804, visibleArea: 202800, duration: 8977 },
+  }, sender);
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: url1080, source: "dom_video", width: 1920, height: 804, isPlaying: true, frameUrl: "https://player.example/movie/100", referer: "https://player.example/movie/100" },
+  }, sender);
+  res = await send({ type: "GET_TAB_STREAMS", tabId: 91 }, sender);
+  assert.equal(res.streams[0].resolution, "1080p", "Cinemascope 1920x804 must classify as 1080p (not 720p)");
+
+  // User switches quality in player to 2160p (before loadedmetadata updates framePlayback)
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: url2160, source: "fetch", isMedia: true, inlineManifest: vodBody, width: 0, height: 0, frameUrl: "https://player.example/movie/100", referer: "https://player.example/movie/100" },
+  }, sender);
+  res = await send({ type: "GET_TAB_STREAMS", tabId: 91 }, sender);
+  assert.equal(res.streams[0].url, url2160, "Switching to 2160p must immediately promote 4K stream to #1");
+  assert.equal(res.streams[0].resolution, "4K", "2160p stream must not inherit stale 1920x804 framePlayback dims");
+
+  // Also verify cinemascope 3840x1608 -> 4K, 1280x536 -> 720p, portrait 1080x1920 -> 1080p (not 1440p!),
+  // portrait 720x1280 -> 720p (not 1080p!), and URL ancestor slug protection (/movies/2k-2026/, /4k-club/stream-720p.m3u8)
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/cine4k.m3u8", source: "fetch", isMedia: true, width: 3840, height: 1608, frameUrl: "https://other.example/1" },
+  }, sender);
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/cine720.m3u8", source: "fetch", isMedia: true, width: 1280, height: 536, frameUrl: "https://other.example/2" },
+  }, sender);
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/portrait1080.m3u8", source: "fetch", isMedia: true, width: 1080, height: 1920, frameUrl: "https://other.example/3" },
+  }, sender);
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/portrait720.m3u8", source: "fetch", isMedia: true, width: 720, height: 1280, frameUrl: "https://other.example/4" },
+  }, sender);
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/movies/2k-2026/playlist.m3u8", source: "fetch", isMedia: true, width: 0, height: 0, frameUrl: "https://other.example/5" },
+  }, sender);
+  await send({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/4k-club/stream-720p.m3u8", source: "fetch", isMedia: true, width: 0, height: 0, frameUrl: "https://other.example/6" },
+  }, sender);
+  res = await send({ type: "GET_TAB_STREAMS", tabId: 91 }, sender);
+  assert.equal(res.streams.find((s) => s.url.includes("cine4k")).resolution, "4K");
+  assert.equal(res.streams.find((s) => s.url.includes("cine720")).resolution, "720p");
+  assert.equal(res.streams.find((s) => s.url.includes("portrait1080")).resolution, "1080p", "Portrait 1080x1920 must be 1080p, not 1440p");
+  assert.equal(res.streams.find((s) => s.url.includes("portrait720")).resolution, "720p", "Portrait 720x1280 must be 720p, not 1080p");
+  assert.equal(res.streams.find((s) => s.url.includes("2k-2026")).resolution, "", "Ancestor movie slug /2k-2026/ must NOT false-match 1440p");
+  assert.equal(res.streams.find((s) => s.url.includes("4k-club")).resolution, "720p", "Filename -720p must override ancestor /4k-club/");
+
+  // Verify freshness bonus (+25) beats max resolution bonus (+24) on downward switch (4K -> 360p after >3s)
+  const { send: sendFresh } = loadBackgroundHarness();
+  const sFresh = { tab: { id: 92 }, frameId: 0 };
+  await sendFresh({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/ep1-4k.m3u8", source: "fetch", isMedia: true, width: 3840, height: 2160, observedAt: 1000, frameUrl: "https://player.example/ep" },
+  }, sFresh);
+  await sendFresh({
+    type: "VIDEO_CANDIDATE",
+    candidate: { url: "https://cdn.example/ep2-360p.m3u8", source: "fetch", isMedia: true, width: 640, height: 360, observedAt: 6000, frameUrl: "https://player.example/ep" },
+  }, sFresh);
+  const freshRes = await sendFresh({ type: "GET_TAB_STREAMS", tabId: 92 }, sFresh);
+  assert.equal(freshRes.streams[0].url, "https://cdn.example/ep2-360p.m3u8", "Newer episode/downward switch after >3s must beat older 4K stream");
+
+  // 3. Master playlist with cinemascope 3840x1608 vs portrait 1080x1920 vs 1920x1080 must choose 3840x1608 as bestChildUrl
+  const masterFetched = [];
+  const { sandbox: ms } = loadDetectorHarness({
+    href: "https://player.example/cine",
+    fetchImpl: async (url) => {
+      masterFetched.push(url);
+      if (url.includes("master.m3u8")) {
+        return {
+          ok: true, status: 200, url,
+          headers: { get: () => "application/vnd.apple.mpegurl" },
+          text: async () => [
+            "#EXTM3U",
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080",
+            "1080/index.m3u8?token=abcdefgh12345678",
+            "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1080x1920",
+            "portrait/index.m3u8?token=abcdefgh12345678",
+            "#EXT-X-STREAM-INF:BANDWIDTH=14000000,RESOLUTION=3840x1608",
+            "4k/index.m3u8?token=abcdefgh12345678",
+          ].join("\n"),
+        };
+      }
+      return { ok: true, status: 200, url, headers: { get: () => "application/vnd.apple.mpegurl" }, text: async () => vodBody };
+    },
+  });
+  const mv = new ms.HTMLVideoElement();
+  mv.src = "https://cdn.example/cine/master.m3u8?token=abcdefgh12345678";
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(masterFetched.some((u) => u.includes("/4k/index.m3u8")), "Master playlist must prefer 3840x1608 (4K cinemascope) over 1920x1080 and portrait 1080x1920");
+});
+
+test("detector_main.js + background.js: JSON multi-quality sources auto-promote to highest quality (4K), reject movie catalogs, and populate qualityTracks", async () => {
+  const baseTok = "ck1SRnVJWTR0RkVUTUFUal96YjdUQTpGQU1BTnVoTlpVM2ZJTWFqeXhZMVRHNFRUbjdZcFJSOG8wY0FNLXM5emMw";
+  const u480 = `https://cdn.example/vd/${baseTok}/index-s480p-v1-a1.m3u8?s=s1.1798856487.4.sig480abcdefghijkl`;
+  const u720 = `https://cdn.example/vd/${baseTok}/index-s720p-v1-a1.m3u8?s=s1.1798856487.4.sig720abcdefghijkl`;
+  const u1080 = `https://cdn.example/vd/${baseTok}/index-s1080p-v1-a1.m3u8?s=s1.1798856487.4.sig1080abcdefghijk`;
+  const u2160 = `https://cdn.example/vd/${baseTok}/index-s2160p-v1-a1.m3u8?s=s1.1798856487.4.sig2160abcdefghijk`;
+  const makeVod = (tag) => `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nhttps://seg.example/${tag}-seg1.m4s\n#EXT-X-ENDLIST`;
+
+  const prefetched = [];
+  const { sandbox, emitted } = loadDetectorHarness({
+    href: "https://player.example/movie/999",
+    fetchImpl: async (url) => {
+      prefetched.push(url);
+      const tag = url.includes("2160p") ? "4k" : url.includes("1080p") ? "1080" : url.includes("720p") ? "720" : "480";
+      return {
+        ok: true, status: 200, url,
+        headers: { get: () => "application/vnd.apple.mpegurl" },
+        text: async () => makeVod(tag),
+      };
+    },
+  });
+
+  // 1. Movie catalog JSON with distinct tmdbIds MUST NOT register as quality variants
+  sandbox.JSON.parse(JSON.stringify({
+    sources: [
+      { tmdbId: 101, quality: "1080p", url: "https://catalog.example/movie-a-1080p.m3u8" },
+      { tmdbId: 202, quality: "2160p", url: "https://catalog.example/movie-b-2160p.m3u8" },
+    ],
+  }));
+
+  // 2. Real player config decoded via JSON.parse: must NOT prefetch until player actually loads one of its URLs!
+  sandbox.JSON.parse(JSON.stringify({
+    sources: [
+      { quality: "1080p", url: u1080 },
+      { quality: "720p", url: u720 },
+      { quality: "480p", url: u480 },
+      { quality: "2160p", url: u2160 },
+    ],
+  }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(prefetched.length, 0, "Must not eagerly prefetch quality variants before player loads a matching stream");
+
+  // 3. Player starts playing default 1080p -> activates quality group and prefetches 4K (2160p) + lower tiers!
+  const v = new sandbox.HTMLVideoElement();
+  v.src = u1080;
+  await new Promise((r) => setTimeout(r, 35));
+
+  const qvEvt = emitted.find((e) => e.kind === "quality_variants");
+  assert.ok(qvEvt, "Loading 1080p from the JSON group must emit quality_variants");
+  assert.deepEqual(Array.from(qvEvt.variants, (x) => x.label), ["4K", "1080p", "720p", "480p"]);
+  assert.ok(prefetched.includes(u2160), "Must prefetch 2160p (4K) manifest");
+
+  // 4. Feed all emitted events into real background.js -> must auto-promote active stream to 4K with all 4 qualityTracks!
+  const { send } = loadBackgroundHarness();
+  const sender = { tab: { id: 95 }, frameId: 0 };
+  for (const ev of emitted) {
+    if (ev.kind === "video") {
+      await send({ type: "VIDEO_CANDIDATE", candidate: { ...ev, frameUrl: "https://player.example/movie/999", referer: "https://player.example/movie/999" } }, sender);
+    } else if (ev.kind === "quality_variants") {
+      await send({ type: "QUALITY_VARIANTS", group: { ...ev, frameUrl: "https://player.example/movie/999" } }, sender);
+    } else if (ev.kind === "quality_manifest") {
+      await send({ type: "QUALITY_MANIFEST", manifest: { ...ev, frameUrl: "https://player.example/movie/999" } }, sender);
+    }
+  }
+
+  const res = await send({ type: "GET_TAB_STREAMS", tabId: 95 }, sender);
+  assert.equal(res.streams.length, 1);
+  const top = res.streams[0];
+  assert.equal(top.url, u2160, "Must automatically promote default 1080p stream to highest quality (4K / 2160p)");
+  assert.equal(top.resolution, "4K");
+  assert.ok(top.inlineManifest.includes("4k-seg1.m4s"), "Top-level inlineManifest must be the 4K manifest");
+  assert.deepEqual(Array.from(top.qualityTracks, (q) => q.label), ["4K", "1080p", "720p", "480p"]);
+  assert.equal(top.qualityTracks[0].inlineManifest, null, "Active 4K track must not duplicate top-level inlineManifest");
+  assert.ok(top.qualityTracks[1].inlineManifest.includes("1080-seg1.m4s"), "Inactive 1080p track must keep its cached inlineManifest for instant step-down");
+  assert.ok(top.qualityTracks[2].inlineManifest.includes("720-seg1.m4s"), "Inactive 720p track must keep its cached inlineManifest");
+  assert.ok(top.qualityTracks[3].inlineManifest.includes("480-seg1.m4s"), "Inactive 480p track must keep its cached inlineManifest");
+
+  // 5. Loading a second variant (720p) in bucket.videos must deduplicate promoted 4K stream (still 1 stream, not 2!)
+  await send({ type: "VIDEO_CANDIDATE", candidate: { url: u720, source: "video_src", frameUrl: "https://player.example/movie/999", referer: "https://player.example/movie/999" } }, sender);
+  const dedupRes = await send({ type: "GET_TAB_STREAMS", tabId: 95 }, sender);
+  assert.equal(dedupRes.streams.length, 1, "Multiple loaded variants from the same quality group must deduplicate into 1 promoted stream");
+
+  // 6. Redirected quality manifest with relative segment URIs must be absolutized against finalUrl
+  await send({
+    type: "QUALITY_MANIFEST",
+    manifest: {
+      url: u720,
+      finalUrl: "https://edge42.cdn.example/hls/720p/index.m3u8",
+      inlineManifest: '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:6.0,\nseg-1.m4s\n#EXT-X-ENDLIST',
+      frameUrl: "https://player.example/movie/999",
+    },
+  }, sender);
+  const redirRes = await send({ type: "GET_TAB_STREAMS", tabId: 95 }, sender);
+  const track720 = redirRes.streams[0].qualityTracks.find((q) => q.label === "720p");
+  assert.ok(track720.inlineManifest.includes('URI="https://edge42.cdn.example/hls/720p/init.mp4"'), "Relative #EXT-X-MAP must resolve against redirected finalUrl");
+  assert.ok(track720.inlineManifest.includes("https://edge42.cdn.example/hls/720p/seg-1.m4s"), "Relative segment URI must resolve against redirected finalUrl");
 });

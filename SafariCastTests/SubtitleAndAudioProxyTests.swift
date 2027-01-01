@@ -401,4 +401,161 @@ final class SubtitleAndAudioProxyTests: XCTestCase {
         }.resume()
         wait(for: [mapFetchExp], timeout: 5.0)
     }
+
+    func testVideoQualityTrackSwitchingPreservesInlineManifestsLosslessly() throws {
+        let m4k = "#EXTM3U\n#EXT-X-VERSION:6\n#EXTINF:6.0,\nhttps://seg.example/4k-1.m4s\n#EXT-X-ENDLIST"
+        let m1080 = "#EXTM3U\n#EXT-X-VERSION:6\n#EXTINF:6.0,\nhttps://seg.example/1080-1.m4s\n#EXT-X-ENDLIST"
+        let m720 = "#EXTM3U\n#EXT-X-VERSION:6\n#EXTINF:6.0,\nhttps://seg.example/720-1.m4s\n#EXT-X-ENDLIST"
+
+        let tracks = [
+            VideoQualityTrack(url: "https://cdn.example/2160p.m3u8?s=a", label: "4K", width: 3840, height: 1608, bandwidth: 14_000_000, inlineManifest: nil),
+            VideoQualityTrack(url: "https://cdn.example/1080p.m3u8?s=b", label: "1080p", width: 1920, height: 804, bandwidth: 5_400_000, inlineManifest: m1080),
+            VideoQualityTrack(url: "https://cdn.example/720p.m3u8?s=c", label: "720p", width: 1280, height: 536, bandwidth: 2_700_000, inlineManifest: m720),
+        ]
+        let initial = CastPayload(
+            url: "https://cdn.example/2160p.m3u8?s=a",
+            title: "Feature Film",
+            artworkURL: nil,
+            contentType: "application/x-mpegurl",
+            referer: "https://player.example/watch",
+            userAgent: "TestUA",
+            cookies: nil,
+            subtitles: [SubtitleTrack(url: "https://cdn.example/en.vtt", label: "English", language: "en")],
+            audioTracks: nil,
+            qualityTracks: tracks,
+            duration: 9000,
+            resolution: "4K",
+            deviceId: "tv-1",
+            deviceName: "TV",
+            inlineManifest: m4k,
+            inlineAudioManifest: nil,
+            audioBaseURL: nil,
+            audioPlaylistURL: nil
+        )
+
+        // Step down 4K -> 1080p
+        let down = initial.withSelectedQuality(tracks[1])
+        XCTAssertEqual(down.url, "https://cdn.example/1080p.m3u8?s=b")
+        XCTAssertEqual(down.resolution, "1080p")
+        XCTAssertEqual(down.inlineManifest, m1080)
+        XCTAssertEqual(down.subtitles?.count, 1)
+        XCTAssertEqual(down.qualityTracks?[0].inlineManifest, m4k, "Outgoing 4K inlineManifest must be preserved inside qualityTracks")
+        XCTAssertNil(down.qualityTracks?[1].inlineManifest, "Active 1080p track must not duplicate inlineManifest")
+
+        // Step back up 1080p -> 4K using the updated qualityTracks entry
+        let backUp = down.withSelectedQuality(down.qualityTracks![0])
+        XCTAssertEqual(backUp.url, "https://cdn.example/2160p.m3u8?s=a")
+        XCTAssertEqual(backUp.resolution, "4K")
+        XCTAssertEqual(backUp.inlineManifest, m4k, "Switching back to 4K must restore its inlineManifest losslessly")
+        XCTAssertEqual(backUp.qualityTracks?[1].inlineManifest, m1080)
+
+        // Switching from HLS to MP4 tier must recompute contentType to video/mp4
+        let mp4Track = VideoQualityTrack(url: "https://cdn.example/480p.mp4", label: "480p", width: 854, height: 480, bandwidth: nil, inlineManifest: nil)
+        let switchedToMP4 = backUp.withSelectedQuality(mp4Track)
+        XCTAssertEqual(switchedToMP4.contentType, "video/mp4")
+        XCTAssertFalse(switchedToMP4.isHLS)
+
+        // Persistence & SharePlay stripping must drop bulky qualityTracks inlineManifests (UserDefaults 4MB cap)
+        let persisted = initial.strippedInlineManifestsForPersistence()
+        XCTAssertNil(persisted.inlineManifest)
+        XCTAssertTrue(persisted.qualityTracks?.allSatisfy { $0.inlineManifest == nil } == true)
+        let sharePlay = initial.strippedForSharePlay()
+        XCTAssertNil(sharePlay.cookies)
+        XCTAssertTrue(sharePlay.qualityTracks?.allSatisfy { $0.inlineManifest == nil } == true)
+    }
+
+    func testNonInlineChildHLSQualitySwitchSynthesizesMasterToPreserveSeparateAudioTracks() throws {
+        guard let upstreamHost = LocalMediaProxy.currentWiFiIPv4() else {
+            throw XCTSkip("No private LAN IPv4 interface available")
+        }
+        let srvQueue = DispatchQueue(label: "test.upstream.childhls")
+        let listener = try NWListener(using: .tcp, on: .any)
+        let readyExp = expectation(description: "child HLS upstream ready")
+        var port: UInt16 = 0
+        listener.stateUpdateHandler = { state in
+            if case .ready = state {
+                port = listener.port?.rawValue ?? 0
+                readyExp.fulfill()
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: srvQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                let media = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg1.ts\n#EXT-X-ENDLIST\n"
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(media.utf8.count)\r\nConnection: close\r\n\r\n\(media)"
+                conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            }
+        }
+        listener.start(queue: srvQueue)
+        defer { listener.cancel() }
+        wait(for: [readyExp], timeout: 3.0)
+
+        let proxy = LocalMediaProxy()
+        proxy.allowLocalNetworkStreams = true
+        XCTAssertTrue(proxy.startIfNeeded(allowLoopbackFallback: true))
+        defer { proxy.stop() }
+
+        let sid = proxy.registerSession(
+            referer: "https://player.example/watch",
+            userAgent: "TestUA",
+            cookies: nil,
+            audioTracks: [
+                (label: "Japanese", language: "ja", url: "http://\(upstreamHost):\(port)/audio-ja.m3u8", inlineManifest: nil),
+                (label: "English", language: "en", url: "http://\(upstreamHost):\(port)/audio-en.m3u8", inlineManifest: nil)
+            ],
+            useLoopback: true
+        )
+        guard let proxiedVideo = proxy.proxiedURL(for: "http://\(upstreamHost):\(port)/720p.m3u8", sessionId: sid, kind: "m3u8"),
+              let videoURL = URL(string: proxiedVideo) else {
+            XCTFail("Expected proxied child HLS URL")
+            return
+        }
+
+        // 1. Fetching the child video playlist should synthesize a master containing both #EXT-X-MEDIA:TYPE=AUDIO tracks + inner m3u8_raw video URI
+        let exp1 = expectation(description: "synthesized master served")
+        var synthMaster = ""
+        URLSession.shared.dataTask(with: videoURL) { data, response, error in
+            XCTAssertNil(error)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            synthMaster = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            exp1.fulfill()
+        }.resume()
+        wait(for: [exp1], timeout: 5.0)
+
+        XCTAssertTrue(synthMaster.contains("#EXT-X-MEDIA:TYPE=AUDIO"), "Must preserve separate audio tracks when casting a non-inline child HLS variant")
+        XCTAssertTrue(synthMaster.contains("NAME=\"Japanese\""))
+        XCTAssertTrue(synthMaster.contains("NAME=\"English\""))
+        XCTAssertTrue(synthMaster.contains("&k=m3u8_raw&"), "Inner video URI must use k=m3u8_raw to avoid recursion")
+
+        // 2. Fetching the inner k=m3u8_raw video URI must serve the actual media playlist (#EXTINF), not recurse!
+        let innerVideoLine = synthMaster.components(separatedBy: .newlines).first { $0.contains("&k=m3u8_raw&") && !$0.hasPrefix("#") } ?? ""
+        guard let innerURL = URL(string: innerVideoLine) else {
+            XCTFail("Expected inner m3u8_raw URI, got:\n\(synthMaster)")
+            return
+        }
+        let exp2 = expectation(description: "inner raw media playlist served")
+        var rawMedia = ""
+        URLSession.shared.dataTask(with: innerURL) { data, response, error in
+            XCTAssertNil(error)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            rawMedia = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            exp2.fulfill()
+        }.resume()
+        wait(for: [exp2], timeout: 5.0)
+
+        XCTAssertTrue(rawMedia.contains("#EXTINF:6.0,"), "Inner k=m3u8_raw request must serve the rewritten media playlist")
+        XCTAssertFalse(rawMedia.contains("#EXT-X-STREAM-INF"), "Inner k=m3u8_raw request must NOT recurse into another master")
+
+        // 3. Rewriting a master playlist directly must emit k=m3u8_raw on child video/audio/subtitle playlists (no nested masters!)
+        let masterInput = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Japanese",LANGUAGE="ja",DEFAULT=YES,AUTOSELECT=YES,URI="audio_ja.m3u8"
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="English",LANGUAGE="en",DEFAULT=NO,AUTOSELECT=NO,URI="subs_en.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=4500000,AUDIO="a",SUBTITLES="s"
+        video_1080.m3u8
+        """
+        let rewrittenMaster = proxy.rewriteM3U8(masterInput, baseURL: URL(string: "http://\(upstreamHost):\(port)/master.m3u8")!, sessionId: sid)
+        XCTAssertFalse(rewrittenMaster.contains("&k=m3u8&"), "Child playlist URIs inside a rewritten master must use k=m3u8_raw to prevent nested masters")
+        XCTAssertTrue(rewrittenMaster.contains("/playlist.m3u8?") && rewrittenMaster.contains("&k=m3u8_raw&"))
+    }
 }

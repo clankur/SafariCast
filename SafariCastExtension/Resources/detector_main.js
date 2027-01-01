@@ -47,6 +47,9 @@
   const seenNetworkPlaylistUrls = new Set();
   const capturedAudioUrls = new Set();
   const inFlightPrefetchAudioUrls = new Set();
+  const qualityVariantGroups = [];
+  const activatedQualityGroupIds = new Set();
+  const prefetchedQualityUrls = new Set();
   // Feature-length 2.5–4h VOD .m3u8 playlists (1,500–3,500 segments) are commonly 200–500 KB uncompressed,
   // but compress via deflate-raw to ~5–12 KB inside safaricast://?z=...
   const MAX_PLAYLIST_TEXT_BYTES = 600000;
@@ -105,6 +108,9 @@
       seenNetworkPlaylistUrls.clear();
       capturedAudioUrls.clear();
       inFlightPrefetchAudioUrls.clear();
+      qualityVariantGroups.length = 0;
+      activatedQualityGroupIds.clear();
+      prefetchedQualityUrls.clear();
       pendingEncryptedAudioMap.clear();
       pendingEncryptedQueue.length = 0;
       recentEncryptedPayloads.length = 0;
@@ -893,12 +899,16 @@
     if (!text || typeof text !== "string" || !text.includes("#EXTM3U")) return null;
     const isMaster = text.includes("#EXT-X-STREAM-INF");
     const isMedia = text.includes("#EXTINF");
+    let maxWidth = 0;
     let maxHeight = 0;
-    let bestChildHeight = -1;
+    let bestChildScore = -1;
+    let bestChildWidth = 0;
+    let bestChildHeight = 0;
     let bestChildBandwidth = -1;
     let bestChildUrl = "";
     let duration = 0;
     const childUrls = [];
+    const masterVariants = [];
     let isAudioOnly = false;
     let mapUri = "";
     let audioTrackIdx = 0;
@@ -934,9 +944,16 @@
       } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
         const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+        const w = resMatch ? parseInt(resMatch[1], 10) : 0;
         const h = resMatch ? parseInt(resMatch[2], 10) : 0;
         const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+        if (w > maxWidth) maxWidth = w;
         if (h > maxHeight) maxHeight = h;
+        // Compare effective 16:9 tier using short/long sides so cinemascope 3840x1608 beats 1920x1080
+        // without over-scoring portrait videos like 1080x1920 over landscape 2560x1440
+        const tierScore = (w > 0 && h > 0)
+          ? Math.max(Math.min(w, h), Math.round((Math.max(w, h) * 9) / 16))
+          : Math.max(h, Math.round((w * 9) / 16));
         // Next non-comment line is the child variant URL
         for (let j = i + 1; j < lines.length; j++) {
           const next = lines[j].trim();
@@ -946,7 +963,21 @@
             })();
             if (abs) {
               childUrls.push(abs);
-              if (h > bestChildHeight || (h === bestChildHeight && bw > bestChildBandwidth)) {
+              const qTier = normalizeQualityTier(w, h, abs);
+              const qLabel = formatQualityTierLabel(qTier);
+              if (qTier > 0 || bw > 0) {
+                masterVariants.push({
+                  url: abs,
+                  label: qLabel || (bw > 0 ? `${Math.round(bw / 1000)}k` : "Stream"),
+                  width: w,
+                  height: h,
+                  bandwidth: bw,
+                  tier: qTier
+                });
+              }
+              if (tierScore > bestChildScore || (tierScore === bestChildScore && bw > bestChildBandwidth)) {
+                bestChildScore = tierScore;
+                bestChildWidth = w;
                 bestChildHeight = h;
                 bestChildBandwidth = bw;
                 bestChildUrl = abs;
@@ -1031,9 +1062,12 @@
       isMaster,
       isMedia,
       isAudioOnly,
+      maxWidth,
       maxHeight,
       bestChildUrl,
-      bestChildHeight: bestChildHeight > 0 ? bestChildHeight : 0,
+      bestChildWidth,
+      bestChildHeight,
+      masterVariants,
       duration: duration > 0 ? Math.round(duration) : 0,
       childUrls
     };
@@ -1901,6 +1935,278 @@
     emit({ kind: "chapter_track", url: abs });
   }
 
+  function normalizeQualityTier(width, height, url) {
+    const w = Number(width) || 0;
+    const h = Number(height) || 0;
+    if (w > 0 && h > 0) {
+      const shortSide = Math.min(w, h);
+      const longSide = Math.max(w, h);
+      if (shortSide >= 2160 || longSide >= 3800) return 2160;
+      if (shortSide >= 1440 || longSide >= 2500) return 1440;
+      if (shortSide >= 1080 || longSide >= 1900) return 1080;
+      if (shortSide >= 720 || longSide >= 1200) return 720;
+      if (shortSide >= 480 || longSide >= 800) return 480;
+      if (shortSide >= 360 || longSide >= 600) return 360;
+      return 0;
+    }
+    if (h > 0 || w > 0) {
+      if (h >= 2160 || w >= 3800) return 2160;
+      if (h >= 1440 || w >= 2500) return 1440;
+      if (h >= 1080 || w >= 1900) return 1080;
+      if (h >= 720 || w >= 1200) return 720;
+      if (h >= 480 || w >= 800) return 480;
+      if (h >= 360 || w >= 600) return 360;
+      return 0;
+    }
+    if (url && typeof url === "string") {
+      try {
+        const segs = new URL(url).pathname.split("/").filter(Boolean);
+        if (segs.length) {
+          const fname = segs[segs.length - 1].replace(/\.[a-z0-9]{2,5}$/i, "").toLowerCase();
+          const m = fname.match(/(?:^|[._-])(?:[svhqfr])?(2160|1440|1080|720|480|360)p(?:[._-]|$)/i);
+          if (m) return parseInt(m[1], 10);
+        }
+      } catch (_) {}
+    }
+    return 0;
+  }
+
+  function formatQualityTierLabel(tier) {
+    if (tier >= 2160) return "4K";
+    if (tier >= 1440) return "1440p";
+    if (tier >= 1080) return "1080p";
+    if (tier >= 720) return "720p";
+    if (tier >= 480) return "480p";
+    if (tier >= 360) return "360p";
+    return "";
+  }
+
+  function parseQualityHint(rawHint, url) {
+    let tier = 0;
+    if (typeof rawHint === "number" && Number.isFinite(rawHint) && rawHint >= 240 && rawHint <= 4320) {
+      tier = normalizeQualityTier(0, rawHint, "");
+    } else if (typeof rawHint === "string" && rawHint.trim()) {
+      const s = rawHint.trim().toLowerCase();
+      const pMatch = s.match(/(?:^|[^0-9])(2160|1440|1080|720|480|360)p?(?:[^0-9]|$)/);
+      if (pMatch) tier = parseInt(pMatch[1], 10);
+      else if (/\b(?:4k|uhd|ultra\s*hd)\b/.test(s)) tier = 2160;
+      else if (/\b(?:2k|qhd)\b/.test(s)) tier = 1440;
+      else if (/\b(?:fhd|full\s*hd)\b/.test(s)) tier = 1080;
+      else if (/\bhd\b/.test(s)) tier = 720;
+      else if (/\bsd\b/.test(s)) tier = 480;
+    }
+    if (!tier && url) tier = normalizeQualityTier(0, 0, url);
+    return { tier, label: formatQualityTierLabel(tier) };
+  }
+
+  function prefetchQualityVariantManifest(variant) {
+    if (!origFetch || !variant || !variant.url || typeof variant.url !== "string") return false;
+    if (!/\.m3u8(\?|$)/i.test(variant.url)) return false;
+    const canon = canonicalMediaUrl(variant.url);
+    const exactKey = variant.url.split("#")[0];
+    if (!canon || prefetchedQualityUrls.has(exactKey) || prefetchedQualityUrls.size >= 12) return false;
+    if (plaintextManifestUrls.has(canon) || prefetchedVideoManifestUrls.has(canon)) return false;
+    prefetchedQualityUrls.add(exactKey);
+    prefetchedQualityUrls.add(canon);
+
+    const doFetch = (opts) => origFetch(variant.url, opts).then((resp) => {
+      if (!resp) return { ok: false, status: 0, url: variant.url, text: "" };
+      if (!resp.ok) return { ok: false, status: resp.status, url: resp.url || variant.url, text: "" };
+      const cl = parseInt((resp.headers && resp.headers.get && resp.headers.get("content-length")) || "0", 10);
+      if (cl && cl > MAX_PLAYLIST_TEXT_BYTES) {
+        try { resp.body && typeof resp.body.cancel === "function" && resp.body.cancel(); } catch (_) {}
+        return { ok: false, status: 200, url: resp.url || variant.url, text: "" };
+      }
+      if (typeof resp.text !== "function") return { ok: false, status: resp.status, url: resp.url || variant.url, text: "" };
+      return resp.text().then((text) => ({ ok: true, status: resp.status, url: resp.url || variant.url, text: text || "" }));
+    });
+
+    doFetch(undefined).then((res) => {
+      if (!res.ok && (res.status === 401 || res.status === 403)) {
+        return doFetch({ credentials: "include" });
+      }
+      return res;
+    }).then((res) => {
+      if (!res || !res.ok || !res.text || res.text.length > MAX_PLAYLIST_TEXT_BYTES) return;
+      const trimmed = res.text.trimStart();
+      if (!trimmed.startsWith("#EXTM3U")) return;
+      const finalUrl = res.url || variant.url;
+      const parsed = parseM3U8(res.text, finalUrl);
+      if (!parsed || parsed.isMaster || !parsed.isMedia || parsed.isAudioOnly) return;
+      if (!shouldInlineVODManifest(finalUrl, res.text, parsed)) return;
+      plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
+      plaintextManifestUrls.add(canon);
+      emit({
+        kind: "quality_manifest",
+        url: variant.url,
+        finalUrl,
+        label: variant.label || "",
+        width: variant.width || parsed.maxWidth || 0,
+        height: variant.height || parsed.maxHeight || variant.tier || 0,
+        duration: parsed.duration || 0,
+        inlineManifest: res.text
+      });
+    }).catch(() => {});
+    return true;
+  }
+
+  function activateQualityGroup(group, anchorUrl) {
+    if (!group || !group.variants || group.variants.length < 2) return;
+    const key = `${group.id}|${(anchorUrl || group.anchorUrl || "").split("#")[0]}`;
+    if (activatedQualityGroupIds.has(key)) return;
+    activatedQualityGroupIds.add(key);
+
+    emit({
+      kind: "quality_variants",
+      anchorUrl: anchorUrl || group.anchorUrl || group.variants[0].url,
+      variants: group.variants.map((v) => ({
+        url: v.url,
+        label: v.label,
+        width: v.width || 0,
+        height: v.height || v.tier || 0,
+        bandwidth: v.bandwidth || 0
+      }))
+    });
+
+    // For tokenized/IP-locked VOD .m3u8 groups, prefetch highest quality first (plus up to 3 lower tiers)
+    // from Safari's browser session so SafariCast can auto-start in highest quality AND switch tiers seamlessly.
+    let prefetchedCount = 0;
+    for (const v of group.variants) {
+      if (prefetchedCount >= 4) break;
+      if (/\.m3u8(\?|$)/i.test(v.url) && (hasEphemeralTokenURL(v.url) || hasPathTokenURL(v.url))) {
+        if (prefetchQualityVariantManifest(v)) {
+          prefetchedCount += 1;
+        }
+      }
+    }
+  }
+
+  function registerQualityVariantGroup(rawVariants, anchorUrl = "", autoActivate = false) {
+    if (!Array.isArray(rawVariants) || rawVariants.length < 2) return;
+    const byTier = new Map();
+    const seenUrlsInGroup = new Set();
+    for (const v of rawVariants) {
+      if (!v || typeof v.url !== "string" || !/^https?:\/\//i.test(v.url)) continue;
+      const noFrag = v.url.split("#")[0];
+      const canon = canonicalMediaUrl(v.url);
+      if (!noFrag || seenUrlsInGroup.has(noFrag)) continue;
+      seenUrlsInGroup.add(noFrag);
+      const tier = v.tier || normalizeQualityTier(v.width, v.height, v.url);
+      const label = v.label || formatQualityTierLabel(tier);
+      if (!tier && !v.bandwidth) continue;
+      const tierKey = tier ? `t:${tier}` : `bw:${v.bandwidth}`;
+      const existing = byTier.get(tierKey);
+      if (!existing || ((v.bandwidth || 0) > (existing.bandwidth || 0))) {
+        byTier.set(tierKey, {
+          url: v.url,
+          noFrag,
+          canon,
+          label: label || `${Math.round((v.bandwidth || 0) / 1000)}k`,
+          width: v.width || 0,
+          height: v.height || tier || 0,
+          bandwidth: v.bandwidth || 0,
+          tier
+        });
+      }
+    }
+    const variants = Array.from(byTier.values()).sort((a, b) => {
+      if (b.tier !== a.tier) return b.tier - a.tier;
+      return (b.bandwidth || 0) - (a.bandwidth || 0);
+    });
+    if (variants.length < 2) return;
+    const id = variants.map((v) => v.noFrag).join("|");
+    let group = qualityVariantGroups.find((g) => g.id === id);
+    if (!group) {
+      group = { id, anchorUrl, variants };
+      qualityVariantGroups.push(group);
+      if (qualityVariantGroups.length > 12) qualityVariantGroups.shift();
+    }
+    if (autoActivate) {
+      activateQualityGroup(group, anchorUrl || variants[0].url);
+      return;
+    }
+    // Only activate JSON-discovered quality groups once a member URL is actually loaded by the player!
+    for (const u of seenUrls) {
+      const noFragU = u.split("#")[0];
+      const cu = canonicalMediaUrl(u);
+      if (variants.some((v) => v.noFrag === noFragU || (cu && v.canon === cu))) {
+        activateQualityGroup(group, u);
+        break;
+      }
+    }
+  }
+
+  function tryExtractQualityVariantsFromArray(arr, baseUrl) {
+    if (!Array.isArray(arr) || arr.length < 2 || arr.length > 16) return;
+    // Reject movie/episode catalog lists (distinct IDs, titles/posters/overviews)
+    const catalogIds = new Set();
+    let looksLikeCatalog = false;
+    for (const item of arr) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (item.poster || item.poster_path || item.backdrop_path || item.overview || item.synopsis) {
+        looksLikeCatalog = true;
+        break;
+      }
+      const cid = item.tmdbId ?? item.imdbId ?? item.episodeNumber ?? item.episode_number ?? item.episode ?? item.ep ?? item.seasonNumber;
+      if (cid != null) catalogIds.add(String(cid));
+    }
+    if (looksLikeCatalog || catalogIds.size >= 2) return;
+
+    const extracted = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rawUrl = item.url || item.file || item.src || item.uri || item.link;
+      if (typeof rawUrl !== "string" || !rawUrl.trim()) continue;
+      let abs = "";
+      try { abs = new URL(rawUrl.trim(), baseUrl).href; } catch (_) { continue; }
+      if (!/^https?:\/\//i.test(abs) || SUB_EXT_RE.test(abs)) continue;
+      const itemType = String(item.type || item.mimeType || item.format || "").toLowerCase();
+      const isMediaUrl = MEDIA_EXT_RE.test(abs) || /mpegurl|hls|mp4|webm|dash|video/.test(itemType);
+      if (!isMediaUrl) continue;
+      const hintVal = item.quality ?? item.resolution ?? item.res ?? item.size ?? item.label ?? item.name ?? item.height;
+      const parsedHint = parseQualityHint(hintVal, abs);
+      if (!parsedHint.tier) continue;
+      extracted.push({
+        url: abs,
+        label: parsedHint.label,
+        width: Number(item.width) || 0,
+        height: Number(item.height) || parsedHint.tier,
+        bandwidth: Number(item.bandwidth || item.bitrate) || 0,
+        tier: parsedHint.tier
+      });
+    }
+    if (extracted.length >= 2) {
+      registerQualityVariantGroup(extracted, "", false);
+    }
+  }
+
+  function tryExtractQualityVariantsFromMap(obj, baseUrl) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    const keys = Object.keys(obj);
+    if (keys.length < 2 || keys.length > 12) return;
+    const extracted = [];
+    for (const k of keys) {
+      const val = obj[k];
+      if (typeof val !== "string" || !val.trim()) continue;
+      let abs = "";
+      try { abs = new URL(val.trim(), baseUrl).href; } catch (_) { continue; }
+      if (!/^https?:\/\//i.test(abs) || SUB_EXT_RE.test(abs) || !MEDIA_EXT_RE.test(abs)) continue;
+      const parsedHint = parseQualityHint(k, "");
+      if (!parsedHint.tier) continue;
+      extracted.push({
+        url: abs,
+        label: parsedHint.label,
+        width: 0,
+        height: parsedHint.tier,
+        bandwidth: 0,
+        tier: parsedHint.tier
+      });
+    }
+    if (extracted.length >= 2) {
+      registerQualityVariantGroup(extracted, "", false);
+    }
+  }
+
   function looksLikeSubtitleOrSkipJSON(text) {
     if (!text || typeof text !== "string" || text.length < 24 || text.length > 300000) return false;
     let first = "";
@@ -1909,7 +2215,9 @@
       if (ch > 32) { first = text[i]; break; }
     }
     if (first !== "{" && first !== "[") return false;
-    return /\.(?:vtt|srt|ass|ssa)/i.test(text) || /"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text);
+    return /\.(?:vtt|srt|ass|ssa)/i.test(text) ||
+      /"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text) ||
+      (/\.(?:m3u8|mp4|webm|mpd)/i.test(text) && /"(?:sources|qualities|streams|levels|files|variants|quality|resolution|2160p|1440p|1080p|720p|480p|4k)"/i.test(text));
   }
 
   function extractSubtitlesFromParsedObj(obj, baseUrl) {
@@ -1927,10 +2235,12 @@
       const visit = (node, depth) => {
         if (!node || depth > 8) return;
         if (Array.isArray(node)) {
+          tryExtractQualityVariantsFromArray(node, baseUrl);
           for (const item of node) visit(item, depth + 1);
           return;
         }
         if (typeof node === "object") {
+          tryExtractQualityVariantsFromMap(node, baseUrl);
           const fileUrl = node.file || node.url || node.src || node.uri || node.link || node.path;
           const kind = String(node.kind || node.type || "").toLowerCase();
           if (typeof fileUrl === "string" && kind === "chapters") {
@@ -2016,7 +2326,11 @@
 
   function extractSubtitlesFromJSON(text, baseUrl) {
     if (!text || text.length > 300000) return;
-    if (!/\.(vtt|srt|ass|ssa)/i.test(text) && !/"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text)) return;
+    if (
+      !/\.(vtt|srt|ass|ssa)/i.test(text) &&
+      !/"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text) &&
+      !(/\.(?:m3u8|mp4|webm|mpd)/i.test(text) && /"(?:sources|qualities|streams|levels|files|variants|quality|resolution|2160p|1440p|1080p|720p|480p|4k)"/i.test(text))
+    ) return;
     try {
       const obj = origJSONParse ? origJSONParse(text) : JSON.parse(text);
       extractSubtitlesFromParsedObj(obj, baseUrl);
@@ -2080,10 +2394,10 @@
 
   // On iPhone Safari, native <video src="...m3u8"> bypasses JS fetch/XHR so manifest metadata,
   // multi-language audio tracks, subtitles, and tokenized inline playlists are never seen unless prefetched once.
-  function prefetchNativeVideoManifest(rawUrl, hintHeight = 0) {
+  function prefetchNativeVideoManifest(rawUrl, hintHeight = 0, hintWidth = 0) {
     if (!origFetch || !rawUrl || typeof rawUrl !== "string") return;
     const canon = canonicalMediaUrl(rawUrl);
-    if (!canon || plaintextManifestUrls.has(canon) || seenNetworkPlaylistUrls.has(canon) || prefetchedVideoManifestUrls.has(canon) || prefetchedVideoManifestUrls.size >= 8) return;
+    if (!canon || plaintextManifestUrls.has(canon) || seenNetworkPlaylistUrls.has(canon) || prefetchedVideoManifestUrls.has(canon) || prefetchedQualityUrls.has(canon) || prefetchedVideoManifestUrls.size >= 8) return;
     prefetchedVideoManifestUrls.add(canon);
 
     const doFetch = (opts) => origFetch(rawUrl, opts).then((resp) => {
@@ -2121,6 +2435,7 @@
         contentType: "application/x-mpegurl",
         source: "fetch",
         inlineManifest: shouldInline ? res.text : "",
+        width: parsed.maxWidth || hintWidth || 0,
         height: parsed.maxHeight || hintHeight || 0,
         ...parsed
       });
@@ -2132,7 +2447,10 @@
           hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl) ||
           hasEphemeralTokenURL(bestChild) || hasPathTokenURL(bestChild)
         )) {
-          prefetchNativeVideoManifest(bestChild, parsed.bestChildHeight || parsed.maxHeight || 0);
+          prefetchNativeVideoManifest(bestChild, parsed.bestChildHeight || parsed.maxHeight || 0, parsed.bestChildWidth || parsed.maxWidth || 0);
+        }
+        if (parsed.masterVariants && parsed.masterVariants.length >= 2) {
+          registerQualityVariantGroup(parsed.masterVariants, finalUrl, true);
         }
       }
     }).catch(() => {});
@@ -2176,6 +2494,12 @@
     if (!looksMedia) return;
 
     seenUrls.add(url);
+    const canonReported = canonicalMediaUrl(url);
+    for (const group of qualityVariantGroups) {
+      if (group.variants.some((v) => v.url === url || (canonReported && v.canon === canonReported))) {
+        activateQualityGroup(group, url);
+      }
+    }
     const isNativeVideoHLS =
       (meta.source === "video_src" || meta.source === "dom_video" || meta.source === "perf") &&
       !meta.inlineManifest &&
@@ -2195,7 +2519,7 @@
       inlineManifest: meta.inlineManifest || "",
       childUrls: meta.childUrls || [],
       duration: meta.duration || 0,
-      width: meta.width || 0,
+      width: meta.width || meta.maxWidth || 0,
       height: meta.height || meta.maxHeight || 0,
       isPlaying: !!meta.isPlaying,
       isMuted: !!meta.isMuted,
@@ -2595,6 +2919,9 @@
                       inlineManifest: shouldInline ? text : "",
                       ...parsed
                     });
+                    if (parsed.isMaster && parsed.masterVariants && parsed.masterVariants.length >= 2) {
+                      registerQualityVariantGroup(parsed.masterVariants, finalUrl, true);
+                    }
                   }
                 } else if (!isOwnPrefetch) {
                   // Non-#EXTM3U body (often client-side encrypted manifest) -> remember raw bytes & base URL and demote raw URL
@@ -2706,6 +3033,9 @@
                 inlineManifest: shouldInline ? respText : "",
                 ...parsed
               });
+              if (parsed.isMaster && parsed.masterVariants && parsed.masterVariants.length >= 2) {
+                registerQualityVariantGroup(parsed.masterVariants, finalUrl, true);
+              }
             }
           } else if (!isOwnPrefetch) {
             const rawBytes = respBytes || (respText && typeof TextEncoder !== "undefined" ? new TextEncoder().encode(respText) : null);
@@ -2844,8 +3174,9 @@
     const isPlaying = !v.paused && !v.ended && v.currentTime > 0;
     const duration = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration) : 0;
     const inAdContainer = isInsideAdContainer(v);
-    const width = v.videoWidth || Math.round(rect.width);
-    const height = v.videoHeight || Math.round(rect.height);
+    // Report only actual decoded media dimensions (never CSS rect size, which mislabels mobile 1080p/4K videos as 480p!)
+    const width = v.videoWidth || 0;
+    const height = v.videoHeight || 0;
 
     // Only emit frame_playback when playback state meaningfully changes (avoids IPC storm during playback!)
     const sig = `${isPlaying ? 1 : 0}|${v.muted ? 1 : 0}|${duration}|${width}x${height}|${visibleArea > 80000 ? 2 : (visibleArea > 0 ? 1 : 0)}|${inAdContainer ? 1 : 0}`;
@@ -2873,13 +3204,14 @@
     });
 
     for (const u of urls) {
+      const isCurrentMedia = !v.currentSrc || u === v.currentSrc;
       reportCandidate(u, {
         fromVideoElement: true,
         source: "dom_video",
-        duration,
-        width,
-        height,
-        isPlaying,
+        duration: isCurrentMedia ? duration : 0,
+        width: isCurrentMedia ? width : 0,
+        height: isCurrentMedia ? height : 0,
+        isPlaying: isCurrentMedia ? isPlaying : false,
         isMuted: !!v.muted || v.volume === 0,
         isLoop: !!v.loop,
         visibleArea,
@@ -2915,6 +3247,9 @@
     if (e.target && e.target.tagName === "VIDEO") inspectVideoElement(e.target);
   }, true);
   document.addEventListener("durationchange", (e) => {
+    if (e.target && e.target.tagName === "VIDEO") inspectVideoElement(e.target);
+  }, true);
+  document.addEventListener("resize", (e) => {
     if (e.target && e.target.tagName === "VIDEO") inspectVideoElement(e.target);
   }, true);
 
