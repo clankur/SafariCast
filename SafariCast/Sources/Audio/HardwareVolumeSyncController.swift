@@ -207,19 +207,30 @@ final class IOSHardwareVolumeBackend: SystemVolumeBackend {
     }
 }
 
-/// Bidirectional volume synchronizer between an iOS device's physical volume buttons /
-/// system volume slider and a Google Cast / Google TV receiver.
+/// Bidirectional volume controller between an iOS device's physical volume buttons /
+/// in-app remote controls and Google Cast / Google TV receivers.
 ///
-/// Designed specifically to handle Google TV / Android TV CastV2 quirks:
-/// - Quantizes outbound commands to the TV's `stepInterval` with a minimum 1-step guarantee
-/// - Coalesces rapid button bursts (leading + trailing dispatch) so Google TV doesn't drop commands
+/// Uses receiver-specific volume rules:
+/// - **Google TV / Android TV**: discrete +1% / -1% (or 1 native TV step if coarser than 1%)
+///   relative stepping on both in-app +/- buttons and physical iPhone volume buttons, with a
+///   neutral iOS midpoint anchor (`0.50`) so continuous 1% presses never hit 0%/100% rails or
+///   force 5% / 6.25% jumps.
+/// - **Chromecast / speakers**: bidirectional 1:1 volume sync with ~5% UI button steps aligned
+///   to the receiver's `stepInterval`, converging both UI and iOS volume to the receiver's settled value.
+///
+/// Handles CastV2 quirks across both profiles:
+/// - Coalesces rapid button bursts (leading + trailing dispatch) so TVs don't drop commands
 /// - Fences off stale / out-of-order `RECEIVER_STATUS` echoes during in-flight adjustments
-/// - Runs post-settle `GET_STATUS` verification with automatic single retry if Google TV dropped a step
-/// - Authoritatively converges both SafariCast UI and iOS device volume to the TV's settled value
+/// - Runs post-settle `GET_STATUS` verification with automatic single retry if a command is dropped
 /// - Consumes queued programmatic KVO echoes and guards audio route changes (e.g., connecting AirPods)
 /// - Preserves & restores the user's pre-cast iOS device volume when casting ends (including deferred restore after background finish)
 @MainActor
 final class HardwareVolumeSyncController {
+    static let googleTVNeutralAnchor: Double = 0.50
+    private static let googleTVReanchorLowEdge: Float = 0.15
+    private static let googleTVReanchorHighEdge: Float = 0.85
+    private static let googleTVAnchorTolerance: Double = 0.04
+
     struct TimingConfiguration {
         var coalesceInterval: TimeInterval = 0.10
         var settleVerifyDelay: TimeInterval = 0.45
@@ -254,6 +265,11 @@ final class HardwareVolumeSyncController {
     // Session & capability state
     private(set) var isCastingActive: Bool = false
     private(set) var isConnectedToTV: Bool = false
+    private(set) var configuredVolumeProfile: CastVolumeProfile = .chromecast
+    private var inferredGoogleTVFromStatus: Bool = false
+    private var hasReportedStepIntervalOnSession: Bool = false
+    private var deviceSupportsVideo: Bool = true
+    private var deviceIsSmartDisplay: Bool = false
     private(set) var confirmedTVLevel: Double = 0.7
     private(set) var confirmedTVMuted: Bool = false
     private(set) var stepInterval: Double = 0.05
@@ -297,8 +313,12 @@ final class HardwareVolumeSyncController {
         pendingTargetMuted ?? confirmedTVMuted
     }
 
+    var effectiveVolumeProfile: CastVolumeProfile {
+        (configuredVolumeProfile == .googleTV || inferredGoogleTVFromStatus) ? .googleTV : .chromecast
+    }
+
     var uiStepIncrement: Double {
-        CastVolumeStatus.uiButtonStep(for: stepInterval)
+        CastVolumeStatus.uiButtonStep(for: stepInterval, profile: effectiveVolumeProfile)
     }
 
     init(
@@ -331,6 +351,9 @@ final class HardwareVolumeSyncController {
     func updateSessionState(
         isCastingActive: Bool,
         isConnected: Bool,
+        volumeProfile: CastVolumeProfile? = nil,
+        deviceSupportsVideo: Bool? = nil,
+        deviceIsSmartDisplay: Bool? = nil,
         resetTVVolume: Bool = false,
         restoreDeviceVolumeOnEnd: Bool = true
     ) {
@@ -340,12 +363,31 @@ final class HardwareVolumeSyncController {
         self.isCastingActive = isCastingActive
         self.isConnectedToTV = isConnected
 
+        if let deviceSupportsVideo {
+            self.deviceSupportsVideo = deviceSupportsVideo
+            if !deviceSupportsVideo {
+                inferredGoogleTVFromStatus = false
+            }
+        }
+        if let deviceIsSmartDisplay {
+            self.deviceIsSmartDisplay = deviceIsSmartDisplay
+            if deviceIsSmartDisplay {
+                inferredGoogleTVFromStatus = false
+            }
+        }
+        if let volumeProfile, volumeProfile != configuredVolumeProfile {
+            configuredVolumeProfile = volumeProfile
+            inferredGoogleTVFromStatus = false
+        }
+
         if resetTVVolume {
             cancelPendingWorkItems()
             clearPendingCommandState()
+            inferredGoogleTVFromStatus = false
+            hasReportedStepIntervalOnSession = false
             hasReceivedTVVolume = false
             controlType = .unknown
-            stepInterval = 0.05
+            stepInterval = (effectiveVolumeProfile == .googleTV) ? 0.01 : 0.05
             lastSyncedTVLevelToDevice = nil
             hardwareInteractionCooldownUntil = .distantPast
             routeChangeSuppressUntil = .distantPast
@@ -367,6 +409,9 @@ final class HardwareVolumeSyncController {
                 }
                 // Wait for a fresh RECEIVER_STATUS instead of yanking the phone to a stale pre-stop TV volume.
                 hasReceivedTVVolume = false
+                hasReportedStepIntervalOnSession = false
+                inferredGoogleTVFromStatus = false
+                stepInterval = (effectiveVolumeProfile == .googleTV) ? 0.01 : 0.05
                 lastSyncedTVLevelToDevice = nil
                 backend.startObserving()
                 if isConnected {
@@ -433,10 +478,17 @@ final class HardwareVolumeSyncController {
         }
         guard isConnectedToTV else { return }
         _ = onRequestReceiverStatus?()
-        if hasReceivedTVVolume && controlType.isAdjustable && pendingTargetLevel == nil {
-            let currentDevice = Double(backend.currentVolume)
-            if abs(currentDevice - confirmedTVLevel) > 0.005 {
-                scheduleOrApplyDeviceVolumeSync(targetLevel: confirmedTVLevel, immediate: true, force: true)
+        if hasReceivedTVVolume && controlType.isAdjustable {
+            if effectiveVolumeProfile == .googleTV {
+                let currentDevice = Double(backend.currentVolume)
+                if abs(currentDevice - Self.googleTVNeutralAnchor) > Self.googleTVAnchorTolerance {
+                    scheduleOrApplyDeviceVolumeSync(targetLevel: Self.googleTVNeutralAnchor, immediate: true, force: true)
+                }
+            } else if pendingTargetLevel == nil {
+                let currentDevice = Double(backend.currentVolume)
+                if abs(currentDevice - confirmedTVLevel) > 0.005 {
+                    scheduleOrApplyDeviceVolumeSync(targetLevel: confirmedTVLevel, immediate: true, force: true)
+                }
             }
         }
     }
@@ -446,8 +498,31 @@ final class HardwareVolumeSyncController {
     func handleReceiverVolume(_ status: CastVolumeStatus) {
         let now = clock()
         let cleanedLevel = CastVolumeStatus.cleanFloat32Noise(status.level)
-        let normalizedStep = CastVolumeStatus.normalizedStepInterval(status.stepInterval)
+        let reportedStep = status.hasReportedStepInterval ? CastVolumeStatus.normalizedStepInterval(status.stepInterval) : nil
         let wasUnknown = !hasReceivedTVVolume
+
+        if configuredVolumeProfile == .chromecast,
+           deviceSupportsVideo,
+           !deviceIsSmartDisplay,
+           status.controlType == .master,
+           let reportedStep,
+           reportedStep <= 0.015 {
+            inferredGoogleTVFromStatus = true
+        }
+
+        let activeProfile = effectiveVolumeProfile
+        let normalizedStep: Double
+        if let reportedStep {
+            hasReportedStepIntervalOnSession = true
+            normalizedStep = reportedStep
+        } else if hasReportedStepIntervalOnSession {
+            // Preserve previously reported stepInterval across partial RECEIVER_STATUS frames that omit it.
+            normalizedStep = stepInterval
+        } else if activeProfile == .googleTV {
+            normalizedStep = 0.01
+        } else {
+            normalizedStep = 0.05
+        }
 
         stepInterval = normalizedStep
         controlType = status.controlType
@@ -486,7 +561,8 @@ final class HardwareVolumeSyncController {
         if hasPendingCommand {
             let targetLevel = pendingTargetLevel ?? confirmedTVLevel
             let targetMuted = pendingTargetMuted ?? confirmedTVMuted
-            let tolerance = max(stepInterval * 0.6, 0.011)
+            // Keep tolerance strictly below half a step so a dropped 1% Google TV command is never mistaken for a match.
+            let tolerance = max(0.0025, stepInterval * 0.45)
             let levelMatches = (pendingTargetLevel == nil) || abs(cleanedLevel - targetLevel) <= tolerance
             let muteMatches = (pendingTargetMuted == nil) || (status.isMuted == targetMuted)
 
@@ -500,7 +576,11 @@ final class HardwareVolumeSyncController {
                     clearPendingCommandState()
                     onVolumeStateUpdated?(cleanedLevel, status.isMuted, stepInterval, controlType, true, false)
                     if isCastingActive {
-                        scheduleOrApplyDeviceVolumeSync(targetLevel: cleanedLevel, immediate: false, force: true)
+                        scheduleOrApplyDeviceVolumeSync(
+                            targetLevel: desiredDeviceSyncLevel(for: cleanedLevel),
+                            immediate: false,
+                            force: true
+                        )
                     }
                     return
                 }
@@ -517,14 +597,18 @@ final class HardwareVolumeSyncController {
                 }
 
                 // Even after retry, TV authoritatively insists on this value (clamped, coarser internal
-                // steps, or user adjusted TV remote). Converge BOTH UI and iPhone to TV ground truth!
+                // steps, or user adjusted TV remote). Converge UI (and Chromecast device sync) to TV ground truth!
                 confirmedTVLevel = cleanedLevel
                 confirmedTVMuted = status.isMuted
                 clearPendingCommandState()
                 onLog?("[VolumeSync] Converged device & UI to TV volume \(Self.percent(cleanedLevel))%\(status.isMuted ? " (muted)" : "")")
                 onVolumeStateUpdated?(cleanedLevel, status.isMuted, stepInterval, controlType, true, false)
                 if isCastingActive {
-                    scheduleOrApplyDeviceVolumeSync(targetLevel: cleanedLevel, immediate: false, force: true)
+                    scheduleOrApplyDeviceVolumeSync(
+                        targetLevel: desiredDeviceSyncLevel(for: cleanedLevel),
+                        immediate: false,
+                        force: true
+                    )
                 }
                 return
             }
@@ -542,7 +626,11 @@ final class HardwareVolumeSyncController {
                     }
                     onVolumeStateUpdated?(cleanedLevel, status.isMuted, stepInterval, controlType, true, false)
                     if isCastingActive {
-                        scheduleOrApplyDeviceVolumeSync(targetLevel: cleanedLevel, immediate: false, force: true)
+                        scheduleOrApplyDeviceVolumeSync(
+                            targetLevel: desiredDeviceSyncLevel(for: cleanedLevel),
+                            immediate: false,
+                            force: true
+                        )
                     }
                 }
                 // If Google TV echoed a stale pre-change value on the direct reply, hold our target
@@ -571,14 +659,25 @@ final class HardwareVolumeSyncController {
 
         if isCastingActive {
             let currentDevice = Double(backend.currentVolume)
-            let tvChangedSinceLastSync = lastSyncedTVLevelToDevice.map { abs(cleanedLevel - $0) > 0.002 } ?? true
-            let deviceDriftedMaterially = abs(currentDevice - cleanedLevel) > 0.035
-            if wasUnknown || tvChangedSinceLastSync || deviceDriftedMaterially {
-                scheduleOrApplyDeviceVolumeSync(
-                    targetLevel: cleanedLevel,
-                    immediate: wasUnknown || tvChangedSinceLastSync,
-                    force: wasUnknown || tvChangedSinceLastSync
-                )
+            if activeProfile == .googleTV {
+                let needsAnchor = wasUnknown || abs(currentDevice - Self.googleTVNeutralAnchor) > Self.googleTVAnchorTolerance
+                if needsAnchor {
+                    scheduleOrApplyDeviceVolumeSync(
+                        targetLevel: Self.googleTVNeutralAnchor,
+                        immediate: wasUnknown,
+                        force: wasUnknown
+                    )
+                }
+            } else {
+                let tvChangedSinceLastSync = lastSyncedTVLevelToDevice.map { abs(cleanedLevel - $0) > 0.002 } ?? true
+                let deviceDriftedMaterially = abs(currentDevice - cleanedLevel) > 0.035
+                if wasUnknown || tvChangedSinceLastSync || deviceDriftedMaterially {
+                    scheduleOrApplyDeviceVolumeSync(
+                        targetLevel: cleanedLevel,
+                        immediate: wasUnknown || tvChangedSinceLastSync,
+                        force: wasUnknown || tvChangedSinceLastSync
+                    )
+                }
             }
         }
     }
@@ -598,7 +697,11 @@ final class HardwareVolumeSyncController {
         // Ignore route-switch jumps (e.g. AirPods connecting/disconnecting) so we never blast the TV
         if now < routeChangeSuppressUntil {
             lastObservedDeviceVolume = clamped
-            scheduleOrApplyDeviceVolumeSync(targetLevel: effectiveVolumeLevel, immediate: false, force: true)
+            scheduleOrApplyDeviceVolumeSync(
+                targetLevel: desiredDeviceSyncLevel(for: effectiveVolumeLevel),
+                immediate: false,
+                force: true
+            )
             return
         }
 
@@ -623,12 +726,14 @@ final class HardwareVolumeSyncController {
         // Determine baseline: if a foreground programmatic write was still pending when the user
         // pressed a button and iOS coalesced the KVO delivery, anchor to the pending write target
         // rather than the stale pre-write volume so button direction never inverts.
+        // Only clear pendingProgrammaticWrites if we actually anchored to the coalesced write;
+        // otherwise keep the write queued so its delayed echo is still consumed when it arrives.
         var prevDevice = lastObservedDeviceVolume
         if backend.isApplicationActive, let pendingWrite = pendingProgrammaticWrites.last {
             if abs(clamped - pendingWrite.target) < abs(clamped - prevDevice) {
                 prevDevice = pendingWrite.target
+                pendingProgrammaticWrites.removeAll()
             }
-            pendingProgrammaticWrites.removeAll()
         }
 
         lastObservedDeviceVolume = clamped
@@ -638,9 +743,44 @@ final class HardwareVolumeSyncController {
         hasModifiedDeviceVolume = true
         let baseTV = effectiveVolumeLevel
 
-        // Decide absolute vs relative mapping BEFORE clamping 0.0/1.0 so a background-diverged
-        // single hardware press hitting 0.0 or 1.0 applies a relative step instead of slamming
-        // the TV to 0% or blasting it to 100%!
+        // Google TV profile: dedicated relative 1%-per-press (or 1 native TV step) remote behavior
+        // instead of 1:1 iOS volume sync / 5% jumps.
+        if effectiveVolumeProfile == .googleTV {
+            let step = uiStepIncrement
+            let direction: Double = rawDelta > 0 ? 1.0 : -1.0
+            let desiredRaw = min(1.0, max(0.0, baseTV + direction * step))
+            var quantized = CastVolumeStatus.quantize(desiredRaw, stepInterval: stepInterval)
+            if rawDelta > 0 && baseTV < 1.0 - 0.0005 && quantized <= baseTV + 0.0005 {
+                quantized = CastVolumeStatus.quantize(min(1.0, baseTV + step), stepInterval: stepInterval)
+            } else if rawDelta < 0 && baseTV > 0.0005 && quantized >= baseTV - 0.0005 {
+                quantized = CastVolumeStatus.quantize(max(0.0, baseTV - step), stepInterval: stepInterval)
+            }
+
+            let shouldUnmute = (rawDelta > 0 && effectiveIsMuted)
+            hardwareInteractionCooldownUntil = now.addingTimeInterval(timing.hardwareInteractionCooldown)
+            deviceConvergeWorkItem?.cancel()
+            deviceConvergeWorkItem = nil
+
+            applyLocalCommand(
+                targetLevel: quantized,
+                targetMuted: shouldUnmute ? false : nil,
+                syncDeviceImmediately: false,
+                showHUD: true
+            )
+
+            // Re-anchor immediately if approaching iOS 0.0/1.0 rails in foreground so continuous
+            // 1% presses never stall; otherwise re-anchor silently after the interaction burst settles.
+            if backend.isApplicationActive && (clamped <= Self.googleTVReanchorLowEdge || clamped >= Self.googleTVReanchorHighEdge) {
+                applyDeviceVolumeWriteNow(targetLevel: Self.googleTVNeutralAnchor, force: true)
+            } else {
+                scheduleOrApplyDeviceVolumeSync(targetLevel: Self.googleTVNeutralAnchor, immediate: false, force: false)
+            }
+            return
+        }
+
+        // Chromecast profile: decide absolute vs relative mapping BEFORE clamping 0.0/1.0 so a
+        // background-diverged single hardware press hitting 0.0 or 1.0 applies a relative step
+        // instead of slamming the TV to 0% or blasting it to 100%!
         let wasSyncedBeforePress = abs(Double(prevDevice) - baseTV) <= max(stepInterval, 0.045)
         let isHardwareStepDelta = abs(rawDelta) <= 0.14
         let useAbsoluteMapping = wasSyncedBeforePress || !isHardwareStepDelta
@@ -685,37 +825,41 @@ final class HardwareVolumeSyncController {
         let now = clock()
         routeChangeSuppressUntil = now.addingTimeInterval(timing.routeChangeSuppressionWindow)
         lastObservedDeviceVolume = backend.currentVolume
-        scheduleOrApplyDeviceVolumeSync(targetLevel: effectiveVolumeLevel, immediate: false, force: true)
+        scheduleOrApplyDeviceVolumeSync(
+            targetLevel: desiredDeviceSyncLevel(for: effectiveVolumeLevel),
+            immediate: false,
+            force: true
+        )
     }
 
     // MARK: - Outbound In-App Volume Controls
 
     func setVolumeFromUI(_ level: Double) {
-        guard controlType.isAdjustable else { return }
+        guard isConnectedToTV, hasReceivedTVVolume, controlType.isAdjustable else { return }
         let quantized = CastVolumeStatus.quantize(level, stepInterval: stepInterval)
         applyLocalCommand(
             targetLevel: quantized,
             targetMuted: nil,
-            syncDeviceImmediately: isCastingActive,
+            syncDeviceImmediately: isCastingActive && effectiveVolumeProfile == .chromecast,
             showHUD: false
         )
     }
 
     func stepVolumeFromUI(delta: Double) {
-        guard controlType.isAdjustable else { return }
+        guard isConnectedToTV, hasReceivedTVVolume, controlType.isAdjustable else { return }
         guard abs(delta) > 0.0001 else { return }
         let base = effectiveVolumeLevel
         var target = CastVolumeStatus.quantize(min(1.0, max(0.0, base + delta)), stepInterval: stepInterval)
-        if delta > 0 && target <= base + 0.0005 {
+        if delta > 0 && base < 1.0 - 0.0005 && target <= base + 0.0005 {
             target = CastVolumeStatus.quantize(min(1.0, base + stepInterval), stepInterval: stepInterval)
-        } else if delta < 0 && target >= base - 0.0005 {
+        } else if delta < 0 && base > 0.0005 && target >= base - 0.0005 {
             target = CastVolumeStatus.quantize(max(0.0, base - stepInterval), stepInterval: stepInterval)
         }
         let shouldUnmute = (delta > 0 && effectiveIsMuted)
         applyLocalCommand(
             targetLevel: target,
             targetMuted: shouldUnmute ? false : nil,
-            syncDeviceImmediately: isCastingActive,
+            syncDeviceImmediately: isCastingActive && effectiveVolumeProfile == .chromecast,
             showHUD: false
         )
     }
@@ -727,7 +871,7 @@ final class HardwareVolumeSyncController {
     }
 
     func toggleMuteFromUI() {
-        guard controlType.isAdjustable else { return }
+        guard isConnectedToTV, hasReceivedTVVolume, controlType.isAdjustable else { return }
         let nextMuted = !effectiveIsMuted
         applyLocalCommand(
             targetLevel: nil,
@@ -808,9 +952,37 @@ final class HardwareVolumeSyncController {
         DispatchQueue.main.asyncAfter(deadline: .now() + verifyDelay, execute: work)
     }
 
-    private func scheduleOrApplyDeviceVolumeSync(targetLevel: Double, immediate: Bool, force: Bool = false) {
-        guard isCastingActive, controlType.isAdjustable else { return }
+    private func desiredDeviceSyncLevel(for tvLevel: Double) -> Double {
+        effectiveVolumeProfile == .googleTV ? Self.googleTVNeutralAnchor : tvLevel
+    }
+
+    private func applyDeviceVolumeWriteNow(targetLevel: Double, force: Bool) {
+        // iOS ignores MPVolumeView slider writes while backgrounded; never queue phantom
+        // programmatic echo entries that could swallow real Lock Screen hardware button presses.
+        guard isCastingActive, controlType.isAdjustable, backend.isApplicationActive else { return }
         let clampedFloat = Float(min(1.0, max(0.0, targetLevel)))
+        let currentNow = clock()
+        let currentDevice = backend.currentVolume
+        let threshold: Float = (effectiveVolumeProfile == .googleTV)
+            ? Float(Self.googleTVAnchorTolerance)
+            : (force ? 0.002 : 0.005)
+        lastSyncedTVLevelToDevice = targetLevel
+        guard abs(currentDevice - clampedFloat) > threshold else {
+            lastObservedDeviceVolume = currentDevice
+            return
+        }
+        if savedPreCastDeviceVolume == nil {
+            savedPreCastDeviceVolume = currentDevice
+        }
+        hasModifiedDeviceVolume = true
+        recordProgrammaticWrite(clampedFloat, now: currentNow)
+        backend.setSystemVolume(clampedFloat)
+        // Reflect actual backend volume (stays unchanged if iOS ignored the write in background)
+        lastObservedDeviceVolume = backend.currentVolume
+    }
+
+    private func scheduleOrApplyDeviceVolumeSync(targetLevel: Double, immediate: Bool, force: Bool = false) {
+        guard isCastingActive, controlType.isAdjustable, backend.isApplicationActive else { return }
         let now = clock()
 
         let applyNow: () -> Void = { [weak self] in
@@ -822,21 +994,7 @@ final class HardwareVolumeSyncController {
                 self.scheduleDeferredDeviceSync(level: targetLevel, delay: remaining, force: force)
                 return
             }
-            let currentDevice = self.backend.currentVolume
-            let threshold: Float = force ? 0.002 : 0.005
-            self.lastSyncedTVLevelToDevice = targetLevel
-            guard abs(currentDevice - clampedFloat) > threshold else {
-                self.lastObservedDeviceVolume = currentDevice
-                return
-            }
-            if self.savedPreCastDeviceVolume == nil {
-                self.savedPreCastDeviceVolume = currentDevice
-            }
-            self.hasModifiedDeviceVolume = true
-            self.recordProgrammaticWrite(clampedFloat, now: currentNow)
-            self.backend.setSystemVolume(clampedFloat)
-            // Reflect actual backend volume (stays unchanged if iOS ignored the write in background)
-            self.lastObservedDeviceVolume = self.backend.currentVolume
+            self.applyDeviceVolumeWriteNow(targetLevel: targetLevel, force: force)
         }
 
         deviceConvergeWorkItem?.cancel()
@@ -855,8 +1013,8 @@ final class HardwareVolumeSyncController {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.deviceConvergeWorkItem = nil
-            // Use the latest authoritative/pending volume rather than a stale captured value
-            let latestTarget = self.pendingTargetLevel ?? self.confirmedTVLevel
+            // Use the latest authoritative/pending volume (or neutral midpoint for Google TV)
+            let latestTarget = self.desiredDeviceSyncLevel(for: self.pendingTargetLevel ?? self.confirmedTVLevel)
             self.scheduleOrApplyDeviceVolumeSync(targetLevel: latestTarget, immediate: true, force: force)
         }
         deviceConvergeWorkItem = work
@@ -865,12 +1023,22 @@ final class HardwareVolumeSyncController {
 
     private func recordProgrammaticWrite(_ target: Float, now: Date) {
         pruneExpiredProgrammaticWrites(now: now)
-        pendingProgrammaticWrites.append(
-            PendingProgrammaticWrite(
+        let expiry = now.addingTimeInterval(timing.programmaticEchoWindow)
+        // Collapse consecutive writes to the same target (e.g. rapid rail re-anchors to 0.50)
+        // because IOSHardwareVolumeBackend supersedes earlier writes and delivers only one KVO echo.
+        if let last = pendingProgrammaticWrites.last, abs(last.target - target) <= 0.005 {
+            pendingProgrammaticWrites[pendingProgrammaticWrites.count - 1] = PendingProgrammaticWrite(
                 target: target,
-                expiresAt: now.addingTimeInterval(timing.programmaticEchoWindow)
+                expiresAt: expiry
             )
-        )
+        } else {
+            pendingProgrammaticWrites.append(
+                PendingProgrammaticWrite(
+                    target: target,
+                    expiresAt: expiry
+                )
+            )
+        }
         if pendingProgrammaticWrites.count > 8 {
             pendingProgrammaticWrites.removeFirst(pendingProgrammaticWrites.count - 8)
         }

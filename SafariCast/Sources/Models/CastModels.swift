@@ -518,6 +518,38 @@ struct CastDevice: Identifiable, Hashable {
         self.supportsVideo = supportsVideo
     }
 
+    /// True for Cast smart displays (e.g. Nest Hub / Home Hub), which are not Google TVs.
+    var isSmartDisplay: Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("nest hub") || lower.contains("home hub") || lower.contains("smart display")
+    }
+
+    /// True when the receiver is a Google TV / Android TV television or streaming box
+    /// rather than a classic Chromecast dongle, smart display, or audio-only Cast speaker.
+    var isGoogleTV: Bool {
+        guard supportsVideo else { return false }
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if isSmartDisplay { return false }
+
+        if lower.contains("google tv") || lower.contains("googletv") ||
+            lower.contains("android tv") || lower.contains("androidtv") ||
+            lower.contains("tv streamer") || lower.contains("chromecast hd") ||
+            lower.contains("bravia") || lower.contains("shield") {
+            return true
+        }
+
+        if lower.contains("chromecast") || lower == "google cast" || lower.contains("eureka") {
+            return false
+        }
+
+        return true
+    }
+
+    var volumeProfile: CastVolumeProfile {
+        isGoogleTV ? .googleTV : .chromecast
+    }
+
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
@@ -547,6 +579,16 @@ enum CastPlayerState: String {
     }
 }
 
+enum CastVolumeProfile: Equatable {
+    /// Classic Chromecasts (Ultra, Gen 1–3), smart displays, and Cast speakers:
+    /// bidirectional iOS <-> Cast volume sync with ~5% UI button steps aligned to receiver stepInterval.
+    case chromecast
+    /// Google TV / Android TV televisions and boxes:
+    /// discrete +1% / -1% (or 1 native TV step if coarser than 1%) relative volume stepping
+    /// for both in-app remote buttons and hardware volume buttons, without 5% jumps or 1:1 iOS slider sync.
+    case googleTV
+}
+
 enum CastVolumeControlType: String, Equatable {
     case master = "master"
     case attenuation = "attenuation"
@@ -567,6 +609,8 @@ struct CastVolumeStatus: Equatable {
     var isKnown: Bool = false
     /// CastV2 `requestId` of the `RECEIVER_STATUS` message (`0` for unsolicited broadcasts).
     var requestId: Int = 0
+    /// True when the receiver explicitly included `stepInterval` in `RECEIVER_STATUS.volume`.
+    var hasReportedStepInterval: Bool = true
 
     /// Cleans IEEE-754 Float32-widened-to-Double noise emitted by Cast receivers
     /// (e.g. `0.6000000238418579` -> `0.6`, `0.23999999463558197` -> `0.24`)
@@ -599,16 +643,27 @@ struct CastVolumeStatus: Equatable {
         return cleanFloat32Noise(snapped)
     }
 
-    /// Step increment used for in-app +/- buttons: ~5% aligned cleanly to the TV's step grid
-    /// so every button tap lands on a real TV volume step (e.g. 0.05 on 100-step BRAVIA,
-    /// 0.04 on 25-step Chromecast, 0.05 on 20-step Ultra, ~0.0667 on 15-step Android TV).
-    static func uiButtonStep(for stepInterval: Double) -> Double {
+    /// Step increment used for remote volume up/down controls:
+    /// - Google TV: 1% (`0.01`) per press, or 1 native TV step if the TV's `stepInterval` is coarser
+    ///   (e.g. `0.01` on 100-step BRAVIA / Google TV, `0.04` on 25-step Google TV).
+    /// - Chromecast / speakers: ~5% aligned cleanly to the receiver's step grid
+    ///   (e.g. `0.05` on 20-step Ultra, `0.04` on 25-step Chromecast, `0.06` on 50-step Nest Audio).
+    static func uiButtonStep(for stepInterval: Double, profile: CastVolumeProfile = .chromecast) -> Double {
         let step = normalizedStepInterval(stepInterval)
-        if step >= 0.04 {
-            return step
+        switch profile {
+        case .googleTV:
+            if step >= 0.01 {
+                return step
+            }
+            let multiple = max(1.0, (0.01 / step).rounded())
+            return cleanFloat32Noise(min(0.2, multiple * step))
+        case .chromecast:
+            if step >= 0.04 {
+                return step
+            }
+            let multiple = max(1.0, (0.05 / step).rounded())
+            return cleanFloat32Noise(min(0.2, multiple * step))
         }
-        let multiple = max(1.0, (0.05 / step).rounded())
-        return cleanFloat32Noise(min(0.2, multiple * step))
     }
 }
 

@@ -865,7 +865,8 @@ final class CastClient {
                 let msgRequestId = (json["requestId"] as? NSNumber)?.intValue ?? 0
                 var volumeSnapshot: CastVolumeStatus?
                 if let volume = status["volume"] as? [String: Any] {
-                    if let rawStep = (volume["stepInterval"] as? NSNumber)?.doubleValue {
+                    let rawStep = (volume["stepInterval"] as? NSNumber)?.doubleValue
+                    if let rawStep {
                         latestStatus.volumeStepInterval = CastVolumeStatus.normalizedStepInterval(rawStep)
                     }
                     if let level = (volume["level"] as? NSNumber)?.doubleValue {
@@ -884,7 +885,8 @@ final class CastClient {
                         stepInterval: latestStatus.volumeStepInterval,
                         controlType: latestStatus.volumeControlType,
                         isKnown: true,
-                        requestId: msgRequestId
+                        requestId: msgRequestId,
+                        hasReportedStepInterval: rawStep != nil
                     )
                 }
                 if let apps = status["applications"] as? [[String: Any]],

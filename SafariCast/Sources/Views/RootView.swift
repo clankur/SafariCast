@@ -832,6 +832,7 @@ struct RootView: View {
                     .allowsHitTesting(false)
 
                     if !isFixedVolume {
+                        let controlsReady = controller.isConnected && controller.mediaStatus.hasReceivedVolume
                         HStack(spacing: 8) {
                             Button { controller.toggleMute() } label: {
                                 Image(systemName: controller.mediaStatus.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -862,6 +863,8 @@ struct RootView: View {
                             .accessibilityLabel("Volume Up")
                         }
                         .buttonStyle(.plain)
+                        .disabled(!controlsReady)
+                        .opacity(controlsReady ? 1.0 : 0.45)
                     }
                 }
                 .padding(.horizontal, 12)
