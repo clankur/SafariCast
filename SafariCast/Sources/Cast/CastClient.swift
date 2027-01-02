@@ -300,7 +300,9 @@ final class CastClient {
         subtitles: [(id: Int, url: String, label: String, language: String)],
         subtitleStyle: [String: Any]? = nil,
         startTime: Double = 0,
-        streamType: String = "BUFFERED"
+        streamType: String = "BUFFERED",
+        hlsSegmentFormat: String? = nil,
+        hlsVideoSegmentFormat: String? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -348,6 +350,12 @@ final class CastClient {
                         "streamType": streamType,
                         "metadata": metadata
                     ]
+                    if let hlsSegmentFormat, !hlsSegmentFormat.isEmpty {
+                        media["hlsSegmentFormat"] = hlsSegmentFormat
+                    }
+                    if let hlsVideoSegmentFormat, !hlsVideoSegmentFormat.isEmpty {
+                        media["hlsVideoSegmentFormat"] = hlsVideoSegmentFormat
+                    }
                     var activeIds: [Int] = []
                     media["textTrackStyle"] = subtitleStyle ?? SubtitleStylePreset.cinema.castTextTrackStyle()
                     if !subtitles.isEmpty {

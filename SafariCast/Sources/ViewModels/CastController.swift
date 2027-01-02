@@ -1139,6 +1139,7 @@ final class CastController: ObservableObject {
         inFlightLoadIsAutoResume = isAutoResume
         let castTitle = skipEngine.enrichedTitle(fallback: payload.displayTitle)
         let castArtwork = skipEngine.enrichedArtworkURL(fallback: payload.artworkURL)
+        let isFMP4HLS = payload.isHLS && (payload.inlineManifest?.contains("#EXT-X-MAP:") == true)
         client.loadMedia(
             contentURL: finalURL,
             contentType: payload.inferredContentType,
@@ -1146,7 +1147,9 @@ final class CastController: ObservableObject {
             artworkURL: castArtwork,
             subtitles: resolvedSubs,
             subtitleStyle: subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale),
-            startTime: startTime
+            startTime: startTime,
+            hlsSegmentFormat: isFMP4HLS ? "fmp4" : nil,
+            hlsVideoSegmentFormat: isFMP4HLS ? "fmp4" : nil
         )
 
         keepAlive.start(

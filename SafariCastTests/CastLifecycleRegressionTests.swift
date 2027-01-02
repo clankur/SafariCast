@@ -1323,4 +1323,42 @@ final class CastLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(statuses.first?.playerState, .buffering)
         XCTAssertEqual(statuses.first?.mediaSessionId, 5)
     }
+
+    func testLoadMediaIncludesFMP4SegmentFormatsWhenSpecifiedAndOmitsWhenNil() {
+        let client = CastClient()
+        var sentPayloads: [[String: Any]] = []
+        client.testSendInterceptor = { _, _, payload in
+            if (payload["type"] as? String) == "LOAD" {
+                sentPayloads.append(payload)
+            }
+        }
+        establishActiveDefaultMediaSession(on: client, transportId: "tid-1", sessionId: "sess-1", mediaSessionId: 1)
+
+        client.loadMedia(
+            contentURL: "https://cdn.example/fmp4.m3u8",
+            contentType: "application/x-mpegurl",
+            title: "4K fMP4 Test",
+            subtitles: [],
+            startTime: 0,
+            hlsSegmentFormat: "fmp4",
+            hlsVideoSegmentFormat: "fmp4"
+        )
+        client.loadMedia(
+            contentURL: "https://cdn.example/ts.m3u8",
+            contentType: "application/x-mpegurl",
+            title: "TS Test",
+            subtitles: [],
+            startTime: 0
+        )
+        client.flushQueueForTesting()
+
+        XCTAssertEqual(sentPayloads.count, 2)
+        let fmp4Media = sentPayloads[0]["media"] as? [String: Any]
+        XCTAssertEqual(fmp4Media?["hlsSegmentFormat"] as? String, "fmp4")
+        XCTAssertEqual(fmp4Media?["hlsVideoSegmentFormat"] as? String, "fmp4")
+
+        let tsMedia = sentPayloads[1]["media"] as? [String: Any]
+        XCTAssertNil(tsMedia?["hlsSegmentFormat"])
+        XCTAssertNil(tsMedia?["hlsVideoSegmentFormat"])
+    }
 }
