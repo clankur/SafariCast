@@ -462,6 +462,18 @@ final class SubtitleAndAudioProxyTests: XCTestCase {
         let sharePlay = initial.strippedForSharePlay()
         XCTAssertNil(sharePlay.cookies)
         XCTAssertTrue(sharePlay.qualityTracks?.allSatisfy { $0.inlineManifest == nil } == true)
+
+        // Automatic quality step-down chain on LOAD_FAILED (e.g. 4K H.264 Level 5.1 unsupported on TV -> 1080p -> 720p -> nil)
+        var failed = Set<String>()
+        let step1 = CastController.nextFallbackQualityTrack(for: initial, failedURLs: failed)
+        XCTAssertEqual(step1?.label, "1080p")
+        failed.insert(initial.url)
+        let after1 = initial.withSelectedQuality(step1!)
+        let step2 = CastController.nextFallbackQualityTrack(for: after1, failedURLs: failed)
+        XCTAssertEqual(step2?.label, "720p")
+        failed.insert(after1.url)
+        let after2 = after1.withSelectedQuality(step2!)
+        XCTAssertNil(CastController.nextFallbackQualityTrack(for: after2, failedURLs: failed), "Must stop cleanly after exhausting lower tiers")
     }
 
     func testNonInlineChildHLSQualitySwitchSynthesizesMasterToPreserveSeparateAudioTracks() throws {
