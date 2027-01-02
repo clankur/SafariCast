@@ -106,6 +106,28 @@ struct AudioTrackSource: Codable, Identifiable, Hashable {
     let inlineManifest: String?
 }
 
+struct VideoQualityTrack: Codable, Identifiable, Hashable {
+    var id: String { url }
+    let url: String
+    let label: String
+    let width: Int?
+    let height: Int?
+    let bandwidth: Int?
+    let inlineManifest: String?
+
+    var detailText: String? {
+        var parts: [String] = []
+        if let w = width, let h = height, w > 0, h > 0 {
+            parts.append("\(w)×\(h)")
+        }
+        if let bw = bandwidth, bw > 0 {
+            let mbps = Double(bw) / 1_000_000.0
+            parts.append(mbps >= 1.0 ? String(format: "%.1f Mbps", mbps) : "\(bw / 1000) kbps")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " • ")
+    }
+}
+
 struct CastAudioTrack: Identifiable, Hashable {
     let id: Int
     let name: String
@@ -194,6 +216,7 @@ struct CastPayload: Codable, Hashable {
     let cookies: String?
     let subtitles: [SubtitleTrack]?
     let audioTracks: [AudioTrackSource]?
+    let qualityTracks: [VideoQualityTrack]?
     let duration: Double?
     let resolution: String?
     let deviceId: String?
@@ -214,6 +237,7 @@ struct CastPayload: Codable, Hashable {
         cookies: String?,
         subtitles: [SubtitleTrack]?,
         audioTracks: [AudioTrackSource]?,
+        qualityTracks: [VideoQualityTrack]? = nil,
         duration: Double?,
         resolution: String?,
         deviceId: String?,
@@ -233,6 +257,7 @@ struct CastPayload: Codable, Hashable {
         self.cookies = cookies
         self.subtitles = subtitles
         self.audioTracks = audioTracks
+        self.qualityTracks = qualityTracks
         self.duration = duration
         self.resolution = resolution
         self.deviceId = deviceId
@@ -259,6 +284,7 @@ struct CastPayload: Codable, Hashable {
             cookies: cookies,
             subtitles: subtitles,
             audioTracks: audioTracks,
+            qualityTracks: qualityTracks,
             duration: duration,
             resolution: resolution,
             deviceId: id,
@@ -271,9 +297,117 @@ struct CastPayload: Codable, Hashable {
         )
     }
 
-    /// Strips sensitive browser cookies before sharing a stream payload with other FaceTime participants.
+    /// Switches the active video stream to a different quality tier while preserving cached inline manifests
+    /// across all tiers so switching up and down remains lossless even on IP-locked hosts.
+    func withSelectedQuality(_ target: VideoQualityTrack) -> CastPayload {
+        let currentBase = url.components(separatedBy: "#").first ?? url
+        let targetBase = target.url.components(separatedBy: "#").first ?? target.url
+        let nextInline: String? = (targetBase == currentBase)
+            ? (inlineManifest ?? target.inlineManifest)
+            : target.inlineManifest
+
+        let updatedTracks: [VideoQualityTrack]? = qualityTracks?.map { item in
+            let itemBase = item.url.components(separatedBy: "#").first ?? item.url
+            if itemBase == targetBase {
+                // Active track's manifest lives in top-level inlineManifest to avoid duplicating it
+                return VideoQualityTrack(
+                    url: item.url,
+                    label: item.label,
+                    width: item.width,
+                    height: item.height,
+                    bandwidth: item.bandwidth,
+                    inlineManifest: nil
+                )
+            }
+            if itemBase == currentBase, let outgoing = inlineManifest, !outgoing.isEmpty, (item.inlineManifest?.isEmpty ?? true) {
+                return VideoQualityTrack(
+                    url: item.url,
+                    label: item.label,
+                    width: item.width,
+                    height: item.height,
+                    bandwidth: item.bandwidth,
+                    inlineManifest: outgoing
+                )
+            }
+            return item
+        }
+
+        let targetLower = target.url.lowercased()
+        let nextContentType: String?
+        if targetLower.contains(".m3u8") {
+            nextContentType = "application/x-mpegurl"
+        } else if targetLower.contains(".mpd") {
+            nextContentType = "application/dash+xml"
+        } else if targetLower.contains(".webm") {
+            nextContentType = "video/webm"
+        } else if targetLower.contains(".mov") {
+            nextContentType = "video/quicktime"
+        } else if targetLower.contains(".mp4") {
+            nextContentType = "video/mp4"
+        } else {
+            nextContentType = contentType
+        }
+
+        return CastPayload(
+            url: target.url,
+            title: title,
+            artworkURL: artworkURL,
+            contentType: nextContentType,
+            referer: referer,
+            userAgent: userAgent,
+            cookies: cookies,
+            subtitles: subtitles,
+            audioTracks: audioTracks,
+            qualityTracks: updatedTracks,
+            duration: duration,
+            resolution: target.label,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            inlineManifest: nextInline,
+            inlineAudioManifest: inlineAudioManifest,
+            audioBaseURL: audioBaseURL,
+            audioPlaylistURL: audioPlaylistURL,
+            pageMeta: pageMeta
+        )
+    }
+
+    /// Strips large ephemeral inline manifests before saving to UserDefaults history (4 MB iOS plist cap).
+    func strippedInlineManifestsForPersistence() -> CastPayload {
+        let lightAudioTracks = audioTracks?.map {
+            AudioTrackSource(url: $0.url, label: $0.label, language: $0.language, inlineManifest: nil)
+        }
+        let lightQualityTracks = qualityTracks?.map {
+            VideoQualityTrack(url: $0.url, label: $0.label, width: $0.width, height: $0.height, bandwidth: $0.bandwidth, inlineManifest: nil)
+        }
+        return CastPayload(
+            url: url,
+            title: title,
+            artworkURL: artworkURL,
+            contentType: contentType,
+            referer: referer,
+            userAgent: userAgent,
+            cookies: cookies,
+            subtitles: subtitles,
+            audioTracks: lightAudioTracks,
+            qualityTracks: lightQualityTracks,
+            duration: duration,
+            resolution: resolution,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            inlineManifest: nil,
+            inlineAudioManifest: nil,
+            audioBaseURL: audioBaseURL,
+            audioPlaylistURL: audioPlaylistURL,
+            pageMeta: pageMeta
+        )
+    }
+
+    /// Strips sensitive browser cookies and bulky inactive quality manifests before sharing over FaceTime SharePlay.
     func strippedForSharePlay() -> CastPayload {
-        CastPayload(
+        let lightQualityTracks = qualityTracks?.map {
+            VideoQualityTrack(url: $0.url, label: $0.label, width: $0.width, height: $0.height, bandwidth: $0.bandwidth, inlineManifest: nil)
+        }
+        return CastPayload(
             url: url,
             title: title,
             artworkURL: artworkURL,
@@ -283,6 +417,7 @@ struct CastPayload: Codable, Hashable {
             cookies: nil,
             subtitles: subtitles,
             audioTracks: audioTracks,
+            qualityTracks: lightQualityTracks,
             duration: duration,
             resolution: resolution,
             deviceId: deviceId,
@@ -335,7 +470,7 @@ struct CastPayload: Codable, Hashable {
 
     static func decodeDeflateBase64URL(_ encoded: String) -> CastPayload? {
         guard let compressed = decodeRawBase64URL(encoded), !compressed.isEmpty else { return nil }
-        let maxOutputSize = 1024 * 1024 // 1 MB max safety cap
+        let maxOutputSize = 4 * 1024 * 1024 // 4 MB max safety cap (supports 3-4h multi-dub VOD inline manifests)
         var dst = Data(count: maxOutputSize)
         let decodedSize = compressed.withUnsafeBytes { srcPtr -> Int in
             guard let srcBase = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
@@ -351,7 +486,7 @@ struct CastPayload: Codable, Hashable {
                 )
             }
         }
-        guard decodedSize > 0 else { return nil }
+        guard decodedSize > 0, decodedSize < maxOutputSize else { return nil }
         dst.count = decodedSize
         return try? JSONDecoder().decode(CastPayload.self, from: dst)
     }

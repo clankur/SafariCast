@@ -58,6 +58,7 @@ final class CastController: ObservableObject {
     private let proxy = LocalMediaProxy()
     private let keepAlive = BackgroundKeepAlive()
     private var activeCastProxySessionId: String?
+    private var lastCastProxyAuthFailure: (sessionId: String, statusCode: Int)?
     private var volumeHUDDismissWorkItem: DispatchWorkItem?
 
     private let lastDeviceKey = "SafariCast.lastDeviceId"
@@ -83,6 +84,7 @@ final class CastController: ObservableObject {
     private var pendingRequestedDeviceName: String?
     private var useLocalProxy: Bool = true
     private var hasRetriedWithProxy = false
+    private var failedQualityURLs: Set<String> = []
     private var seekHoldTarget: Double?
     private var seekHoldUntil: Date = .distantPast
     private var audioTrackHoldTarget: Int?
@@ -197,7 +199,12 @@ final class CastController: ObservableObject {
 
         proxy.onUpstreamAuthFailure = { [weak self] sid, statusCode in
             Task { @MainActor in
-                self?.sharePlay.handleProxyAuthFailure(sessionId: sid, statusCode: statusCode)
+                guard let self else { return }
+                self.sharePlay.handleProxyAuthFailure(sessionId: sid, statusCode: statusCode)
+                if self.activeCastProxySessionId == sid, self.lastCastProxyAuthFailure?.sessionId != sid {
+                    self.lastCastProxyAuthFailure = (sid, statusCode)
+                    self.appendLog("[Cast] Upstream HTTP \(statusCode) — stream is IP-locked or expired (check Safari iCloud Private Relay / Show IP Address)")
+                }
             }
         }
 
@@ -520,6 +527,11 @@ final class CastController: ObservableObject {
                         self.keepAlive.stop()
                         self.refreshVolumeSyncSessionState(restoreDeviceVolumeOnEnd: true)
                         self.dismissVolumeHUD()
+                    } else if status.idleReason == "ERROR",
+                              let auth = self.lastCastProxyAuthFailure,
+                              auth.sessionId == self.activeCastProxySessionId {
+                        self.hasUnconfirmedLoad = false
+                        self.errorMessage = "Stream blocked with HTTP \(auth.statusCode) (IP-locked or expired). If iCloud Private Relay is on in Safari, tap AA → Show IP Address, reload, and re-cast."
                     }
                 }
             }
@@ -529,6 +541,7 @@ final class CastController: ObservableObject {
             Task { @MainActor in
                 guard let self, self.pendingRequestedDeviceId == nil else { return }
                 self.appendLog("[Cast] ERROR: \(reason)")
+                let hasAuthFailure = (self.lastCastProxyAuthFailure?.sessionId == self.activeCastProxySessionId && self.lastCastProxyAuthFailure != nil)
                 // If direct casting failed, automatically retry once via Local Proxy!
                 if !self.useLocalProxy && !self.hasRetriedWithProxy, let payload = self.currentPayload {
                     self.hasRetriedWithProxy = true
@@ -536,9 +549,39 @@ final class CastController: ObservableObject {
                     self.statusBannerIsSuccess = false
                     self.statusBanner = "Direct playback failed (\(reason)) — retrying via Local Proxy..."
                     self.castCurrentPayload(payload)
+                } else if !hasAuthFailure,
+                          !self.sharePlay.isLocalModeActive,
+                          reason.hasPrefix("LOAD_FAILED"),
+                          self.hasUnconfirmedLoad,
+                          let payload = self.currentPayload,
+                          let nextTrack = Self.nextFallbackQualityTrack(for: payload, failedURLs: self.failedQualityURLs) {
+                    let curBase = payload.url.components(separatedBy: "#").first ?? payload.url
+                    self.failedQualityURLs.insert(curBase)
+                    let updated = payload.withSelectedQuality(nextTrack)
+                    if let blockedHost = self.privateLANHostIfBlocked(in: updated) {
+                        self.hasUnconfirmedLoad = false
+                        self.blockedLocalNetworkHost = blockedHost
+                        self.errorMessage = "Blocked local network stream (\(blockedHost)). Enable Allow Local Network Streams in Settings if intended."
+                        return
+                    }
+                    let failedLabel = payload.resolution ?? "Higher quality"
+                    let resumeAt = max(self.inFlightLoadStartTime, max(self.mediaStatus.currentTime, self.lastKnownPlaybackTime))
+                    self.currentPayload = updated
+                    self.useLocalProxy = updated.shouldUseProxyByDefault
+                    self.hasRetriedWithProxy = false
+                    self.errorMessage = nil
+                    self.appendLog("[Cast] \(failedLabel) failed to load — auto-stepping down to \(nextTrack.label) at \(Int(resumeAt))s")
+                    self.castCurrentPayload(updated, startTime: resumeAt, isAutoResume: self.inFlightLoadIsAutoResume)
+                    self.statusBanner = "\(failedLabel) unsupported on TV — switched to \(nextTrack.label)"
+                    self.statusBannerIsSuccess = false
+                    self.showRestartInBanner = false
                 } else {
                     self.hasUnconfirmedLoad = false
-                    self.errorMessage = "TV failed to play stream (\(reason)). Try retrying or picking another stream in Safari."
+                    if let auth = self.lastCastProxyAuthFailure, auth.sessionId == self.activeCastProxySessionId {
+                        self.errorMessage = "Stream blocked with HTTP \(auth.statusCode) (IP-locked or expired). If iCloud Private Relay is on in Safari, tap AA → Show IP Address, reload, and re-cast."
+                    } else {
+                        self.errorMessage = "TV failed to play stream (\(reason)). Try retrying or picking another stream in Safari."
+                    }
                 }
             }
         }
@@ -662,6 +705,8 @@ final class CastController: ObservableObject {
     }
 
     private func endActiveTVCastForLocalPlayback() {
+        hasUnconfirmedLoad = false
+        failedQualityURLs.removeAll()
         hasActiveTVCastSession = false
         keepAlive.stop()
         refreshVolumeSyncSessionState(restoreDeviceVolumeOnEnd: true)
@@ -732,6 +777,7 @@ final class CastController: ObservableObject {
             }
             pendingStopAfterReconnect = false
             hasRetriedWithProxy = false
+            failedQualityURLs.removeAll()
         }
         refreshVolumeSyncSessionState(resetTVVolume: switchingDevice)
         client.connect(to: device, stopPreviousApp: switchingDevice && stopPreviousApp)
@@ -748,6 +794,7 @@ final class CastController: ObservableObject {
         currentPayload = payload
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
+        failedQualityURLs.removeAll()
         pendingStopAfterReconnect = false
         explicitUserStop = false
         hasActiveTVCastSession = true
@@ -875,6 +922,7 @@ final class CastController: ObservableObject {
         currentPayload = payload
         useLocalProxy = payload.shouldUseProxyByDefault
         hasRetriedWithProxy = false
+        failedQualityURLs.removeAll()
         pendingStopAfterReconnect = false
         pendingRequestedDeviceId = nil
         pendingRequestedDeviceName = nil
@@ -888,6 +936,7 @@ final class CastController: ObservableObject {
         inFlightLoadStartTime = effectiveStart
         inFlightLoadIsAutoResume = autoResumed
         autoRecoveryCount = 0
+        failedQualityURLs.removeAll()
         lastPlayHealthyAt = .distantPast
         errorMessage = nil
         // Clear outgoing video's playback metadata while preserving TV volume/mute so
@@ -1012,6 +1061,7 @@ final class CastController: ObservableObject {
                 audioTracks: proxyAudioTracks
             )
             activeCastProxySessionId = sid
+            lastCastProxyAuthFailure = nil
             let hasInlineAudio = (payload.inlineAudioManifest?.isEmpty == false) ||
                 proxyAudioTracks.contains(where: { $0.inlineManifest?.isEmpty == false })
 
@@ -1044,6 +1094,8 @@ final class CastController: ObservableObject {
                 }
             }
         } else {
+            activeCastProxySessionId = nil
+            lastCastProxyAuthFailure = nil
             finalURL = payload.url
             if !isAudioOnlyReceiver, let subs = payload.subtitles, !subs.isEmpty {
                 let rankedSubs = SubtitleTrack.rankedForEnglishDefault(subs)
@@ -1056,6 +1108,7 @@ final class CastController: ObservableObject {
                         inlineBaseURL: payload.url
                     )
                     activeCastProxySessionId = sid
+                    lastCastProxyAuthFailure = nil
                     for (i, sub) in rankedSubs.enumerated() {
                         let subURL = proxy.proxiedURL(for: sub.url, sessionId: sid, kind: "vtt") ?? sub.url
                         resolvedSubs.append((id: Self.subtitleTrackIdBase + i, url: subURL, label: sub.label, language: sub.language ?? "und"))
@@ -1086,6 +1139,7 @@ final class CastController: ObservableObject {
         inFlightLoadIsAutoResume = isAutoResume
         let castTitle = skipEngine.enrichedTitle(fallback: payload.displayTitle)
         let castArtwork = skipEngine.enrichedArtworkURL(fallback: payload.artworkURL)
+        let isFMP4HLS = payload.isHLS && (payload.inlineManifest?.contains("#EXT-X-MAP:") == true)
         client.loadMedia(
             contentURL: finalURL,
             contentType: payload.inferredContentType,
@@ -1093,7 +1147,9 @@ final class CastController: ObservableObject {
             artworkURL: castArtwork,
             subtitles: resolvedSubs,
             subtitleStyle: subtitleStylePreset.castTextTrackStyle(fontScale: subtitleFontScale),
-            startTime: startTime
+            startTime: startTime,
+            hlsSegmentFormat: isFMP4HLS ? "fmp4" : nil,
+            hlsVideoSegmentFormat: isFMP4HLS ? "fmp4" : nil
         )
 
         keepAlive.start(
@@ -1274,6 +1330,59 @@ final class CastController: ObservableObject {
         client.setActiveTracks(ids, style: style)
     }
 
+    nonisolated static func nextFallbackQualityTrack(for payload: CastPayload, failedURLs: Set<String>) -> VideoQualityTrack? {
+        guard let tracks = payload.qualityTracks, tracks.count > 1 else { return nil }
+        let curBase = payload.url.components(separatedBy: "#").first ?? payload.url
+        let startIndex: Int
+        if let activeIdx = tracks.firstIndex(where: { ($0.url.components(separatedBy: "#").first ?? $0.url) == curBase }) {
+            startIndex = activeIdx + 1
+        } else {
+            startIndex = 0
+        }
+        guard startIndex < tracks.count else { return nil }
+        for candidate in tracks[startIndex...] {
+            let candBase = candidate.url.components(separatedBy: "#").first ?? candidate.url
+            if candBase != curBase && !failedURLs.contains(candBase) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    func selectQualityTrack(_ track: VideoQualityTrack) {
+        guard let payload = currentPayload else { return }
+        let curBase = payload.url.components(separatedBy: "#").first ?? payload.url
+        let newBase = track.url.components(separatedBy: "#").first ?? track.url
+        guard curBase != newBase else { return }
+
+        let updated = payload.withSelectedQuality(track)
+        if let blockedHost = privateLANHostIfBlocked(in: updated) {
+            blockedLocalNetworkHost = blockedHost
+            errorMessage = "Blocked local network stream (\(blockedHost)). Enable Allow Local Network Streams in Settings if intended."
+            return
+        }
+
+        let resumeAt = max(0, max(mediaStatus.currentTime, lastKnownPlaybackTime))
+        currentPayload = updated
+        failedQualityURLs.removeAll()
+        useLocalProxy = updated.shouldUseProxyByDefault
+        hasRetriedWithProxy = false
+        errorMessage = nil
+        appendLog("[Cast] Switching quality -> \(track.label) at \(Int(resumeAt))s (inline=\(updated.inlineManifest?.count ?? 0)B)")
+
+        if isConnected && client.hasActiveConnection {
+            castCurrentPayload(updated, startTime: resumeAt, isAutoResume: false)
+        } else if let device = selectedDevice {
+            pendingStartTime = resumeAt
+            pendingAutoResumed = false
+            pendingAutoCastAfterConnect = true
+            statusBanner = "Switching to \(track.label)..."
+            statusBannerIsSuccess = false
+            showRestartInBanner = false
+            client.connect(to: device)
+        }
+    }
+
     func setSubtitleStyle(_ preset: SubtitleStylePreset, fontScale: Double? = nil) {
         subtitleStylePreset = preset
         UserDefaults.standard.set(preset.rawValue, forKey: subtitleStyleKey)
@@ -1299,6 +1408,8 @@ final class CastController: ObservableObject {
         reconnectTask?.cancel()
         reconnectTask = nil
         activeCastProxySessionId = nil
+        lastCastProxyAuthFailure = nil
+        failedQualityURLs.removeAll()
         skipEngine.resetSession()
         autoRecoveryCount = 2 // Prevent idle-error auto-recovery from restarting after an explicit stop
         keepAlive.stop()
@@ -1480,9 +1591,10 @@ final class CastController: ObservableObject {
     }
 
     private func saveToHistory(_ payload: CastPayload) {
-        let key = Self.historyDedupKey(for: payload)
+        let lightPayload = payload.strippedInlineManifestsForPersistence()
+        let key = Self.historyDedupKey(for: lightPayload)
         history.removeAll { Self.historyDedupKey(for: $0.payload) == key }
-        history.insert(CastHistoryItem(payload: payload, timestamp: Date()), at: 0)
+        history.insert(CastHistoryItem(payload: lightPayload, timestamp: Date()), at: 0)
         if history.count > 12 { history = Array(history.prefix(12)) }
         persistHistory()
     }

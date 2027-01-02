@@ -43,8 +43,17 @@
   const masterVideoUrls = new Set();
   const plaintextManifestUrls = new Set();
   const prefetchedAudioUrls = new Set();
+  const prefetchedVideoManifestUrls = new Set();
+  const seenNetworkPlaylistUrls = new Set();
   const capturedAudioUrls = new Set();
   const inFlightPrefetchAudioUrls = new Set();
+  const qualityVariantGroups = [];
+  const activatedQualityGroupIds = new Set();
+  const prefetchedQualityUrls = new Set();
+  // Feature-length 2.5–4h VOD .m3u8 playlists (1,500–3,500 segments) are commonly 200–500 KB uncompressed,
+  // but compress via deflate-raw to ~5–12 KB inside safaricast://?z=...
+  const MAX_PLAYLIST_TEXT_BYTES = 600000;
+  const MAX_INLINE_VOD_MANIFEST_BYTES = 550000;
   const pendingEncryptedAudioMap = new Map();
   const pendingEncryptedQueue = [];
   const recentEncryptedPayloads = [];
@@ -95,8 +104,13 @@
       masterVideoUrls.clear();
       plaintextManifestUrls.clear();
       prefetchedAudioUrls.clear();
+      prefetchedVideoManifestUrls.clear();
+      seenNetworkPlaylistUrls.clear();
       capturedAudioUrls.clear();
       inFlightPrefetchAudioUrls.clear();
+      qualityVariantGroups.length = 0;
+      activatedQualityGroupIds.clear();
+      prefetchedQualityUrls.clear();
       pendingEncryptedAudioMap.clear();
       pendingEncryptedQueue.length = 0;
       recentEncryptedPayloads.length = 0;
@@ -119,60 +133,696 @@
   });
 
   // -------------------------------------------------------
-  // uBO-style Anti-Popunder & Invisible Clickjack Killer
+  // uBO-style Anti-Popunder, Ad-Script & Clickjack Killer
   // -------------------------------------------------------
+  const isTopFrame = (() => {
+    try { return window === window.top; } catch (_) { return false; }
+  })();
+  const isCrossOriginSubframe = (() => {
+    if (isTopFrame) return false;
+    try {
+      return !window.top || !window.top.location || window.top.location.origin !== location.origin;
+    } catch (_) {
+      return true;
+    }
+  })();
+
+  function recordShieldBlock(reason, url = "") {
+    shieldBlockCount += 1;
+    emit({ kind: "shield_block", reason, url, count: shieldBlockCount });
+  }
+
+  function classifyNavigationUrl(raw) {
+    const u = raw != null ? String(raw).trim() : "";
+    if (!u || u === "about:blank" || /^javascript:/i.test(u)) {
+      return { raw: u, isBlankOrPseudo: true, isSafeScheme: false, isSameOrigin: false, isBlob: false, isData: false, href: u };
+    }
+    if (/^data:/i.test(u)) {
+      return { raw: u, isBlankOrPseudo: true, isSafeScheme: false, isSameOrigin: false, isBlob: false, isData: true, href: u };
+    }
+    if (/^blob:/i.test(u)) {
+      let blobSameOrigin = false;
+      try {
+        const inner = new URL(u.slice(5));
+        blobSameOrigin = inner.origin === location.origin;
+      } catch (_) {}
+      return { raw: u, isBlankOrPseudo: false, isSafeScheme: false, isSameOrigin: blobSameOrigin, isBlob: true, isData: false, href: u };
+    }
+    if (/^safaricast:/i.test(u)) {
+      return { raw: u, isBlankOrPseudo: false, isSafeScheme: true, isSameOrigin: true, isBlob: false, isData: false, href: u };
+    }
+    try {
+      const parsed = new URL(u, location.href);
+      const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
+      return {
+        raw: u,
+        isBlankOrPseudo: false,
+        isSafeScheme: !isHttp && /^(mailto|tel|sms):/i.test(parsed.protocol),
+        isSameOrigin: isHttp && parsed.origin === location.origin,
+        isBlob: false,
+        isData: false,
+        href: parsed.href
+      };
+    } catch (_) {
+      return { raw: u, isBlankOrPseudo: true, isSafeScheme: false, isSameOrigin: false, isBlob: false, isData: false, href: u };
+    }
+  }
+
+  function getEffectiveTarget(el) {
+    const rawTarget = (el && typeof el.getAttribute === "function" ? el.getAttribute("target") : "") || (el && el.target) || "";
+    const trimmed = String(rawTarget).trim().toLowerCase();
+    if (trimmed) return trimmed;
+    try {
+      if (document && typeof document.querySelector === "function") {
+        const baseEl = document.querySelector("base[target]");
+        if (baseEl && typeof baseEl.getAttribute === "function") {
+          return String(baseEl.getAttribute("target") || "").trim().toLowerCase();
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function shouldBlockWindowOpen(url) {
+    if (!shieldEnabled) return false;
+    const info = classifyNavigationUrl(url);
+    if (info.isSafeScheme) return false;
+    // Third-party embedded video players have no legitimate reason to pop open new tabs
+    if (isCrossOriginSubframe) return true;
+    return info.isBlankOrPseudo || !info.isSameOrigin;
+  }
+
+  function looksLikeClickjackElement(el, isAnchor = false) {
+    if (!el || typeof el.getBoundingClientRect !== "function" || typeof window.getComputedStyle !== "function") {
+      return { isZeroSized: false, isTransparentOverlay: false };
+    }
+    try {
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      const rect = el.getBoundingClientRect();
+      const isZeroSized = rect.width <= 2 || rect.height <= 2;
+      const st = window.getComputedStyle(el);
+      if (!st || st.pointerEvents === "none" || st.display === "none" || st.visibility === "hidden") {
+        return { isZeroSized, isTransparentOverlay: false };
+      }
+      if (st.position !== "fixed" && st.position !== "absolute") {
+        return { isZeroSized, isTransparentOverlay: false };
+      }
+      const z = parseInt(st.zIndex, 10);
+      const minZ = isAnchor ? 10 : 999;
+      const targetAttr = isAnchor ? getEffectiveTarget(el) : "";
+      const hasHighZ = (Number.isFinite(z) && z >= minZ) || (isAnchor && st.position === "fixed" && targetAttr === "_blank");
+      if (!hasHighZ) return { isZeroSized, isTransparentOverlay: false };
+
+      const minW = isAnchor ? vw * 0.45 : vw * 0.55;
+      const minH = isAnchor ? vh * 0.35 : vh * 0.4;
+      const coversLargeArea = rect.width >= minW && rect.height >= minH;
+      if (!coversLargeArea) return { isZeroSized, isTransparentOverlay: false };
+
+      const opacity = parseFloat(st.opacity);
+      const bg = st.backgroundColor || "";
+      const text = typeof el.innerText === "string" ? el.innerText.trim() : "";
+      const hasInteractiveChild = typeof el.querySelectorAll === "function" &&
+        el.querySelectorAll("video, button, input, svg, img").length > 0;
+      const isEmptyLeaf = text.length === 0 && !hasInteractiveChild;
+      // Never hide faded-out player control bars or closed modals that contain text/buttons/icons
+      const looksInvisible =
+        (Number.isFinite(opacity) && opacity <= 0.05 && (isAnchor || isEmptyLeaf)) ||
+        ((bg === "rgba(0, 0, 0, 0)" || bg === "transparent" || bg === "") && isEmptyLeaf);
+
+      return { isZeroSized, isTransparentOverlay: looksInvisible };
+    } catch (_) {
+      return { isZeroSized: false, isTransparentOverlay: false };
+    }
+  }
+
+  function shouldBlockAnchorNavigation(anchor, isSynthetic) {
+    if (!shieldEnabled || !anchor) return false;
+    const rawHref = (typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : "") || anchor.href || "";
+    if (!rawHref) return false;
+    const info = classifyNavigationUrl(rawHref);
+    if (info.isSafeScheme) return false;
+    const target = getEffectiveTarget(anchor);
+    const isNewTabOrEscape = target === "_blank" || target === "_top" || target === "_parent" || (target !== "" && target !== "_self");
+    const hasDownload = typeof anchor.hasAttribute === "function" && anchor.hasAttribute("download");
+    // Preserve standard top-level web app downloads (blob:, data:, same-origin, or non-popup download links)
+    if (hasDownload && !isCrossOriginSubframe && (info.isSameOrigin || info.isBlob || info.isData || !isNewTabOrEscape)) {
+      return false;
+    }
+
+    const isDetached = anchor.isConnected === false;
+    const { isZeroSized, isTransparentOverlay } = isDetached
+      ? { isZeroSized: false, isTransparentOverlay: false }
+      : looksLikeClickjackElement(anchor, true);
+
+    if (isCrossOriginSubframe) {
+      if (isSynthetic) {
+        return isNewTabOrEscape || !info.isSameOrigin || isDetached || info.isBlankOrPseudo;
+      }
+      if (isTransparentOverlay || isZeroSized) return true;
+      return isNewTabOrEscape && (!info.isSameOrigin || info.isBlankOrPseudo);
+    }
+
+    if (isSynthetic) {
+      return (!info.isSameOrigin || info.isBlankOrPseudo) &&
+        (isNewTabOrEscape || isDetached || isZeroSized || isTransparentOverlay);
+    }
+    return isTransparentOverlay && (isNewTabOrEscape || !info.isSameOrigin);
+  }
+
+  function shouldBlockFormSubmit(form) {
+    if (!shieldEnabled || !form) return false;
+    const target = getEffectiveTarget(form);
+    const isNewTabOrEscape = target === "_blank" || target === "_top" || target === "_parent" || (target !== "" && target !== "_self");
+    if (!isNewTabOrEscape) return false;
+    if (isCrossOriginSubframe) return true;
+    const rawAction = (typeof form.getAttribute === "function" ? form.getAttribute("action") : "") || form.action || "";
+    const info = classifyNavigationUrl(rawAction);
+    if (info.isSafeScheme) return false;
+    return !info.isSameOrigin || info.isBlankOrPseudo || form.isConnected === false;
+  }
+
+  // Known rotating popunder / streaming-embed ad hosts & unmistakable loader signatures
+  const AD_SCRIPT_HOST_RE = /(?:^|\.)(?:llvpn\.com|alwingulla\.com|groleegni\.net|quge5\.com|nap5k\.com|gizokraijaw\.net|3nbf4\.com|5gvci\.com|libtl\.com|al5sm\.com|aclib\.net|monetag\.com|propellerads\.com|propellerclick\.com|adsterra\.com|effectivegatecpm\.com|profitablegatecpm\.com|highperformanceformat\.com|topcreativeformat\.com|highrevenuegate\.com|toprevenuegate\.com|effectiveperformanceformat\.com|revenuecpmgate\.com|profitabledisplaynetwork\.com|clickadu\.com|clickaine\.com|hilltopads\.(?:net|com)|popads\.net|popcash\.net|popmyads\.com|popunder\.net|admaven\.com|ad-maven\.com|adcash\.com|acscdn\.com|exoclick\.com|exosrv\.com|realsrv\.com|pemsrv\.com|magsrv\.com|tsyndicate\.com|juicyads\.com|trafficstars\.com|trafficjunky\.net|adspyglass\.com|onclickalgo\.com|onclickmax\.com|onclickperformance\.com|galaksion\.com|twinrdengine\.com|pubfuture\.com|adskeeper\.com|in-page-push\.com|izooto\.com|pushame\.com|pushwhy\.com|dtscout\.com|clksite\.com|betteradsystem\.com|fubuki-rybbit\.com|umommy\.cyou)$/i;
+  const AD_SCRIPT_PATH_RE = /(?:^|\/)(?:pfe\/current\/)?tag\.min\.js(?:[?#]|$)|\/(?:invoke|popunder|popads|popcash)\.js(?:[?#]|$)|\/(?:ntfc|inpage)\.php(?:[?#]|$)|\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{20,}\.js(?:[?#]|$)/i;
+
+  function shouldBlockAdScriptUrl(rawSrc, hasAdAttr = false) {
+    if (!shieldEnabled || rawSrc == null) return false;
+    const str = String(rawSrc).trim();
+    if (!str) return false;
+    let parsed = null;
+    try { parsed = new URL(str, location.href); } catch (_) { return false; }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const isThirdParty = parsed.origin !== location.origin;
+    const host = parsed.hostname.toLowerCase();
+    const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+    if (AD_SCRIPT_HOST_RE.test(host)) return true;
+    if (isThirdParty && hasAdAttr) return true;
+    if (isThirdParty && AD_SCRIPT_PATH_RE.test(pathAndQuery)) return true;
+    return false;
+  }
+
+  function hasAdScriptAttrs(node) {
+    if (!node || typeof node.hasAttribute !== "function") return false;
+    return node.hasAttribute("data-zone") ||
+      node.hasAttribute("data-cl-spot") ||
+      node.hasAttribute("data-adel") ||
+      node.hasAttribute("data-ad-client");
+  }
+
+  function shouldBlockAdScriptNode(node) {
+    if (!shieldEnabled || !node || typeof node !== "object") return false;
+    if (node.__safariCastBlockedScript) return true;
+    const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+    if (tag !== "SCRIPT") return false;
+    const rawSrc = (typeof node.getAttribute === "function" ? node.getAttribute("src") : "") || node.src || "";
+    return shouldBlockAdScriptUrl(rawSrc, hasAdScriptAttrs(node));
+  }
+
+  function neutralizeBlockedScriptNode(node) {
+    if (node && node.__safariCastBlockedScript) return node;
+    const rawSrc = (typeof node.getAttribute === "function" ? node.getAttribute("src") : "") || node.src || "";
+    try { node.__safariCastBlockedScript = true; } catch (_) {}
+    try { if (typeof node.removeAttribute === "function") node.removeAttribute("src"); } catch (_) {}
+    recordShieldBlock("ad_script", String(rawSrc || ""));
+    return node;
+  }
+
+  function hasChildElements(node) {
+    if (!node || typeof node !== "object") return false;
+    if (typeof node.childElementCount === "number") return node.childElementCount > 0;
+    if (node.firstElementChild !== undefined) return node.firstElementChild !== null;
+    return Array.isArray(node.children) && node.children.length > 0;
+  }
+
+  function scrubAdScriptsInSubtree(node) {
+    if (!shieldEnabled || !node || typeof node !== "object") return false;
+    if (shouldBlockAdScriptNode(node)) {
+      neutralizeBlockedScriptNode(node);
+      return true;
+    }
+    if (hasChildElements(node) && typeof node.querySelectorAll === "function") {
+      try {
+        const scripts = node.querySelectorAll("script");
+        for (let i = 0; i < scripts.length; i++) {
+          const s = scripts[i];
+          if (shouldBlockAdScriptNode(s)) {
+            neutralizeBlockedScriptNode(s);
+            if (typeof s.remove === "function") s.remove();
+            else if (s.parentNode && typeof s.parentNode.removeChild === "function") s.parentNode.removeChild(s);
+          }
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function collectIframesBeforeInsert(node) {
+    if (!shieldEnabled || !node || typeof node !== "object") return null;
+    try {
+      const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+      if (tag === "IFRAME") return [node];
+      if (hasChildElements(node) && typeof node.querySelectorAll === "function") {
+        const list = node.querySelectorAll("iframe");
+        if (list && list.length) return Array.from(list);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function patchCollectedIframes(list) {
+    if (!list || !list.length) return;
+    for (let i = 0; i < list.length; i++) {
+      try {
+        const cw = list[i].contentWindow;
+        if (cw) patchChildWindow(cw);
+      } catch (_) {}
+    }
+  }
+
+  function findClosestAnchorFromElement(el) {
+    if (!el || typeof el !== "object") return null;
+    if (typeof el.tagName === "string" && el.tagName.toUpperCase() === "A") return el;
+    if (typeof el.closest === "function") return el.closest("a[href]");
+    return null;
+  }
+
   if (origWindowOpen) {
     try {
       window.open = function (url, target, features) {
-        if (shieldEnabled) {
-          const u = typeof url === "string" ? url.trim() : "";
-          const isSameOrigin = (() => {
-            try {
-              return !u || new URL(u, location.href).origin === location.origin;
-            } catch (_) {
-              return false;
-            }
-          })();
-          // Block third-party pop-unders and blank popup traps often bound to Play clicks
-          if (!isSameOrigin || u === "" || u === "about:blank") {
-            shieldBlockCount += 1;
-            emit({ kind: "shield_block", reason: "popunder", url: u, count: shieldBlockCount });
-            return null;
-          }
+        if (shouldBlockWindowOpen(url)) {
+          recordShieldBlock("popunder", url != null ? String(url).trim() : "");
+          return null;
         }
         return origWindowOpen(url, target, features);
       };
     } catch (_) {}
   }
 
+  // Block synthetic <a target="_blank">.click(), HTMLElement.prototype.click.call(a), and dispatchEvent(click)
+  if (typeof HTMLElement !== "undefined" && HTMLElement.prototype && typeof HTMLElement.prototype.click === "function") {
+    try {
+      const origHtmlElClick = HTMLElement.prototype.click;
+      HTMLElement.prototype.click = function () {
+        const anchor = findClosestAnchorFromElement(this);
+        if (anchor && shouldBlockAnchorNavigation(anchor, true)) {
+          recordShieldBlock("anchor_popunder", anchor.href || "");
+          return;
+        }
+        return origHtmlElClick.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+  if (typeof HTMLAnchorElement !== "undefined" && HTMLAnchorElement.prototype && typeof HTMLAnchorElement.prototype.click === "function") {
+    try {
+      const origAnchorClick = HTMLAnchorElement.prototype.click;
+      if (typeof HTMLElement === "undefined" || !HTMLElement.prototype || origAnchorClick !== HTMLElement.prototype.click) {
+        HTMLAnchorElement.prototype.click = function () {
+          if (shouldBlockAnchorNavigation(this, true)) {
+            recordShieldBlock("anchor_popunder", this.href || "");
+            return;
+          }
+          return origAnchorClick.apply(this, arguments);
+        };
+      }
+    } catch (_) {}
+  }
+
+  if (typeof EventTarget !== "undefined" && EventTarget.prototype && typeof EventTarget.prototype.dispatchEvent === "function") {
+    try {
+      const origDispatchEvent = EventTarget.prototype.dispatchEvent;
+      EventTarget.prototype.dispatchEvent = function (ev) {
+        if (
+          shieldEnabled &&
+          ev &&
+          (ev.type === "click" || ev.type === "auxclick") &&
+          this &&
+          typeof this.tagName === "string" &&
+          this.tagName.toUpperCase() === "A" &&
+          shouldBlockAnchorNavigation(this, true)
+        ) {
+          recordShieldBlock("anchor_dispatch_popunder", this.href || "");
+          return false;
+        }
+        return origDispatchEvent.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+
+  // Block <form target="_blank">.submit() / requestSubmit() popunder bypasses
+  if (typeof HTMLFormElement !== "undefined" && HTMLFormElement.prototype) {
+    if (typeof HTMLFormElement.prototype.submit === "function") {
+      try {
+        const origFormSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function () {
+          if (shouldBlockFormSubmit(this)) {
+            recordShieldBlock("form_popunder", this.action || "");
+            return;
+          }
+          return origFormSubmit.apply(this, arguments);
+        };
+      } catch (_) {}
+    }
+    if (typeof HTMLFormElement.prototype.requestSubmit === "function") {
+      try {
+        const origFormRequestSubmit = HTMLFormElement.prototype.requestSubmit;
+        HTMLFormElement.prototype.requestSubmit = function () {
+          if (shouldBlockFormSubmit(this)) {
+            recordShieldBlock("form_popunder", this.action || "");
+            return;
+          }
+          return origFormRequestSubmit.apply(this, arguments);
+        };
+      } catch (_) {}
+    }
+  }
+
+  // Block about:blank / srcdoc iframe.contentWindow.open() and window.frames[i].open() escapes
+  function patchChildWindow(cw) {
+    if (!cw || cw === window) return;
+    try {
+      if (cw.__safariCastShieldPatched) return;
+      cw.__safariCastShieldPatched = true;
+      if (typeof cw.open === "function") {
+        const childOrigOpen = cw.open.bind(cw);
+        cw.open = function (url, target, features) {
+          if (shouldBlockWindowOpen(url)) {
+            recordShieldBlock("iframe_popunder", url != null ? String(url).trim() : "");
+            return null;
+          }
+          return childOrigOpen(url, target, features);
+        };
+      }
+      if (cw.HTMLElement && cw.HTMLElement.prototype && typeof cw.HTMLElement.prototype.click === "function") {
+        const childOrigHtmlClick = cw.HTMLElement.prototype.click;
+        cw.HTMLElement.prototype.click = function () {
+          const anchor = findClosestAnchorFromElement(this);
+          if (anchor && shouldBlockAnchorNavigation(anchor, true)) {
+            recordShieldBlock("iframe_anchor_popunder", anchor.href || "");
+            return;
+          }
+          return childOrigHtmlClick.apply(this, arguments);
+        };
+      }
+      if (cw.HTMLAnchorElement && cw.HTMLAnchorElement.prototype && typeof cw.HTMLAnchorElement.prototype.click === "function") {
+        const childOrigClick = cw.HTMLAnchorElement.prototype.click;
+        if (!cw.HTMLElement || !cw.HTMLElement.prototype || childOrigClick !== cw.HTMLElement.prototype.click) {
+          cw.HTMLAnchorElement.prototype.click = function () {
+            if (shouldBlockAnchorNavigation(this, true)) {
+              recordShieldBlock("iframe_anchor_popunder", this.href || "");
+              return;
+            }
+            return childOrigClick.apply(this, arguments);
+          };
+        }
+      }
+      if (cw.EventTarget && cw.EventTarget.prototype && typeof cw.EventTarget.prototype.dispatchEvent === "function") {
+        const childOrigDispatch = cw.EventTarget.prototype.dispatchEvent;
+        cw.EventTarget.prototype.dispatchEvent = function (ev) {
+          if (
+            shieldEnabled &&
+            ev &&
+            (ev.type === "click" || ev.type === "auxclick") &&
+            this &&
+            typeof this.tagName === "string" &&
+            this.tagName.toUpperCase() === "A" &&
+            shouldBlockAnchorNavigation(this, true)
+          ) {
+            recordShieldBlock("iframe_anchor_popunder", this.href || "");
+            return false;
+          }
+          return childOrigDispatch.apply(this, arguments);
+        };
+      }
+      if (cw.HTMLFormElement && cw.HTMLFormElement.prototype) {
+        if (typeof cw.HTMLFormElement.prototype.submit === "function") {
+          const childOrigSubmit = cw.HTMLFormElement.prototype.submit;
+          cw.HTMLFormElement.prototype.submit = function () {
+            if (shouldBlockFormSubmit(this)) {
+              recordShieldBlock("iframe_form_popunder", this.action || "");
+              return;
+            }
+            return childOrigSubmit.apply(this, arguments);
+          };
+        }
+        if (typeof cw.HTMLFormElement.prototype.requestSubmit === "function") {
+          const childOrigReqSubmit = cw.HTMLFormElement.prototype.requestSubmit;
+          cw.HTMLFormElement.prototype.requestSubmit = function () {
+            if (shouldBlockFormSubmit(this)) {
+              recordShieldBlock("iframe_form_popunder", this.action || "");
+              return;
+            }
+            return childOrigReqSubmit.apply(this, arguments);
+          };
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (typeof HTMLIFrameElement !== "undefined" && HTMLIFrameElement.prototype) {
+    try {
+      const cwDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow");
+      if (cwDesc && cwDesc.get && cwDesc.configurable !== false) {
+        Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+          configurable: true,
+          enumerable: cwDesc.enumerable,
+          get: function () {
+            const cw = cwDesc.get.call(this);
+            if (cw) patchChildWindow(cw);
+            return cw;
+          }
+        });
+      }
+      const cdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentDocument");
+      if (cdDesc && cdDesc.get && cdDesc.configurable !== false) {
+        Object.defineProperty(HTMLIFrameElement.prototype, "contentDocument", {
+          configurable: true,
+          enumerable: cdDesc.enumerable,
+          get: function () {
+            const doc = cdDesc.get.call(this);
+            try { if (doc && doc.defaultView) patchChildWindow(doc.defaultView); } catch (_) {}
+            return doc;
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  // Block dynamic injection of rotating popunder/ad <script> tags before the browser fetches them
+  if (typeof HTMLScriptElement !== "undefined" && HTMLScriptElement.prototype) {
+    try {
+      const scriptSrcDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src");
+      if (scriptSrcDesc && scriptSrcDesc.set && scriptSrcDesc.configurable !== false) {
+        Object.defineProperty(HTMLScriptElement.prototype, "src", {
+          configurable: true,
+          enumerable: scriptSrcDesc.enumerable,
+          get: scriptSrcDesc.get,
+          set: function (val) {
+            const strVal = val != null ? String(val) : "";
+            if (strVal && shouldBlockAdScriptUrl(strVal, hasAdScriptAttrs(this))) {
+              try { this.__safariCastBlockedScript = true; } catch (_) {}
+              recordShieldBlock("ad_script", strVal);
+              return;
+            }
+            return scriptSrcDesc.set.call(this, val);
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  if (typeof Element !== "undefined" && Element.prototype && typeof Element.prototype.setAttribute === "function") {
+    try {
+      const origSetAttribute = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function (name, value) {
+        if (
+          shieldEnabled &&
+          typeof name === "string" &&
+          name.toLowerCase() === "src" &&
+          typeof this.tagName === "string" &&
+          this.tagName.toUpperCase() === "SCRIPT" &&
+          shouldBlockAdScriptUrl(String(value || ""), hasAdScriptAttrs(this))
+        ) {
+          try { this.__safariCastBlockedScript = true; } catch (_) {}
+          recordShieldBlock("ad_script", String(value || ""));
+          return;
+        }
+        return origSetAttribute.apply(this, arguments);
+      };
+    } catch (_) {}
+  }
+
+  if (typeof Node !== "undefined" && Node.prototype) {
+    if (typeof Node.prototype.appendChild === "function") {
+      try {
+        const origAppendChild = Node.prototype.appendChild;
+        Node.prototype.appendChild = function (child) {
+          if (scrubAdScriptsInSubtree(child)) return child;
+          const iframes = collectIframesBeforeInsert(child);
+          const res = origAppendChild.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+    if (typeof Node.prototype.insertBefore === "function") {
+      try {
+        const origInsertBefore = Node.prototype.insertBefore;
+        Node.prototype.insertBefore = function (child) {
+          if (scrubAdScriptsInSubtree(child)) return child;
+          const iframes = collectIframesBeforeInsert(child);
+          const res = origInsertBefore.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+    if (typeof Node.prototype.replaceChild === "function") {
+      try {
+        const origReplaceChild = Node.prototype.replaceChild;
+        Node.prototype.replaceChild = function (newChild, oldChild) {
+          if (scrubAdScriptsInSubtree(newChild)) return oldChild;
+          const iframes = collectIframesBeforeInsert(newChild);
+          const res = origReplaceChild.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+  }
+
+  if (typeof Element !== "undefined" && Element.prototype) {
+    if (typeof Element.prototype.insertAdjacentElement === "function") {
+      try {
+        const origInsertAdj = Element.prototype.insertAdjacentElement;
+        Element.prototype.insertAdjacentElement = function (position, el) {
+          if (scrubAdScriptsInSubtree(el)) return el;
+          const iframes = collectIframesBeforeInsert(el);
+          const res = origInsertAdj.apply(this, arguments);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+    for (const methodName of ["append", "prepend", "after", "before"]) {
+      if (typeof Element.prototype[methodName] !== "function") continue;
+      try {
+        const origMethod = Element.prototype[methodName];
+        Element.prototype[methodName] = function () {
+          if (!shieldEnabled) return origMethod.apply(this, arguments);
+          const filtered = [];
+          const iframes = [];
+          for (let i = 0; i < arguments.length; i++) {
+            const arg = arguments[i];
+            if (scrubAdScriptsInSubtree(arg)) continue;
+            const found = collectIframesBeforeInsert(arg);
+            if (found) iframes.push(...found);
+            filtered.push(arg);
+          }
+          if (!filtered.length) return;
+          const res = origMethod.apply(this, filtered);
+          patchCollectedIframes(iframes);
+          return res;
+        };
+      } catch (_) {}
+    }
+  }
+
+  // Capture-phase click/auxclick/submit guards against clickjack overlay links & external-embed tab hijacks
+  function findAnchorFromEvent(ev) {
+    if (!ev) return null;
+    if (typeof ev.composedPath === "function") {
+      try {
+        const path = ev.composedPath();
+        for (let i = 0; i < path.length; i++) {
+          const n = path[i];
+          if (n && typeof n.tagName === "string" && n.tagName.toUpperCase() === "A") {
+            const rawHref = (typeof n.getAttribute === "function" ? n.getAttribute("href") : "") || n.href || "";
+            if (rawHref) return n;
+          }
+        }
+      } catch (_) {}
+    }
+    let target = ev.target;
+    if (target && target.nodeType === 3) target = target.parentElement;
+    return findClosestAnchorFromElement(target);
+  }
+
+  function guardClickNavigation(ev) {
+    if (!shieldEnabled || !ev) return;
+    const anchor = findAnchorFromEvent(ev);
+    if (!anchor) return;
+    if (shouldBlockAnchorNavigation(anchor, ev.isTrusted === false)) {
+      ev.preventDefault();
+      if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+      else if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      recordShieldBlock("click_hijack", anchor.href || "");
+    }
+  }
+  window.addEventListener("click", guardClickNavigation, true);
+  window.addEventListener("auxclick", guardClickNavigation, true);
+
+  function guardFormSubmit(ev) {
+    if (!shieldEnabled || !ev || !ev.target) return;
+    const form = (typeof ev.target.tagName === "string" && ev.target.tagName.toUpperCase() === "FORM")
+      ? ev.target
+      : (typeof ev.target.closest === "function" ? ev.target.closest("form") : null);
+    if (!form) return;
+    if (shouldBlockFormSubmit(form)) {
+      ev.preventDefault();
+      if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+      else if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      recordShieldBlock("form_popunder", form.action || "");
+    }
+  }
+  window.addEventListener("submit", guardFormSubmit, true);
+
+  let lastPointerSweepAt = 0;
+  function sweepOverlayBeforeTap() {
+    if (!shieldEnabled || !isCrossOriginSubframe) return;
+    const now = Date.now();
+    if (now - lastPointerSweepAt < 500) return;
+    lastPointerSweepAt = now;
+    removeClickjackOverlays();
+  }
+  window.addEventListener("pointerdown", sweepOverlayBeforeTap, true);
+  window.addEventListener("touchstart", sweepOverlayBeforeTap, true);
+
+  function hasPlayerSizedIframe(iframes) {
+    for (let i = 0; i < iframes.length && i < 30; i++) {
+      try {
+        const r = iframes[i].getBoundingClientRect();
+        if (r && r.width >= 240 && r.height >= 140) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
   function removeClickjackOverlays() {
     if (!shieldEnabled || !document.body) return;
     const videos = document.querySelectorAll("video");
-    if (!videos.length) return;
-    const vw = window.innerWidth || 1;
-    const vh = window.innerHeight || 1;
+    const iframes = document.querySelectorAll("iframe");
+    if (!videos.length && !isCrossOriginSubframe && !hasPlayerSizedIframe(iframes)) return;
 
     const candidates = document.querySelectorAll("a, div, ins");
     for (let i = 0; i < candidates.length && i < 250; i++) {
       const el = candidates[i];
-      if (el.contains(videos[0]) || el.tagName === "VIDEO") continue;
-      const st = window.getComputedStyle(el);
-      if (st.position !== "fixed" && st.position !== "absolute") continue;
-      const z = parseInt(st.zIndex, 10);
-      if (!Number.isFinite(z) || z < 999) continue;
-      const rect = el.getBoundingClientRect();
-      const coversLargeArea = rect.width >= vw * 0.55 && rect.height >= vh * 0.4;
-      const looksInvisible =
-        parseFloat(st.opacity) <= 0.05 ||
-        ((st.backgroundColor === "rgba(0, 0, 0, 0)" || st.backgroundColor === "transparent") &&
-          el.innerText.trim().length === 0 &&
-          el.querySelectorAll("video, button, input, svg").length === 0);
+      if (!el || el.id === "safaricast-video-overlay-host" || el.tagName === "VIDEO") continue;
+      let containsMedia = false;
+      for (let j = 0; j < videos.length && !containsMedia; j++) {
+        if (typeof el.contains === "function" && el.contains(videos[j])) containsMedia = true;
+      }
+      for (let j = 0; j < iframes.length && !containsMedia; j++) {
+        if (typeof el.contains === "function" && el.contains(iframes[j])) containsMedia = true;
+      }
+      if (containsMedia) continue;
 
-      if (coversLargeArea && looksInvisible) {
+      const isAnchor = el.tagName === "A";
+      const { isTransparentOverlay } = looksLikeClickjackElement(el, isAnchor);
+      if (isTransparentOverlay) {
         el.style.setProperty("pointer-events", "none", "important");
         el.style.setProperty("display", "none", "important");
-        shieldBlockCount += 1;
-        emit({ kind: "shield_block", reason: "clickjack_overlay", count: shieldBlockCount });
+        recordShieldBlock("clickjack_overlay");
       }
     }
   }
@@ -249,9 +899,16 @@
     if (!text || typeof text !== "string" || !text.includes("#EXTM3U")) return null;
     const isMaster = text.includes("#EXT-X-STREAM-INF");
     const isMedia = text.includes("#EXTINF");
+    let maxWidth = 0;
     let maxHeight = 0;
+    let bestChildScore = -1;
+    let bestChildWidth = 0;
+    let bestChildHeight = 0;
+    let bestChildBandwidth = -1;
+    let bestChildUrl = "";
     let duration = 0;
     const childUrls = [];
+    const masterVariants = [];
     let isAudioOnly = false;
     let mapUri = "";
     let audioTrackIdx = 0;
@@ -286,10 +943,17 @@
         if (m) mapUri = m[1];
       } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
-        if (resMatch) {
-          const h = parseInt(resMatch[2], 10);
-          if (h > maxHeight) maxHeight = h;
-        }
+        const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+        const w = resMatch ? parseInt(resMatch[1], 10) : 0;
+        const h = resMatch ? parseInt(resMatch[2], 10) : 0;
+        const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+        if (w > maxWidth) maxWidth = w;
+        if (h > maxHeight) maxHeight = h;
+        // Compare effective 16:9 tier using short/long sides so cinemascope 3840x1608 beats 1920x1080
+        // without over-scoring portrait videos like 1080x1920 over landscape 2560x1440
+        const tierScore = (w > 0 && h > 0)
+          ? Math.max(Math.min(w, h), Math.round((Math.max(w, h) * 9) / 16))
+          : Math.max(h, Math.round((w * 9) / 16));
         // Next non-comment line is the child variant URL
         for (let j = i + 1; j < lines.length; j++) {
           const next = lines[j].trim();
@@ -297,7 +961,28 @@
             const abs = (() => {
               try { return new URL(next, effectiveBaseUrl).href; } catch (_) { return null; }
             })();
-            if (abs) childUrls.push(abs);
+            if (abs) {
+              childUrls.push(abs);
+              const qTier = normalizeQualityTier(w, h, abs);
+              const qLabel = formatQualityTierLabel(qTier);
+              if (qTier > 0 || bw > 0) {
+                masterVariants.push({
+                  url: abs,
+                  label: qLabel || (bw > 0 ? `${Math.round(bw / 1000)}k` : "Stream"),
+                  width: w,
+                  height: h,
+                  bandwidth: bw,
+                  tier: qTier
+                });
+              }
+              if (tierScore > bestChildScore || (tierScore === bestChildScore && bw > bestChildBandwidth)) {
+                bestChildScore = tierScore;
+                bestChildWidth = w;
+                bestChildHeight = h;
+                bestChildBandwidth = bw;
+                bestChildUrl = abs;
+              }
+            }
             break;
           }
         }
@@ -377,14 +1062,19 @@
       isMaster,
       isMedia,
       isAudioOnly,
+      maxWidth,
       maxHeight,
+      bestChildUrl,
+      bestChildWidth,
+      bestChildHeight,
+      masterVariants,
       duration: duration > 0 ? Math.round(duration) : 0,
       childUrls
     };
   }
 
   function emitDecryptedAudio(audUrl, text, opts = {}) {
-    if (!audUrl || !text || typeof text !== "string" || text.length < 20 || text.length > 250000) return false;
+    if (!audUrl || !text || typeof text !== "string" || text.length < 20 || text.length > MAX_PLAYLIST_TEXT_BYTES) return false;
     if (text.indexOf("#EXTM3U") === -1 || text.indexOf("#EXTINF:") === -1) return false;
     const canon = canonicalMediaUrl(audUrl);
     if (canon) {
@@ -1057,7 +1747,7 @@
         return;
       }
       const text = res.text;
-      if (text && text.length <= 180000 && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
+      if (text && text.length <= MAX_INLINE_VOD_MANIFEST_BYTES && text.trimStart().startsWith("#EXTM3U") && text.includes("#EXTINF:")) {
         emitDecryptedAudio(audUrl, text, { prefetched: true, decrypted: false, plaintextDirect: true });
       } else {
         // Non-#EXTM3U payload on HTTP 200 means this audio playlist is encrypted:
@@ -1245,6 +1935,278 @@
     emit({ kind: "chapter_track", url: abs });
   }
 
+  function normalizeQualityTier(width, height, url) {
+    const w = Number(width) || 0;
+    const h = Number(height) || 0;
+    if (w > 0 && h > 0) {
+      const shortSide = Math.min(w, h);
+      const longSide = Math.max(w, h);
+      if (shortSide >= 2160 || longSide >= 3800) return 2160;
+      if (shortSide >= 1440 || longSide >= 2500) return 1440;
+      if (shortSide >= 1080 || longSide >= 1900) return 1080;
+      if (shortSide >= 720 || longSide >= 1200) return 720;
+      if (shortSide >= 480 || longSide >= 800) return 480;
+      if (shortSide >= 360 || longSide >= 600) return 360;
+      return 0;
+    }
+    if (h > 0 || w > 0) {
+      if (h >= 2160 || w >= 3800) return 2160;
+      if (h >= 1440 || w >= 2500) return 1440;
+      if (h >= 1080 || w >= 1900) return 1080;
+      if (h >= 720 || w >= 1200) return 720;
+      if (h >= 480 || w >= 800) return 480;
+      if (h >= 360 || w >= 600) return 360;
+      return 0;
+    }
+    if (url && typeof url === "string") {
+      try {
+        const segs = new URL(url).pathname.split("/").filter(Boolean);
+        if (segs.length) {
+          const fname = segs[segs.length - 1].replace(/\.[a-z0-9]{2,5}$/i, "").toLowerCase();
+          const m = fname.match(/(?:^|[._-])(?:[svhqfr])?(2160|1440|1080|720|480|360)p(?:[._-]|$)/i);
+          if (m) return parseInt(m[1], 10);
+        }
+      } catch (_) {}
+    }
+    return 0;
+  }
+
+  function formatQualityTierLabel(tier) {
+    if (tier >= 2160) return "4K";
+    if (tier >= 1440) return "1440p";
+    if (tier >= 1080) return "1080p";
+    if (tier >= 720) return "720p";
+    if (tier >= 480) return "480p";
+    if (tier >= 360) return "360p";
+    return "";
+  }
+
+  function parseQualityHint(rawHint, url) {
+    let tier = 0;
+    if (typeof rawHint === "number" && Number.isFinite(rawHint) && rawHint >= 240 && rawHint <= 4320) {
+      tier = normalizeQualityTier(0, rawHint, "");
+    } else if (typeof rawHint === "string" && rawHint.trim()) {
+      const s = rawHint.trim().toLowerCase();
+      const pMatch = s.match(/(?:^|[^0-9])(2160|1440|1080|720|480|360)p?(?:[^0-9]|$)/);
+      if (pMatch) tier = parseInt(pMatch[1], 10);
+      else if (/\b(?:4k|uhd|ultra\s*hd)\b/.test(s)) tier = 2160;
+      else if (/\b(?:2k|qhd)\b/.test(s)) tier = 1440;
+      else if (/\b(?:fhd|full\s*hd)\b/.test(s)) tier = 1080;
+      else if (/\bhd\b/.test(s)) tier = 720;
+      else if (/\bsd\b/.test(s)) tier = 480;
+    }
+    if (!tier && url) tier = normalizeQualityTier(0, 0, url);
+    return { tier, label: formatQualityTierLabel(tier) };
+  }
+
+  function prefetchQualityVariantManifest(variant) {
+    if (!origFetch || !variant || !variant.url || typeof variant.url !== "string") return false;
+    if (!/\.m3u8(\?|$)/i.test(variant.url)) return false;
+    const canon = canonicalMediaUrl(variant.url);
+    const exactKey = variant.url.split("#")[0];
+    if (!canon || prefetchedQualityUrls.has(exactKey) || prefetchedQualityUrls.size >= 12) return false;
+    if (plaintextManifestUrls.has(canon) || prefetchedVideoManifestUrls.has(canon)) return false;
+    prefetchedQualityUrls.add(exactKey);
+    prefetchedQualityUrls.add(canon);
+
+    const doFetch = (opts) => origFetch(variant.url, opts).then((resp) => {
+      if (!resp) return { ok: false, status: 0, url: variant.url, text: "" };
+      if (!resp.ok) return { ok: false, status: resp.status, url: resp.url || variant.url, text: "" };
+      const cl = parseInt((resp.headers && resp.headers.get && resp.headers.get("content-length")) || "0", 10);
+      if (cl && cl > MAX_PLAYLIST_TEXT_BYTES) {
+        try { resp.body && typeof resp.body.cancel === "function" && resp.body.cancel(); } catch (_) {}
+        return { ok: false, status: 200, url: resp.url || variant.url, text: "" };
+      }
+      if (typeof resp.text !== "function") return { ok: false, status: resp.status, url: resp.url || variant.url, text: "" };
+      return resp.text().then((text) => ({ ok: true, status: resp.status, url: resp.url || variant.url, text: text || "" }));
+    });
+
+    doFetch(undefined).then((res) => {
+      if (!res.ok && (res.status === 401 || res.status === 403)) {
+        return doFetch({ credentials: "include" });
+      }
+      return res;
+    }).then((res) => {
+      if (!res || !res.ok || !res.text || res.text.length > MAX_PLAYLIST_TEXT_BYTES) return;
+      const trimmed = res.text.trimStart();
+      if (!trimmed.startsWith("#EXTM3U")) return;
+      const finalUrl = res.url || variant.url;
+      const parsed = parseM3U8(res.text, finalUrl);
+      if (!parsed || parsed.isMaster || !parsed.isMedia || parsed.isAudioOnly) return;
+      if (!shouldInlineVODManifest(finalUrl, res.text, parsed)) return;
+      plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
+      plaintextManifestUrls.add(canon);
+      emit({
+        kind: "quality_manifest",
+        url: variant.url,
+        finalUrl,
+        label: variant.label || "",
+        width: variant.width || parsed.maxWidth || 0,
+        height: variant.height || parsed.maxHeight || variant.tier || 0,
+        duration: parsed.duration || 0,
+        inlineManifest: res.text
+      });
+    }).catch(() => {});
+    return true;
+  }
+
+  function activateQualityGroup(group, anchorUrl) {
+    if (!group || !group.variants || group.variants.length < 2) return;
+    const key = `${group.id}|${(anchorUrl || group.anchorUrl || "").split("#")[0]}`;
+    if (activatedQualityGroupIds.has(key)) return;
+    activatedQualityGroupIds.add(key);
+
+    emit({
+      kind: "quality_variants",
+      anchorUrl: anchorUrl || group.anchorUrl || group.variants[0].url,
+      variants: group.variants.map((v) => ({
+        url: v.url,
+        label: v.label,
+        width: v.width || 0,
+        height: v.height || v.tier || 0,
+        bandwidth: v.bandwidth || 0
+      }))
+    });
+
+    // For tokenized/IP-locked VOD .m3u8 groups, prefetch highest quality first (plus up to 3 lower tiers)
+    // from Safari's browser session so SafariCast can auto-start in highest quality AND switch tiers seamlessly.
+    let prefetchedCount = 0;
+    for (const v of group.variants) {
+      if (prefetchedCount >= 4) break;
+      if (/\.m3u8(\?|$)/i.test(v.url) && (hasEphemeralTokenURL(v.url) || hasPathTokenURL(v.url))) {
+        if (prefetchQualityVariantManifest(v)) {
+          prefetchedCount += 1;
+        }
+      }
+    }
+  }
+
+  function registerQualityVariantGroup(rawVariants, anchorUrl = "", autoActivate = false) {
+    if (!Array.isArray(rawVariants) || rawVariants.length < 2) return;
+    const byTier = new Map();
+    const seenUrlsInGroup = new Set();
+    for (const v of rawVariants) {
+      if (!v || typeof v.url !== "string" || !/^https?:\/\//i.test(v.url)) continue;
+      const noFrag = v.url.split("#")[0];
+      const canon = canonicalMediaUrl(v.url);
+      if (!noFrag || seenUrlsInGroup.has(noFrag)) continue;
+      seenUrlsInGroup.add(noFrag);
+      const tier = v.tier || normalizeQualityTier(v.width, v.height, v.url);
+      const label = v.label || formatQualityTierLabel(tier);
+      if (!tier && !v.bandwidth) continue;
+      const tierKey = tier ? `t:${tier}` : `bw:${v.bandwidth}`;
+      const existing = byTier.get(tierKey);
+      if (!existing || ((v.bandwidth || 0) > (existing.bandwidth || 0))) {
+        byTier.set(tierKey, {
+          url: v.url,
+          noFrag,
+          canon,
+          label: label || `${Math.round((v.bandwidth || 0) / 1000)}k`,
+          width: v.width || 0,
+          height: v.height || tier || 0,
+          bandwidth: v.bandwidth || 0,
+          tier
+        });
+      }
+    }
+    const variants = Array.from(byTier.values()).sort((a, b) => {
+      if (b.tier !== a.tier) return b.tier - a.tier;
+      return (b.bandwidth || 0) - (a.bandwidth || 0);
+    });
+    if (variants.length < 2) return;
+    const id = variants.map((v) => v.noFrag).join("|");
+    let group = qualityVariantGroups.find((g) => g.id === id);
+    if (!group) {
+      group = { id, anchorUrl, variants };
+      qualityVariantGroups.push(group);
+      if (qualityVariantGroups.length > 12) qualityVariantGroups.shift();
+    }
+    if (autoActivate) {
+      activateQualityGroup(group, anchorUrl || variants[0].url);
+      return;
+    }
+    // Only activate JSON-discovered quality groups once a member URL is actually loaded by the player!
+    for (const u of seenUrls) {
+      const noFragU = u.split("#")[0];
+      const cu = canonicalMediaUrl(u);
+      if (variants.some((v) => v.noFrag === noFragU || (cu && v.canon === cu))) {
+        activateQualityGroup(group, u);
+        break;
+      }
+    }
+  }
+
+  function tryExtractQualityVariantsFromArray(arr, baseUrl) {
+    if (!Array.isArray(arr) || arr.length < 2 || arr.length > 16) return;
+    // Reject movie/episode catalog lists (distinct IDs, titles/posters/overviews)
+    const catalogIds = new Set();
+    let looksLikeCatalog = false;
+    for (const item of arr) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (item.poster || item.poster_path || item.backdrop_path || item.overview || item.synopsis) {
+        looksLikeCatalog = true;
+        break;
+      }
+      const cid = item.tmdbId ?? item.imdbId ?? item.episodeNumber ?? item.episode_number ?? item.episode ?? item.ep ?? item.seasonNumber;
+      if (cid != null) catalogIds.add(String(cid));
+    }
+    if (looksLikeCatalog || catalogIds.size >= 2) return;
+
+    const extracted = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rawUrl = item.url || item.file || item.src || item.uri || item.link;
+      if (typeof rawUrl !== "string" || !rawUrl.trim()) continue;
+      let abs = "";
+      try { abs = new URL(rawUrl.trim(), baseUrl).href; } catch (_) { continue; }
+      if (!/^https?:\/\//i.test(abs) || SUB_EXT_RE.test(abs)) continue;
+      const itemType = String(item.type || item.mimeType || item.format || "").toLowerCase();
+      const isMediaUrl = MEDIA_EXT_RE.test(abs) || /mpegurl|hls|mp4|webm|dash|video/.test(itemType);
+      if (!isMediaUrl) continue;
+      const hintVal = item.quality ?? item.resolution ?? item.res ?? item.size ?? item.label ?? item.name ?? item.height;
+      const parsedHint = parseQualityHint(hintVal, abs);
+      if (!parsedHint.tier) continue;
+      extracted.push({
+        url: abs,
+        label: parsedHint.label,
+        width: Number(item.width) || 0,
+        height: Number(item.height) || parsedHint.tier,
+        bandwidth: Number(item.bandwidth || item.bitrate) || 0,
+        tier: parsedHint.tier
+      });
+    }
+    if (extracted.length >= 2) {
+      registerQualityVariantGroup(extracted, "", false);
+    }
+  }
+
+  function tryExtractQualityVariantsFromMap(obj, baseUrl) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    const keys = Object.keys(obj);
+    if (keys.length < 2 || keys.length > 12) return;
+    const extracted = [];
+    for (const k of keys) {
+      const val = obj[k];
+      if (typeof val !== "string" || !val.trim()) continue;
+      let abs = "";
+      try { abs = new URL(val.trim(), baseUrl).href; } catch (_) { continue; }
+      if (!/^https?:\/\//i.test(abs) || SUB_EXT_RE.test(abs) || !MEDIA_EXT_RE.test(abs)) continue;
+      const parsedHint = parseQualityHint(k, "");
+      if (!parsedHint.tier) continue;
+      extracted.push({
+        url: abs,
+        label: parsedHint.label,
+        width: 0,
+        height: parsedHint.tier,
+        bandwidth: 0,
+        tier: parsedHint.tier
+      });
+    }
+    if (extracted.length >= 2) {
+      registerQualityVariantGroup(extracted, "", false);
+    }
+  }
+
   function looksLikeSubtitleOrSkipJSON(text) {
     if (!text || typeof text !== "string" || text.length < 24 || text.length > 300000) return false;
     let first = "";
@@ -1253,7 +2215,9 @@
       if (ch > 32) { first = text[i]; break; }
     }
     if (first !== "{" && first !== "[") return false;
-    return /\.(?:vtt|srt|ass|ssa)/i.test(text) || /"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text);
+    return /\.(?:vtt|srt|ass|ssa)/i.test(text) ||
+      /"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text) ||
+      (/\.(?:m3u8|mp4|webm|mpd)/i.test(text) && /"(?:sources|qualities|streams|levels|files|variants|quality|resolution|2160p|1440p|1080p|720p|480p|4k)"/i.test(text));
   }
 
   function extractSubtitlesFromParsedObj(obj, baseUrl) {
@@ -1271,10 +2235,12 @@
       const visit = (node, depth) => {
         if (!node || depth > 8) return;
         if (Array.isArray(node)) {
+          tryExtractQualityVariantsFromArray(node, baseUrl);
           for (const item of node) visit(item, depth + 1);
           return;
         }
         if (typeof node === "object") {
+          tryExtractQualityVariantsFromMap(node, baseUrl);
           const fileUrl = node.file || node.url || node.src || node.uri || node.link || node.path;
           const kind = String(node.kind || node.type || "").toLowerCase();
           if (typeof fileUrl === "string" && kind === "chapters") {
@@ -1360,7 +2326,11 @@
 
   function extractSubtitlesFromJSON(text, baseUrl) {
     if (!text || text.length > 300000) return;
-    if (!/\.(vtt|srt|ass|ssa)/i.test(text) && !/"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text)) return;
+    if (
+      !/\.(vtt|srt|ass|ssa)/i.test(text) &&
+      !/"(?:tracks|subtitles|captions|intro|outro|opening|ending|chapters|skipTimes|skip_times)"/i.test(text) &&
+      !(/\.(?:m3u8|mp4|webm|mpd)/i.test(text) && /"(?:sources|qualities|streams|levels|files|variants|quality|resolution|2160p|1440p|1080p|720p|480p|4k)"/i.test(text))
+    ) return;
     try {
       const obj = origJSONParse ? origJSONParse(text) : JSON.parse(text);
       extractSubtitlesFromParsedObj(obj, baseUrl);
@@ -1401,7 +2371,7 @@
 
   function hasEphemeralTokenURL(url) {
     if (!url || typeof url !== "string") return false;
-    return /[?&](?:token|sig|signature|expires|exp|auth|key)=|eyJ[A-Za-z0-9_-]{10,}/i.test(url);
+    return /[?&](?:token|sig|signature|expires|exp|auth|key|md5|hash|hmac|hdnts|policy|st|verify)=|[?&][a-z]=[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}/i.test(url);
   }
 
   function hasPathTokenURL(url) {
@@ -1412,6 +2382,78 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function shouldInlineVODManifest(url, text, parsed) {
+    if (!parsed || !parsed.isMedia || parsed.isMaster) return false;
+    if (!text || typeof text !== "string" || text.length > MAX_INLINE_VOD_MANIFEST_BYTES) return false;
+    // Only inline VOD media playlists (#EXT-X-ENDLIST); inlining live sliding-window playlists freezes live streams!
+    if (!/#EXT-X-ENDLIST\b/i.test(text)) return false;
+    return hasEphemeralTokenURL(url) || hasPathTokenURL(url);
+  }
+
+  // On iPhone Safari, native <video src="...m3u8"> bypasses JS fetch/XHR so manifest metadata,
+  // multi-language audio tracks, subtitles, and tokenized inline playlists are never seen unless prefetched once.
+  function prefetchNativeVideoManifest(rawUrl, hintHeight = 0, hintWidth = 0) {
+    if (!origFetch || !rawUrl || typeof rawUrl !== "string") return;
+    const canon = canonicalMediaUrl(rawUrl);
+    if (!canon || plaintextManifestUrls.has(canon) || seenNetworkPlaylistUrls.has(canon) || prefetchedVideoManifestUrls.has(canon) || prefetchedQualityUrls.has(canon) || prefetchedVideoManifestUrls.size >= 8) return;
+    prefetchedVideoManifestUrls.add(canon);
+
+    const doFetch = (opts) => origFetch(rawUrl, opts).then((resp) => {
+      if (!resp) return { ok: false, status: 0, url: rawUrl, text: "" };
+      if (!resp.ok) return { ok: false, status: resp.status, url: resp.url || rawUrl, text: "" };
+      const cl = parseInt((resp.headers && resp.headers.get && resp.headers.get("content-length")) || "0", 10);
+      if (cl && cl > MAX_PLAYLIST_TEXT_BYTES) {
+        try { resp.body && typeof resp.body.cancel === "function" && resp.body.cancel(); } catch (_) {}
+        return { ok: false, status: 200, url: resp.url || rawUrl, text: "" };
+      }
+      if (typeof resp.text !== "function") return { ok: false, status: resp.status, url: resp.url || rawUrl, text: "" };
+      return resp.text().then((text) => ({ ok: true, status: resp.status, url: resp.url || rawUrl, text: text || "" }));
+    });
+
+    doFetch(undefined).then((res) => {
+      if (!res.ok && (res.status === 401 || res.status === 403)) {
+        return doFetch({ credentials: "include" });
+      }
+      return res;
+    }).then((res) => {
+      if (!res || !res.ok || !res.text || res.text.length > MAX_PLAYLIST_TEXT_BYTES) return;
+      const trimmed = res.text.trimStart();
+      if (!trimmed.startsWith("#EXTM3U")) return;
+      const finalUrl = res.url || rawUrl;
+      const parsed = parseM3U8(res.text, finalUrl);
+      if (!parsed) return;
+      plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
+      plaintextManifestUrls.add(canon);
+      if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
+        emitDecryptedAudio(finalUrl, res.text, { prefetched: true, decrypted: false, plaintextDirect: true });
+        return;
+      }
+      const shouldInline = shouldInlineVODManifest(finalUrl, res.text, parsed);
+      reportCandidate(finalUrl, {
+        contentType: "application/x-mpegurl",
+        source: "fetch",
+        inlineManifest: shouldInline ? res.text : "",
+        width: parsed.maxWidth || hintWidth || 0,
+        height: parsed.maxHeight || hintHeight || 0,
+        ...parsed
+      });
+      // For native iPhone <video src="...master.m3u8?token=...">, also prefetch the highest-quality child variant
+      // so tokenized/IP-locked VOD media playlists can be inlined from Safari's browser session.
+      if (parsed.isMaster) {
+        const bestChild = parsed.bestChildUrl || (parsed.childUrls && parsed.childUrls[0]) || "";
+        if (bestChild && (
+          hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl) ||
+          hasEphemeralTokenURL(bestChild) || hasPathTokenURL(bestChild)
+        )) {
+          prefetchNativeVideoManifest(bestChild, parsed.bestChildHeight || parsed.maxHeight || 0, parsed.bestChildWidth || parsed.maxWidth || 0);
+        }
+        if (parsed.masterVariants && parsed.masterVariants.length >= 2) {
+          registerQualityVariantGroup(parsed.masterVariants, finalUrl, true);
+        }
+      }
+    }).catch(() => {});
   }
 
   function reportCandidate(rawUrl, meta = {}) {
@@ -1452,6 +2494,19 @@
     if (!looksMedia) return;
 
     seenUrls.add(url);
+    const canonReported = canonicalMediaUrl(url);
+    for (const group of qualityVariantGroups) {
+      if (group.variants.some((v) => v.url === url || (canonReported && v.canon === canonReported))) {
+        activateQualityGroup(group, url);
+      }
+    }
+    const isNativeVideoHLS =
+      (meta.source === "video_src" || meta.source === "dom_video" || meta.source === "perf") &&
+      !meta.inlineManifest &&
+      (/\.m3u8(\?|$)/i.test(url) || ct.includes("mpegurl"));
+    if (isNativeVideoHLS) {
+      prefetchNativeVideoManifest(url);
+    }
     emit({
       kind: "video",
       url,
@@ -1464,7 +2519,7 @@
       inlineManifest: meta.inlineManifest || "",
       childUrls: meta.childUrls || [],
       duration: meta.duration || 0,
-      width: meta.width || 0,
+      width: meta.width || meta.maxWidth || 0,
       height: meta.height || meta.maxHeight || 0,
       isPlaying: !!meta.isPlaying,
       isMuted: !!meta.isMuted,
@@ -1477,7 +2532,7 @@
   }
 
   function handleDecryptedManifest(text, explicitBaseUrl = "") {
-    if (!text || text.length < 20 || text.length > 250000) return;
+    if (!text || text.length < 20 || text.length > MAX_PLAYLIST_TEXT_BYTES) return;
     if (text.indexOf("#EXTM3U") === -1) return;
     if (text.indexOf("#EXT-X-STREAM-INF") === -1 && text.indexOf("#EXTINF:") === -1) return;
 
@@ -1776,10 +2831,14 @@
   if (origFetch) {
     ourFetchWrapper = function (input, init) {
       const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+      const reqMethod = String((init && init.method) || (input && typeof input === "object" && input.method) || "GET").toUpperCase();
+      const isProbeMethod = reqMethod === "HEAD" || reqMethod === "OPTIONS";
       const absReq = toAbsURL(reqUrl);
       const isOwnPrefetchReq = absReq ? matchesUrlSet(inFlightPrefetchAudioUrls, absReq) : false;
-      if (absReq && !isOwnPrefetchReq && (/\.m3u8(\?|$)/i.test(absReq) || matchesUrlSet(masterAudioUrls, absReq) || matchesUrlSet(masterVideoUrls, absReq))) {
+      if (absReq && !isOwnPrefetchReq && !isProbeMethod && (/\.m3u8(\?|$)/i.test(absReq) || matchesUrlSet(masterAudioUrls, absReq) || matchesUrlSet(masterVideoUrls, absReq))) {
         lastMediaRequestUrl = absReq;
+        const canonReq = canonicalMediaUrl(absReq);
+        if (canonReq) seenNetworkPlaylistUrls.add(canonReq);
       }
       const p = origFetch(input, init).then((resp) => {
         try {
@@ -1829,9 +2888,11 @@
             } catch (_) {}
           }
 
-          if (isLikelyPlaylistURL) {
+          if (isLikelyPlaylistURL && !isProbeMethod) {
+            const canonFinal = canonicalMediaUrl(finalUrl);
+            if (canonFinal && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonFinal);
             const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
-            if (!cl || cl <= 300000) {
+            if (!cl || cl <= MAX_PLAYLIST_TEXT_BYTES) {
               const cloned = resp.clone();
               const readPlaylistBody = typeof cloned.arrayBuffer === "function"
                 ? cloned.arrayBuffer().then((buf) => {
@@ -1843,21 +2904,24 @@
                     text: text || ""
                   }));
               readPlaylistBody.then(({ bytes, text }) => {
-                if (bytes && bytes.length > 300000) return;
-                if (text && text.length > 300000) return;
+                if (bytes && bytes.length > MAX_PLAYLIST_TEXT_BYTES) return;
+                if (text && text.length > MAX_PLAYLIST_TEXT_BYTES) return;
                 const parsed = text ? parseM3U8(text, finalUrl) : null;
                 if (parsed) {
                   plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
                   if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                     emitDecryptedAudio(finalUrl, text, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
                   } else if (!isOwnPrefetch) {
-                    const shouldInline = parsed.isMedia && !parsed.isMaster && (hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl)) && text.length <= 160000;
+                    const shouldInline = shouldInlineVODManifest(finalUrl, text, parsed);
                     reportCandidate(finalUrl, {
                       contentType: "application/x-mpegurl",
                       source: "fetch",
                       inlineManifest: shouldInline ? text : "",
                       ...parsed
                     });
+                    if (parsed.isMaster && parsed.masterVariants && parsed.masterVariants.length >= 2) {
+                      registerQualityVariantGroup(parsed.masterVariants, finalUrl, true);
+                    }
                   }
                 } else if (!isOwnPrefetch) {
                   // Non-#EXTM3U body (often client-side encrypted manifest) -> remember raw bytes & base URL and demote raw URL
@@ -1883,17 +2947,20 @@
             // Disguised/extensionless HLS video segments (2-10 MB each) often lack Content-Length over CORS
             // and calling resp.clone().text() on every segment causes WebKit Jetsam tab reloads.
             const cl = parseInt((resp.headers && resp.headers.get("content-length")) || "0", 10);
-            if (!cl || cl <= 250000) {
+            if (!cl || cl <= MAX_PLAYLIST_TEXT_BYTES) {
               resp.clone().text().then((text) => {
-                if (!text || text.length > 250000) return;
+                if (!text || text.length > MAX_PLAYLIST_TEXT_BYTES) return;
                 const trimmed = text.trimStart();
                 if (trimmed.startsWith("#EXTM3U")) {
+                  const canonSniff = canonicalMediaUrl(finalUrl);
+                  if (canonSniff && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonSniff);
                   const parsed = parseM3U8(text, finalUrl);
                   if (parsed) {
+                    plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
                     if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                       emitDecryptedAudio(finalUrl, text, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
                     } else if (!isOwnPrefetch) {
-                      const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && text.length <= 160000;
+                      const shouldInline = shouldInlineVODManifest(finalUrl, text, parsed);
                       reportCandidate(finalUrl, {
                         contentType: "application/x-mpegurl",
                         source: "fetch_sniff",
@@ -1902,9 +2969,9 @@
                       });
                     }
                   }
-                } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+                } else if (text.length <= 250000 && (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]"))) {
                   reportSubtitle(finalUrl, "", "", "fetch", text);
-                } else {
+                } else if (text.length <= 250000) {
                   extractSubtitlesFromJSON(text, finalUrl);
                 }
               }).catch(() => {});
@@ -1920,9 +2987,13 @@
 
   ourXHROpen = function (method, url) {
     this.__scUrl = typeof url === "string" ? url : "";
+    this.__scMethod = String(method || "GET").toUpperCase();
+    const isProbeMethod = this.__scMethod === "HEAD" || this.__scMethod === "OPTIONS";
     const abs = toAbsURL(this.__scUrl);
-    if (abs && !matchesUrlSet(inFlightPrefetchAudioUrls, abs) && (/\.m3u8(\?|$)/i.test(abs) || matchesUrlSet(masterAudioUrls, abs) || matchesUrlSet(masterVideoUrls, abs))) {
+    if (abs && !isProbeMethod && !matchesUrlSet(inFlightPrefetchAudioUrls, abs) && (/\.m3u8(\?|$)/i.test(abs) || matchesUrlSet(masterAudioUrls, abs) || matchesUrlSet(masterVideoUrls, abs))) {
       lastMediaRequestUrl = abs;
+      const canonAbs = canonicalMediaUrl(abs);
+      if (canonAbs) seenNetworkPlaylistUrls.add(canonAbs);
     }
     return origXHROpen.apply(this, arguments);
   };
@@ -1940,25 +3011,31 @@
         let respBytes = null;
         // Mobile Safari / hls.js frequently loads plaintext .m3u8 via responseType="arraybuffer";
         // decode via origTextDecode before assuming the manifest is encrypted!
-        if (!respText && this.responseType === "arraybuffer" && this.response instanceof ArrayBuffer && this.response.byteLength > 0 && this.response.byteLength <= 300000) {
+        if (!respText && this.responseType === "arraybuffer" && this.response instanceof ArrayBuffer && this.response.byteLength > 0 && this.response.byteLength <= MAX_PLAYLIST_TEXT_BYTES) {
           respBytes = new Uint8Array(this.response).slice();
           respText = decodeUtf8Bytes(respBytes);
         }
+        const isProbeMethod = this.__scMethod === "HEAD" || this.__scMethod === "OPTIONS";
         const isKnownChildPlaylist = matchesUrlSet(masterAudioUrls, finalUrl) || matchesUrlSet(masterVideoUrls, finalUrl);
-        if (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist) {
+        if (!isProbeMethod && (lower.includes(".m3u8") || ct.toLowerCase().includes("mpegurl") || isKnownChildPlaylist)) {
+          const canonXhr = canonicalMediaUrl(finalUrl);
+          if (canonXhr && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonXhr);
           const parsed = respText ? parseM3U8(respText, finalUrl) : null;
           if (parsed) {
             plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
             if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
               emitDecryptedAudio(finalUrl, respText, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
             } else if (!isOwnPrefetch) {
-              const shouldInline = parsed.isMedia && !parsed.isMaster && (hasEphemeralTokenURL(finalUrl) || hasPathTokenURL(finalUrl)) && respText.length <= 160000;
+              const shouldInline = shouldInlineVODManifest(finalUrl, respText, parsed);
               reportCandidate(finalUrl, {
                 contentType: "application/x-mpegurl",
                 source: "xhr",
                 inlineManifest: shouldInline ? respText : "",
                 ...parsed
               });
+              if (parsed.isMaster && parsed.masterVariants && parsed.masterVariants.length >= 2) {
+                registerQualityVariantGroup(parsed.masterVariants, finalUrl, true);
+              }
             }
           } else if (!isOwnPrefetch) {
             const rawBytes = respBytes || (respText && typeof TextEncoder !== "undefined" ? new TextEncoder().encode(respText) : null);
@@ -1974,15 +3051,18 @@
           }
         } else if (MEDIA_EXT_RE.test(finalUrl) || SUB_EXT_RE.test(finalUrl) || SUB_CT_RE.test(ct) || ct.toLowerCase().includes("video/")) {
           reportCandidate(finalUrl, { contentType: ct, source: "xhr" });
-        } else if (respText.length > 0 && respText.length < 300000) {
+        } else if (respText.length > 0 && respText.length <= MAX_PLAYLIST_TEXT_BYTES) {
           const trimmed = respText.trimStart();
           if (trimmed.startsWith("#EXTM3U")) {
+            const canonXhrSniff = canonicalMediaUrl(finalUrl);
+            if (canonXhrSniff && !isOwnPrefetch) seenNetworkPlaylistUrls.add(canonXhrSniff);
             const parsed = parseM3U8(respText, finalUrl);
             if (parsed) {
+              plaintextManifestUrls.add(canonicalMediaUrl(finalUrl));
               if (parsed.isMedia && (parsed.isAudioOnly || looksAudioOnlyURL(finalUrl))) {
                 emitDecryptedAudio(finalUrl, respText, { prefetched: isOwnPrefetch, decrypted: false, plaintextDirect: true });
               } else if (!isOwnPrefetch) {
-                const shouldInline = parsed.isMedia && !parsed.isMaster && hasEphemeralTokenURL(finalUrl) && respText.length <= 160000;
+                const shouldInline = shouldInlineVODManifest(finalUrl, respText, parsed);
                 reportCandidate(finalUrl, {
                   contentType: "application/x-mpegurl",
                   source: "xhr_sniff",
@@ -1991,9 +3071,9 @@
                 });
               }
             }
-          } else if (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]")) {
+          } else if (respText.length < 300000 && (trimmed.startsWith("WEBVTT") || trimmed.startsWith("[Script Info]"))) {
             reportSubtitle(finalUrl, "", "", "xhr", respText);
-          } else if (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+          } else if (respText.length < 300000 && (ct.toLowerCase().includes("json") || trimmed.startsWith("{") || trimmed.startsWith("["))) {
             extractSubtitlesFromJSON(respText, finalUrl);
           }
         }
@@ -2094,8 +3174,9 @@
     const isPlaying = !v.paused && !v.ended && v.currentTime > 0;
     const duration = Number.isFinite(v.duration) && v.duration > 0 ? Math.round(v.duration) : 0;
     const inAdContainer = isInsideAdContainer(v);
-    const width = v.videoWidth || Math.round(rect.width);
-    const height = v.videoHeight || Math.round(rect.height);
+    // Report only actual decoded media dimensions (never CSS rect size, which mislabels mobile 1080p/4K videos as 480p!)
+    const width = v.videoWidth || 0;
+    const height = v.videoHeight || 0;
 
     // Only emit frame_playback when playback state meaningfully changes (avoids IPC storm during playback!)
     const sig = `${isPlaying ? 1 : 0}|${v.muted ? 1 : 0}|${duration}|${width}x${height}|${visibleArea > 80000 ? 2 : (visibleArea > 0 ? 1 : 0)}|${inAdContainer ? 1 : 0}`;
@@ -2123,13 +3204,14 @@
     });
 
     for (const u of urls) {
+      const isCurrentMedia = !v.currentSrc || u === v.currentSrc;
       reportCandidate(u, {
         fromVideoElement: true,
         source: "dom_video",
-        duration,
-        width,
-        height,
-        isPlaying,
+        duration: isCurrentMedia ? duration : 0,
+        width: isCurrentMedia ? width : 0,
+        height: isCurrentMedia ? height : 0,
+        isPlaying: isCurrentMedia ? isPlaying : false,
         isMuted: !!v.muted || v.volume === 0,
         isLoop: !!v.loop,
         visibleArea,
@@ -2167,10 +3249,17 @@
   document.addEventListener("durationchange", (e) => {
     if (e.target && e.target.tagName === "VIDEO") inspectVideoElement(e.target);
   }, true);
+  document.addEventListener("resize", (e) => {
+    if (e.target && e.target.tagName === "VIDEO") inspectVideoElement(e.target);
+  }, true);
 
   document.addEventListener("DOMContentLoaded", () => {
     scanDOMVideos(true);
     scanPerformanceResources();
+    if (isCrossOriginSubframe) {
+      setTimeout(() => removeClickjackOverlays(), 800);
+      setTimeout(() => removeClickjackOverlays(), 2500);
+    }
   });
   setInterval(() => scanDOMVideos(false), 6000);
 })();

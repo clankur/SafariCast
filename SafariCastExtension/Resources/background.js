@@ -11,7 +11,7 @@ const ALLOW_RULE_MAX = 19999;
 const DYNAMIC_BLOCK_RULE_MIN = 20000;
 const MAX_DYNAMIC_BLOCK_RULES = 4500;
 const FILTER_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Auto-refresh every 24 hours
-const STATIC_CORE_RULE_COUNT = 110;
+const STATIC_CORE_RULE_COUNT = 144;
 
 const FILTER_LIST_SOURCES = [
   {
@@ -34,7 +34,7 @@ const FILTER_LIST_SOURCES = [
 
 let filterUpdateInFlight = null;
 
-const AD_URL_RE = /(doubleclick\.net|googlesyndication\.com|googleadservices\.com|imasdk\.googleapis\.com|adnxs\.com|pubmatic\.com|rubiconproject\.com|spotx|springserve|fwmrm\.net|exoclick|popads|popcash|propellerads|adsterra|juicyads|hilltopads|taboola|outbrain|\/ads\/|\/preroll|\/pre-roll|\/vast|\/vpaid|ad_break|bumper)/i;
+const AD_URL_RE = /(doubleclick\.net|googlesyndication\.com|googleadservices\.com|imasdk\.googleapis\.com|adnxs\.com|pubmatic\.com|rubiconproject\.com|spotx|springserve|fwmrm\.net|exoclick|popads|popcash|popunder|propellerads|monetag|llvpn|adsterra|admaven|clickadu|juicyads|hilltopads|taboola|outbrain|\/ads\/|\/preroll|\/pre-roll|\/vast|\/vpaid|ad_break|bumper)/i;
 
 function getTabBucket(tabId) {
   let b = tabState.get(tabId);
@@ -47,6 +47,8 @@ function getTabBucket(tabId) {
       encryptedAudioUrls: new Set(),
       audioManifests: new Map(), // baseUrl -> { audioManifest, baseUrl, duration, playedAt, prefetched, frameId, frameUrl }
       audioTrackRefs: new Map(), // url -> { url, label, language, isDefault, masterUrl, groupId, frameId, frameUrl }
+      qualityGroups: new Map(), // key -> { anchorUrl, variants, frameId, frameUrl }
+      qualityManifests: new Map(), // url -> { url, finalUrl, inlineManifest, width, height, duration, frameId, frameUrl }
       framePlayback: new Map(), // frameUrl -> telemetry
       pageTitle: "",
       artworkUrl: "",
@@ -95,7 +97,7 @@ async function syncDynamicAllowRules(pausedHosts) {
 // -------------------------------------------------------
 const SAFE_SUBRESOURCE_TYPES = ["script", "xmlhttprequest", "sub_frame", "image", "media", "other"];
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-const UNSUPPORTED_OPT_RE = /(redirect|removeparam|csp=|replace=|badfilter|generichide|genericblock|elemhide|specifichide|match-case|header=|permissions=|uritransform|denyallow|from=|to=|method=|ipaddress)/i;
+const UNSUPPORTED_OPT_RE = /(redirect|removeparam|csp=|replace=|badfilter|generichide|genericblock|elemhide|specifichide|match-case|header=|permissions=|uritransform|denyallow|to=|method=|ipaddress)/i;
 
 function parseABPLineToDNR(rawLine, nextId, seenFilters) {
   const line = rawLine.trim();
@@ -142,17 +144,26 @@ function parseABPLineToDNR(rawLine, nextId, seenFilters) {
       } else if (opt === "popup" || opt === "popunder" || opt === "document" || opt === "doc") {
         // Keep popunder/popup hosts as third-party subresource/subframe blocks so we never break direct user navigation
         domainType = "thirdParty";
-      } else if (opt.startsWith("domain=")) {
-        const doms = opt.slice(7).split("|").filter(Boolean);
+      } else if (opt.startsWith("domain=") || opt.startsWith("from=")) {
+        const doms = opt.slice(opt.indexOf("=") + 1).split("|").filter(Boolean);
         const inc = [];
         const exc = [];
+        let hadPositive = false;
+        let droppedExclusion = false;
         for (const d of doms) {
           if (d.startsWith("~")) {
             const clean = d.slice(1);
             if (DOMAIN_RE.test(clean)) exc.push(clean);
-          } else if (DOMAIN_RE.test(d)) {
-            inc.push(d);
+            else droppedExclusion = true;
+          } else {
+            hadPositive = true;
+            if (DOMAIN_RE.test(d)) inc.push(d);
           }
+        }
+        // Never widen a site-scoped rule into a global block, never drop exclusions,
+        // and never combine initiatorDomains + excludedInitiatorDomains (Safari DNR treats if/unless-domain as mutually exclusive)
+        if (droppedExclusion || (hadPositive && !inc.length) || (!inc.length && !exc.length) || (inc.length && exc.length)) {
+          return null;
         }
         if (inc.length) initiatorDomains = inc;
         if (exc.length) excludedInitiatorDomains = exc;
@@ -179,7 +190,7 @@ function parseABPLineToDNR(rawLine, nextId, seenFilters) {
     if (!DOMAIN_RE.test(hostPart)) return null;
   }
 
-  const dedupKey = `${pattern.toLowerCase()}|${domainType || ""}|${resourceTypes.join(",")}`;
+  const dedupKey = `${pattern.toLowerCase()}|${domainType || ""}|${resourceTypes.join(",")}|${(initiatorDomains || []).join(",")}|${(excludedInitiatorDomains || []).join(",")}`;
   if (seenFilters.has(dedupKey)) return null;
   seenFilters.add(dedupKey);
 
@@ -443,26 +454,101 @@ function scoreAndRankTab(bucket) {
   }
 
   // Build map of child variant URLs belonging to HLS master playlists
-  const childToMaster = new Map();
-  for (const c of rawList) {
-    if (c.isMaster && Array.isArray(c.childUrls)) {
-      for (const childUrl of c.childUrls) {
-        childToMaster.set(childUrl, c);
-      }
+  function absolutizeManifestUris(manifest, baseUrl) {
+    if (!manifest || !baseUrl) return manifest;
+    try {
+      const resolveUri = (raw) => {
+        if (!raw || /^https?:\/\//i.test(raw)) return raw;
+        try { return new URL(raw, baseUrl).href; } catch (_) { return raw; }
+      };
+      return manifest.split(/\r?\n/).map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith("#")) {
+          if (trimmed.includes('URI="')) {
+            return line.replace(/URI="([^"]+)"/g, (_m, u) => `URI="${resolveUri(u)}"`);
+          }
+          return line;
+        }
+        return resolveUri(trimmed);
+      }).join("\n");
+    } catch (_) {
+      return manifest;
     }
   }
 
-  // Propagate duration, resolution, and token-captured inline media manifests from child playlists up to their master
-  for (const c of rawList) {
-    const master = childToMaster.get(c.url);
-    if (master) {
-      if (c.duration > master.duration) master.duration = c.duration;
-      if (c.height > master.height) master.height = c.height;
-      if (c.inlineManifest && c.isMedia && (!master.inlineManifest || master.isMaster)) {
-        master.inlineManifest = c.inlineManifest;
-        master.isMedia = true;
+  function matchResolutionToken(seg, allowAliases) {
+    if (!seg) return 0;
+    // Prefer explicit NNNNp rendition tokens (supporting generic single-letter prefixes like v1080p, s1080p, h720p)
+    const pMatch = seg.match(/(?:^|[._-])(?:[svhqfr])?(2160|1440|1080|720|480|360)p(?:[._-]|$)/i);
+    if (pMatch) return parseInt(pMatch[1], 10);
+    if (!allowAliases) return 0;
+    if (/(?:^|[._-])(?:4k|uhd)(?:[._-]|$)/i.test(seg)) return 2160;
+    if (/(?:^|[._-])(?:2k|qhd)(?:[._-]|$)/i.test(seg)) return 1440;
+    if (/(?:^|[._-])fhd(?:[._-]|$)/i.test(seg)) return 1080;
+    return 0;
+  }
+
+  function inferTierHeightFromUrl(url) {
+    if (!url || typeof url !== "string") return 0;
+    let pathname = "";
+    try { pathname = new URL(url).pathname; } catch (_) { pathname = url.split(/[?#]/)[0]; }
+    const segs = pathname.split("/").filter(Boolean);
+    if (!segs.length) return 0;
+    const filename = segs[segs.length - 1].replace(/\.[a-z0-9]{2,5}$/i, "").toLowerCase();
+    // 1. Check filename first (explicit NNNNp before aliases) so ancestor slugs never override the actual rendition
+    const fromFileExplicit = matchResolutionToken(filename, false);
+    if (fromFileExplicit) return fromFileExplicit;
+    const fromFileAlias = matchResolutionToken(filename, true);
+    if (fromFileAlias) return fromFileAlias;
+    // 2. Fallback to immediate parent directory ONLY if it is a clean standalone rendition dir (never movie slugs or years like 2k-2026)
+    if (segs.length >= 2) {
+      const parent = segs[segs.length - 2].toLowerCase();
+      if (parent.length <= 12 && /^(?:(?:v|s|h|q|hd|hls|vid)[_-]?)?(?:2160p?|1440p?|1080p?|720p?|480p?|360p?|4k|2k|uhd|qhd|fhd)$/i.test(parent)) {
+        const fromParent = matchResolutionToken(parent, true);
+        if (fromParent) return fromParent;
+        const bareNum = parent.match(/^(?:(?:v|s|h|q|hd|hls|vid)[_-]?)?(2160|1440|1080|720|480|360)$/i);
+        if (bareNum) return parseInt(bareNum[1], 10);
       }
     }
+    return 0;
+  }
+
+  // Classify landscape, cinemascope/ultrawide, and portrait resolutions accurately using normalized short/long sides
+  // (e.g. 1920x804 -> 1080p, 3840x1608 -> 4K, portrait 1080x1920 -> 1080p), falling back to URL tags only when dims are 0.
+  function effectiveResolutionTier(width, height, url) {
+    const w = Number(width) || 0;
+    const h = Number(height) || 0;
+    if (w > 0 && h > 0) {
+      const shortSide = Math.min(w, h);
+      const longSide = Math.max(w, h);
+      if (shortSide >= 2160 || longSide >= 3800) return 2160;
+      if (shortSide >= 1440 || longSide >= 2500) return 1440;
+      if (shortSide >= 1080 || longSide >= 1900) return 1080;
+      if (shortSide >= 720 || longSide >= 1200) return 720;
+      if (shortSide >= 480 || longSide >= 800) return 480;
+      if (shortSide >= 360 || longSide >= 600) return 360;
+      return 0;
+    }
+    if (h > 0 || w > 0) {
+      if (h >= 2160 || w >= 3800) return 2160;
+      if (h >= 1440 || w >= 2500) return 1440;
+      if (h >= 1080 || w >= 1900) return 1080;
+      if (h >= 720 || w >= 1200) return 720;
+      if (h >= 480 || w >= 800) return 480;
+      if (h >= 360 || w >= 600) return 360;
+      return 0;
+    }
+    return inferTierHeightFromUrl(url);
+  }
+
+  function formatResolutionTier(tier) {
+    if (tier >= 2160) return "4K";
+    if (tier >= 1440) return "1440p";
+    if (tier >= 1080) return "1080p";
+    if (tier >= 720) return "720p";
+    if (tier >= 480) return "480p";
+    return "";
   }
 
   // Merge frame-level <video> playback telemetry onto HLS/fetch streams from the same frame
@@ -471,14 +557,25 @@ function scoreAndRankTab(bucket) {
     if (fp.lastInteractionAt > maxInteraction) maxInteraction = fp.lastInteractionAt;
   }
 
+  const frameCandidateCount = new Map();
+  for (const c of rawList) {
+    const fUrl = c.frameUrl || "";
+    frameCandidateCount.set(fUrl, (frameCandidateCount.get(fUrl) || 0) + 1);
+  }
+
   let longestDuration = 0;
   const enriched = rawList.map((c) => {
     const fp = bucket.framePlayback.get(c.frameUrl);
     const merged = { ...c };
     if (fp) {
       if (!merged.duration && fp.duration > 0) merged.duration = fp.duration;
-      if (!merged.height && fp.height > 0) merged.height = fp.height;
-      if (!merged.width && fp.width > 0) merged.width = fp.width;
+      // Inherit frame-level video dims when this is the sole stream in the frame (e.g. hls.js MSE)
+      // or when the URL has no explicit rendition tag (avoiding stale 1080p dims on a fresh 4K switch).
+      const multipleInFrame = (frameCandidateCount.get(c.frameUrl || "") || 0) > 1;
+      if (!merged.height && !merged.width && (!multipleInFrame || !inferTierHeightFromUrl(merged.url))) {
+        if (fp.height > 0) merged.height = fp.height;
+        if (fp.width > 0) merged.width = fp.width;
+      }
       if (fp.isPlaying) merged.isPlaying = true;
       if (fp.visibleArea > merged.visibleArea) merged.visibleArea = fp.visibleArea;
       if (fp.lastInteractionAt > merged.lastInteractionAt) merged.lastInteractionAt = fp.lastInteractionAt;
@@ -487,6 +584,38 @@ function scoreAndRankTab(bucket) {
     if (merged.duration > longestDuration) longestDuration = merged.duration;
     return merged;
   });
+
+  // Propagate duration, resolution, and highest-quality token-captured inline media manifest
+  // from child playlists up to their master (without mutating live bucket.videos entries)
+  const childToMaster = new Map();
+  const masterBestInlineTier = new Map();
+  for (const c of enriched) {
+    if (c.isMaster && Array.isArray(c.childUrls)) {
+      for (const childUrl of c.childUrls) {
+        childToMaster.set(childUrl, c);
+      }
+    }
+  }
+  for (const c of enriched) {
+    const master = childToMaster.get(c.url);
+    if (master) {
+      if (c.duration > master.duration) {
+        master.duration = c.duration;
+        if (master.duration > longestDuration) longestDuration = master.duration;
+      }
+      if (c.height > master.height) master.height = c.height;
+      if (c.width > master.width) master.width = c.width;
+      if (c.inlineManifest && c.isMedia) {
+        const prevBestTier = masterBestInlineTier.has(master) ? masterBestInlineTier.get(master) : -1;
+        const candTier = effectiveResolutionTier(c.width, c.height, c.url);
+        if (!master.inlineManifest || candTier >= prevBestTier) {
+          masterBestInlineTier.set(master, candTier);
+          master.inlineManifest = absolutizeManifestUris(c.inlineManifest, c.url);
+          master.isMedia = true;
+        }
+      }
+    }
+  }
 
   // Drop hard decorative loops (tiny muted loop) and audio-only noise unless nothing else exists
   let hiddenAdCount = 0;
@@ -551,9 +680,13 @@ function scoreAndRankTab(bucket) {
     if (c.duration >= 600) score += 35;
     else if (c.duration >= 60) score += 20;
 
-    if (c.height >= 1080) score += 22;
-    else if (c.height >= 720) score += 14;
-    else if (c.height >= 480) score += 6;
+    // Keep max resolution bonus strictly below the +25 same-frame freshness bonus so newer episodes / downward switches win
+    const resTier = effectiveResolutionTier(c.width, c.height, c.url);
+    if (resTier >= 2160) score += 24;
+    else if (resTier >= 1440) score += 22;
+    else if (resTier >= 1080) score += 20;
+    else if (resTier >= 720) score += 14;
+    else if (resTier >= 480) score += 6;
 
     if (c.isAudioOnly || urlLooksAudio) score -= 200;
     if (c.isMuted && c.isLoop) score -= 40;
@@ -585,7 +718,7 @@ function scoreAndRankTab(bucket) {
       ? "WEBM"
       : "MP4";
 
-    const resolution = c.height >= 2160 ? "4K" : c.height >= 1080 ? "1080p" : c.height >= 720 ? "720p" : c.height >= 480 ? "480p" : "";
+    const resolution = formatResolutionTier(resTier);
 
     // Attach matching separate HLS audio track strictly from the same frame (never graft stale audio from another iframe!)
     const matchFrame = (entry) => {
@@ -716,27 +849,161 @@ function scoreAndRankTab(bucket) {
     const frameAudioRef = orderedRefs[0] || null;
     const needsAudioPlayHint = Boolean(isDecryptedInline && !inlineAudioManifest && !safeAudioPlaylistUrl && frameAudioRef);
 
+    // Match any discovered multi-quality variant group in the same frame, attach cached inline manifests,
+    // and auto-select the highest usable quality (while giving the user all tiers in qualityTracks to step down).
+    const isTokenizedMediaUrl = (u) => {
+      if (!u || typeof u !== "string") return false;
+      if (/[?&](?:token|sig|signature|expires|exp|auth|key|md5|hash|hmac|hdnts|policy|st|verify)=|[?&][a-z]=[A-Za-z0-9._-]{16,}|eyJ[A-Za-z0-9_-]{10,}/i.test(u)) return true;
+      try {
+        return new URL(u).pathname.split("/").filter(Boolean).some((s) => s.length >= 24 && /[A-Za-z]/.test(s) && /[0-9_-]/.test(s));
+      } catch (_) {
+        return false;
+      }
+    };
+    const lookupQualityInline = (rawUrl) => {
+      const noFrag = stripFrag(rawUrl);
+      const canon = canonicalUrl(rawUrl);
+      const qm = bucket.qualityManifests.get(noFrag) ||
+        Array.from(bucket.qualityManifests.values()).find((m) => matchFrame(m) && (stripFrag(m.url) === noFrag || canonicalUrl(m.url) === canon));
+      if (qm && qm.inlineManifest) return qm;
+      const vid = bucket.videos.get(rawUrl) ||
+        rawList.find((v) => matchFrame(v) && (stripFrag(v.url) === noFrag || canonicalUrl(v.url) === canon));
+      if (vid && vid.inlineManifest) return vid;
+      return null;
+    };
+
+    const candCanon = canonicalUrl(c.url);
+    const matchingGroup = Array.from(bucket.qualityGroups.values()).find((g) => {
+      if (!matchFrame(g) || !Array.isArray(g.variants) || g.variants.length < 2) return false;
+      if (g.anchorUrl && (stripFrag(g.anchorUrl) === stripFrag(c.url) || canonicalUrl(g.anchorUrl) === candCanon)) return true;
+      return g.variants.some((v) => stripFrag(v.url) === stripFrag(c.url) || canonicalUrl(v.url) === candCanon);
+    }) || null;
+
+    let finalUrl = c.url;
+    let finalInlineManifest = c.inlineManifest || "";
+    let finalResolution = resolution;
+    let finalResTier = resTier;
+    let finalDuration = c.duration || 0;
+    let finalIsMaster = !!c.isMaster;
+    let qualityTracks = [];
+
+    if (matchingGroup) {
+      const rawTracks = [];
+      const seenTrackUrls = new Set();
+      for (const v of matchingGroup.variants) {
+        if (!v || !v.url) continue;
+        const noFragUrl = stripFrag(v.url);
+        if (!noFragUrl || seenTrackUrls.has(noFragUrl)) continue;
+        seenTrackUrls.add(noFragUrl);
+        const cached = lookupQualityInline(v.url);
+        const tTier = effectiveResolutionTier(v.width || (cached && cached.width) || 0, v.height || (cached && cached.height) || 0, v.url);
+        const tLabel = v.label || formatResolutionTier(tTier) || (v.bandwidth ? `${Math.round(v.bandwidth / 1000)}k` : "Stream");
+        const resolvedInline = (cached && cached.inlineManifest)
+          ? absolutizeManifestUris(cached.inlineManifest, (cached && cached.finalUrl) || v.url)
+          : "";
+        rawTracks.push({
+          url: v.url,
+          label: tLabel,
+          width: v.width || (cached && cached.width) || 0,
+          height: v.height || (cached && cached.height) || tTier || 0,
+          bandwidth: v.bandwidth || 0,
+          tier: tTier,
+          duration: (cached && cached.duration) || 0,
+          inlineManifest: resolvedInline
+        });
+      }
+      rawTracks.sort((a, b) => {
+        if (b.tier !== a.tier) return b.tier - a.tier;
+        return (b.bandwidth || 0) - (a.bandwidth || 0);
+      });
+
+      if (rawTracks.length >= 2) {
+        // Auto-select highest usable quality:
+        // - If current stream needed inlining (tokenized/IP-locked), only promote once the higher tier's inlineManifest is ready.
+        // - For non-tokenized HLS masters, promote to the highest quality child variant (LocalMediaProxy preserves separate audio tracks!).
+        const currentNeedsInline = Boolean(c.inlineManifest) || isTokenizedMediaUrl(c.url);
+        const bestUsable = rawTracks.find((t) => (!currentNeedsInline && !isTokenizedMediaUrl(t.url)) || Boolean(t.inlineManifest) || stripFrag(t.url) === stripFrag(c.url));
+        if (bestUsable && (bestUsable.tier > finalResTier || finalIsMaster)) {
+          finalUrl = bestUsable.url;
+          if (bestUsable.inlineManifest) {
+            finalInlineManifest = bestUsable.inlineManifest;
+          } else if (finalIsMaster && !currentNeedsInline) {
+            finalInlineManifest = "";
+          }
+          finalIsMaster = false;
+          if (bestUsable.label) finalResolution = bestUsable.label;
+          if (bestUsable.tier > finalResTier) {
+            const oldBonus = finalResTier >= 2160 ? 24 : finalResTier >= 1440 ? 22 : finalResTier >= 1080 ? 20 : finalResTier >= 720 ? 14 : finalResTier >= 480 ? 6 : 0;
+            const newBonus = bestUsable.tier >= 2160 ? 24 : bestUsable.tier >= 1440 ? 22 : bestUsable.tier >= 1080 ? 20 : bestUsable.tier >= 720 ? 14 : bestUsable.tier >= 480 ? 6 : 0;
+            score += (newBonus - oldBonus);
+            finalResTier = bestUsable.tier;
+          }
+          if (bestUsable.duration > finalDuration) finalDuration = bestUsable.duration;
+        }
+
+        // Pack qualityTracks (highest -> lowest), avoiding duplicate inlineManifest for the active track
+        // (stored in top-level inlineManifest) and capping total inline budget at 1.6 MB across inactive tiers.
+        let inlineBudget = 1600000;
+        const activeNoFrag = stripFrag(finalUrl);
+        for (const t of rawTracks.slice(0, 6)) {
+          const isActiveTrack = stripFrag(t.url) === activeNoFrag;
+          let trackInline = null;
+          if (!isActiveTrack && t.inlineManifest && t.inlineManifest.length <= inlineBudget) {
+            trackInline = t.inlineManifest;
+            inlineBudget -= t.inlineManifest.length;
+          }
+          qualityTracks.push({
+            url: t.url,
+            label: t.label,
+            width: t.width || null,
+            height: t.height || null,
+            bandwidth: t.bandwidth || null,
+            inlineManifest: trackInline
+          });
+        }
+      }
+    }
+
+    const finalUrlLower = (finalUrl || "").toLowerCase();
+    const finalFormat = finalUrlLower.includes(".m3u8") || (finalUrl === c.url && (c.contentType || "").toLowerCase().includes("mpegurl"))
+      ? "HLS"
+      : finalUrlLower.includes(".mpd")
+      ? "DASH"
+      : finalUrlLower.includes(".webm")
+      ? "WEBM"
+      : "MP4";
+    const finalContentType = finalFormat === "HLS"
+      ? "application/x-mpegurl"
+      : finalFormat === "DASH"
+      ? "application/dash+xml"
+      : finalFormat === "WEBM"
+      ? "video/webm"
+      : "video/mp4";
+    let finalHost = host;
+    try { finalHost = new URL(finalUrl).hostname; } catch (_) {}
+
     scored.push({
-      url: c.url,
+      url: finalUrl,
       title: bucket.pageTitle || c.pageTitle || "Web Video",
       artworkUrl: bucket.artworkUrl || c.artworkUrl || "",
-      contentType: format === "HLS" ? "application/x-mpegurl" : (c.contentType || "video/mp4"),
+      contentType: finalContentType,
       source: c.source || "",
-      format,
-      resolution,
-      duration: c.duration || 0,
-      host,
+      format: finalFormat,
+      resolution: finalResolution,
+      duration: finalDuration,
+      host: finalHost,
       referer: c.referer || "",
       userAgent: c.userAgent || "",
       cookies: c.cookies || "",
       isPlaying: !!c.isPlaying,
-      isMaster: !!c.isMaster,
+      isMaster: finalIsMaster,
       isEncryptedManifest: !!c.isEncryptedManifest,
-      inlineManifest: c.inlineManifest || "",
+      inlineManifest: finalInlineManifest,
       inlineAudioManifest,
       audioBaseUrl,
       audioPlaylistUrl: safeAudioPlaylistUrl,
       audioTracks,
+      qualityTracks,
       needsAudioPlayHint,
       likelyAd: adFlag,
       freshLoadAt: c.freshLoadAt || c.observedAt || 0,
@@ -745,6 +1012,18 @@ function scoreAndRankTab(bucket) {
   }
 
   scored.sort((a, b) => (b.score - a.score) || ((b.freshLoadAt || 0) - (a.freshLoadAt || 0)));
+
+  // Collapse duplicate promoted quality-group siblings (e.g. when both 1080p and 720p loaded and promoted to 4K)
+  const dedupedScored = [];
+  const seenFinalUrls = new Set();
+  for (const item of scored) {
+    const uKey = String(item.url || "").split("#")[0];
+    if (seenFinalUrls.has(uKey)) continue;
+    seenFinalUrls.add(uKey);
+    dedupedScored.push(item);
+  }
+  scored.length = 0;
+  for (const item of dedupedScored) scored.push(item);
 
   // Deduplicate subtitles by base URL and classify language with strict precedence:
   // (1) explicit rawLang -> (2) explicit rawLabel -> (3) URL pathname only (never hostname/TLD/hashes!)
@@ -966,8 +1245,11 @@ function scheduleOverlayPush(tabId, force = false) {
       const audioSig = top && Array.isArray(top.audioTracks)
         ? top.audioTracks.map((tr) => `${tr ? tr.url : ""}:${tr ? tr.label : ""}:${(tr && tr.inlineManifest) ? tr.inlineManifest.length : 0}`).join(",")
         : "";
+      const qualSig = top && Array.isArray(top.qualityTracks)
+        ? top.qualityTracks.map((q) => `${q ? q.url : ""}:${q ? q.label : ""}:${(q && q.inlineManifest) ? q.inlineManifest.length : 0}`).join(",")
+        : "";
       const subSig = (payload.subtitles || []).map((x) => `${x.url}|${x.language || ""}|${x.label || ""}`).join(",");
-      const sig = `${top ? top.url : ""}|${top ? (top.inlineManifest || "").length : 0}|${top ? (top.inlineAudioManifest || "").length : 0}|${audioSig}|${subSig}|${(payload.embeddedSegments || []).length}|${payload.chapterTrackUrl || ""}|${cfg.device ? cfg.device.id : ""}`;
+      const sig = `${top ? top.url : ""}|${top ? (top.resolution || "") : ""}|${top ? (top.inlineManifest || "").length : 0}|${top ? (top.inlineAudioManifest || "").length : 0}|${audioSig}|${qualSig}|${subSig}|${(payload.embeddedSegments || []).length}|${payload.chapterTrackUrl || ""}|${cfg.device ? cfg.device.id : ""}`;
       if (!force && sig === bucket.lastOverlaySig) return;
       bucket.lastOverlaySig = sig;
     }
@@ -1051,8 +1333,15 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return;
 
   if (msg.type === "GET_SHIELD_STATE") {
+    const reqHost = (msg.host || "").toLowerCase();
+    let tabHost = "";
+    try {
+      if (sender && sender.tab && sender.tab.url) {
+        tabHost = new URL(sender.tab.url).hostname.toLowerCase();
+      }
+    } catch (_) {}
     return getPausedHosts().then((paused) => ({
-      enabled: !paused.includes((msg.host || "").toLowerCase())
+      enabled: !paused.includes(reqHost) && !(tabHost && paused.includes(tabHost))
     }));
   }
 
@@ -1127,6 +1416,12 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     for (const [k, v] of bucket.audioTrackRefs.entries()) {
       if (v.frameId === frameId) bucket.audioTrackRefs.delete(k);
     }
+    for (const [k, v] of bucket.qualityGroups.entries()) {
+      if (v.frameId === frameId) bucket.qualityGroups.delete(k);
+    }
+    for (const [k, v] of bucket.qualityManifests.entries()) {
+      if (v.frameId === frameId) bucket.qualityManifests.delete(k);
+    }
     for (const [k, v] of bucket.subtitles.entries()) {
       if (v.frameId === frameId) bucket.subtitles.delete(k);
     }
@@ -1148,9 +1443,12 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     const freshLoadAt = !prevFresh
       ? nowTs
       : (isPassivePoll ? prevFresh : Math.max(prevFresh, nowTs));
+    const sourceRank = (s) => (s === "decrypted_m3u8" || s === "fetch_decoded" ? 3 : (s === "fetch" || s === "xhr" || s === "fetch_sniff" || s === "xhr_sniff" ? 2 : 1));
+    const bestSource = (prev.source && sourceRank(prev.source) > sourceRank(c.source)) ? prev.source : c.source;
     bucket.videos.set(c.url, {
       ...prev,
       ...c,
+      source: bestSource,
       frameId,
       observedAt: Math.max(prev.observedAt || 0, nowTs),
       freshLoadAt,
@@ -1159,12 +1457,39 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       width: Math.max(prev.width || 0, c.width || 0),
       visibleArea: Math.max(prev.visibleArea || 0, c.visibleArea || 0),
       isMaster: !!(prev.isMaster || c.isMaster),
+      isMedia: !!(prev.isMedia || c.isMedia),
       isEncryptedManifest: !!(c.isEncryptedManifest && !c.inlineManifest && !prev.inlineManifest),
       inlineManifest: c.inlineManifest || prev.inlineManifest || "",
       childUrls: (c.childUrls && c.childUrls.length) ? c.childUrls : (prev.childUrls || []),
       lastInteractionAt: Math.max(prev.lastInteractionAt || 0, c.lastInteractionAt || 0)
     });
     updateBadge(tabId);
+    return;
+  }
+
+  if (msg.type === "QUALITY_VARIANTS" && msg.group && Array.isArray(msg.group.variants) && msg.group.variants.length >= 2) {
+    const g = msg.group;
+    const key = g.variants.map((v) => String(v && v.url ? v.url : "").split("#")[0]).sort().join("|");
+    if (key) {
+      bucket.qualityGroups.set(key, {
+        anchorUrl: g.anchorUrl || "",
+        variants: g.variants,
+        frameId,
+        frameUrl: g.frameUrl || ""
+      });
+      scheduleOverlayPush(tabId);
+    }
+    return;
+  }
+
+  if (msg.type === "QUALITY_MANIFEST" && msg.manifest && msg.manifest.url && msg.manifest.inlineManifest) {
+    const m = msg.manifest;
+    const key = String(m.url).split("#")[0];
+    bucket.qualityManifests.set(key, {
+      ...m,
+      frameId
+    });
+    scheduleOverlayPush(tabId);
     return;
   }
 
